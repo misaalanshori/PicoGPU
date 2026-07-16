@@ -173,22 +173,31 @@ void display_rp2350_apply_profile(const profile_t *prof) {
     uint32_t out_h = (prof->timing_id == TIMING_640x480_60) ? 480u : 720u;
 
     // 1. Retune pll_usb for this profile's HSTX clock
-    GPU_LOG("[display] pll_init pll_usb vco=%luHz /(%u*%u)",
+    GPU_LOG("[display] Step 1: pll_init pll_usb vco=%luHz /(%u*%u)",
             (unsigned long)prof->pll_vco_hz, prof->pll_postdiv1, prof->pll_postdiv2);
+    GPU_LOG_FLUSH();
     pll_init(pll_usb, 1, prof->pll_vco_hz, prof->pll_postdiv1, prof->pll_postdiv2);
+    GPU_LOG("[display] Step 1: pll_init done");
+    GPU_LOG_FLUSH();
 
     // 2. Point clk_hstx at pll_usb output
+    GPU_LOG("[display] Step 2: clock_configure clk_hstx=%luHz", (unsigned long)prof->clk_hstx_hz);
+    GPU_LOG_FLUSH();
     clock_configure(clk_hstx,
         0,
         CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,
         prof->clk_hstx_hz,
         prof->clk_hstx_hz);
-    GPU_LOG("[display] clk_hstx = %luHz", (unsigned long)prof->clk_hstx_hz);
+    GPU_LOG("[display] Step 2: clock_configure done");
 
     if (!s_video_initialized) {
         // ── FIRST CALL: initialise pico_hdmi with the real geometry ──────────
-        GPU_LOG("[display] video_output_init(%lu, %lu)", (unsigned long)out_w, (unsigned long)out_h);
+        GPU_LOG("[display] Step 3: video_output_init(%lu, %lu) — FIRST CALL",
+                (unsigned long)out_w, (unsigned long)out_h);
+        GPU_LOG_FLUSH();
         video_output_init(out_w, out_h);
+        GPU_LOG("[display] Step 3: video_output_init done");
+        GPU_LOG_FLUSH();
         video_output_set_scanline_callback(scanline_cb);
         video_output_set_vsync_callback(vsync_cb);
         s_video_initialized = true;
@@ -206,15 +215,18 @@ void display_rp2350_apply_profile(const profile_t *prof) {
 
     if (s_core1_in_run_loop) {
         // Core 1 is running the DVI loop — use the mode-switch handshake
-        GPU_LOG("[display] set_mode (with Core1 ack wait)");
+        GPU_LOG("[display] Step 4a: set_mode (with Core1 ack wait)");
+        GPU_LOG_FLUSH();
         g_mode_switch_complete = false;
         video_output_set_mode(vmode);
         while (!g_mode_switch_complete) { tight_loop_contents(); }
-        GPU_LOG("[display] mode switch complete");
+        GPU_LOG("[display] Step 4a: mode switch complete");
     } else {
         // Core 1 not yet in run loop — set mode directly
-        GPU_LOG("[display] set_mode (direct, Core1 not running yet)");
+        GPU_LOG("[display] Step 4b: set_mode (direct, Core1 not running yet)");
+        GPU_LOG_FLUSH();
         video_output_set_mode(vmode);
+        GPU_LOG("[display] Step 4b: set_mode done");
     }
 
     // 5. Set HSTX pixel format expand registers
@@ -227,6 +239,8 @@ void display_rp2350_apply_profile(const profile_t *prof) {
         expand_shift = HSTX_EXPAND_SHIFT_8BPP;
     }
     video_output_set_pixel_format(expand_tmds, expand_shift);
+    GPU_LOG("[display] Step 5: pixel format set (bpp=%u)", prof->bpp_class);
+    GPU_LOG_FLUSH();
 
     // 6. Cache scale factors for the scanline callback
     s_scale_x      = prof->scale_x;
