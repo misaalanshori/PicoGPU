@@ -9,14 +9,26 @@
 // pointer — or for scale_x > 1, to duplicate pixels with a tight memcpy loop.
 //
 // Pixel-format constants live in pico_hdmi/pixel_formats.h.
-// Profile switch: retune pll_usb → video_output_set_mode() → wait g_mode_switch_complete
-//               → video_output_set_pixel_format() → video_output_start().
+//
+// Boot sequence (C7-fix v2 — deferred video_output_init):
+//   display_rp2350_init()   → TE GPIO only; no pico_hdmi calls.
+//   Core 1 launched         → spins on g_core1_video_ready.
+//   SYSTEM_CONFIG #1        → display_rp2350_apply_profile() called.
+//       First call path:    video_output_init(real_w, real_h) + callbacks
+//                           + set_mode + set_pixel_format
+//                           → g_core1_video_ready = true
+//                           → FIFO handshake (Core 1 acks before entering loop)
+//                           → s_core1_in_run_loop = true
+//                           → video_output_start()
+//   Subsequent SYSTEM_CONFIG: stop → retune PLL → set_mode (waits g_mode_switch_complete)
+//                           → set_pixel_format → start.
 
 #include "display_rp2350.h"
 #include "memory/profiles.h"
 #include "graphics/framebuffer.h"
 #include "state/coprocessor_state.h"
 #include "feature_flags.h"
+#include "gpu_log.h"
 
 #include "pico_hdmi/video_output_rt.h"
 #include "pico_hdmi/pixel_formats.h"
@@ -34,6 +46,17 @@ static uint8_t  s_scale_x      = 1;
 static uint8_t  s_bytes_per_px = 1;    // 1 for 8bpp, 2 for 16bpp
 static uint16_t s_output_width = 640;  // H active pixels in the DVI mode
 
+// Has video_output_init() been called with a real mode yet?
+static bool s_video_initialized = false;
+
+// Is Core 1 currently inside video_output_core1_run()?
+// Separate from "Core 1 has been launched" — the spin happens between those.
+static bool s_core1_in_run_loop = false;
+
+// Signal to Core 1: set true when pico_hdmi is fully configured.
+// Core 1 spins on this before entering video_output_core1_run().
+volatile bool g_core1_video_ready = false;
+
 // =============================================================================
 // Scanline callback — called from Core 1 DMA ISR context
 // RULES:
@@ -49,9 +72,6 @@ static void scanline_cb(uint32_t v_scanline, uint32_t active_line, uint32_t *lin
     if (!g_fb_front) return;
 
     // Map DVI active line → logical row (simple integer division by scale_y).
-    // scale_y is folded into the pointer arithmetic below; we retrieve it
-    // indirectly through the profile (stored as s_bytes_per_px + s_scale_x).
-    // For simplicity store scale_y as well:
     extern uint8_t _disp_scale_y;   // defined just below this function
     const uint32_t src_row = active_line / _disp_scale_y;
     const uint8_t *src     = g_fb_front + src_row * g_fb_stride;
@@ -106,38 +126,55 @@ static void vsync_cb(void) {
 }
 
 // =============================================================================
-// display_rp2350_init — call once from main(), before Core 1 launch
+// display_rp2350_init — call once from main(), before Core 1 launch.
+// Only configures TE GPIO. video_output_init() is deferred to apply_profile().
 // =============================================================================
-
-static bool s_core1_started = false;
-
 void display_rp2350_init(void) {
+    GPU_LOG("[display] TE GPIO init");
     gpio_init(PIN_TE);
     gpio_set_dir(PIN_TE, GPIO_OUT);
     gpio_put(PIN_TE, 0);
-
-    // Initialize pico_hdmi video subsystem here, before Core 1 launch,
-    // with a placeholder geometry. apply_profile() will set the real mode.
-    // (C7 fix: previously this was gated by !s_core1_started inside
-    //  apply_profile(), but s_core1_started is always true by the time
-    //  handle_system_config fires — so that branch was dead.)
-    video_output_init(640, 480);
-    video_output_set_scanline_callback(scanline_cb);
-    video_output_set_vsync_callback(vsync_cb);
+    // NOTE: video_output_init() intentionally NOT called here.
+    // It will be called in display_rp2350_apply_profile() on the first
+    // SYSTEM_CONFIG, using the real output geometry.
+    GPU_LOG("[display] init done (video_output_init deferred)");
 }
 
 // =============================================================================
 // display_rp2350_apply_profile
 // Full sequence per TIP §6.2:
-//   1. Stop DVI (if started)
-//   2. Retune pll_usb for this profile's HSTX target frequency
-//   3. Configure clk_hstx from pll_usb (via video_output_reconfigure_clock)
-//   4. Switch video mode (set_mode + wait g_mode_switch_complete)
-//   5. Set HSTX pixel format expand registers for this bpp
-//   6. Restart DVI
+//   FIRST CALL:
+//     1. Retune pll_usb for this profile's HSTX target frequency
+//     2. Configure clk_hstx from pll_usb
+//     3. video_output_init() with real output geometry
+//     4. Register scanline + vsync callbacks
+//     5. Set video mode (no wait — Core 1 not in run loop yet)
+//     6. Set HSTX pixel format expand registers
+//     7. Cache scale factors for the scanline callback
+//     8. Signal Core 1 (g_core1_video_ready = true)
+//     9. FIFO handshake: wait for Core 1 to enter run loop
+//    10. video_output_start()
+//   SUBSEQUENT CALLS (profile switch — Core 1 already running):
+//     1-2. same PLL/clock retune
+//     3. video_output_stop() (Core 1 is running, handles gracefully)
+//     4. set_mode + wait g_mode_switch_complete (Core 1 acks this)
+//     5. set_pixel_format
+//     6. cache scale factors
+//     7. video_output_start()
 // =============================================================================
 void display_rp2350_apply_profile(const profile_t *prof) {
+    GPU_LOG("[display] apply_profile id=0x%02X bpp=%u out=%s first=%s",
+            prof->profile_id, prof->bpp_class,
+            (prof->timing_id == TIMING_640x480_60) ? "640x480" : "1280x720",
+            s_video_initialized ? "no" : "YES");
+
+    // Derive output resolution from timing
+    uint32_t out_w = (prof->timing_id == TIMING_640x480_60) ? 640u : 1280u;
+    uint32_t out_h = (prof->timing_id == TIMING_640x480_60) ? 480u : 720u;
+
     // 1. Retune pll_usb for this profile's HSTX clock
+    GPU_LOG("[display] pll_init pll_usb vco=%luHz /(%u*%u)",
+            (unsigned long)prof->pll_vco_hz, prof->pll_postdiv1, prof->pll_postdiv2);
     pll_init(pll_usb, 1, prof->pll_vco_hz, prof->pll_postdiv1, prof->pll_postdiv2);
 
     // 2. Point clk_hstx at pll_usb output
@@ -146,24 +183,41 @@ void display_rp2350_apply_profile(const profile_t *prof) {
         CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,
         prof->clk_hstx_hz,
         prof->clk_hstx_hz);
+    GPU_LOG("[display] clk_hstx = %luHz", (unsigned long)prof->clk_hstx_hz);
 
-    // 3. Request video mode switch on Core 1
+    if (!s_video_initialized) {
+        // ── FIRST CALL: initialise pico_hdmi with the real geometry ──────────
+        GPU_LOG("[display] video_output_init(%lu, %lu)", (unsigned long)out_w, (unsigned long)out_h);
+        video_output_init(out_w, out_h);
+        video_output_set_scanline_callback(scanline_cb);
+        video_output_set_vsync_callback(vsync_cb);
+        s_video_initialized = true;
+        GPU_LOG("[display] callbacks registered");
+    } else {
+        // ── SUBSEQUENT CALL: Core 1 is in run loop, stop DVI first ──────────
+        GPU_LOG("[display] video_output_stop (profile switch)");
+        video_output_stop();
+    }
+
+    // 3/4. Set video mode
     const video_mode_t *vmode = (prof->timing_id == TIMING_640x480_60)
                                 ? &video_mode_480_p
                                 : &video_mode_720_p;
 
-    if (s_core1_started) {
-        // Core 1 running: set mode and wait for confirmation
+    if (s_core1_in_run_loop) {
+        // Core 1 is running the DVI loop — use the mode-switch handshake
+        GPU_LOG("[display] set_mode (with Core1 ack wait)");
         g_mode_switch_complete = false;
         video_output_set_mode(vmode);
         while (!g_mode_switch_complete) { tight_loop_contents(); }
+        GPU_LOG("[display] mode switch complete");
     } else {
-        // Core 1 not yet launched — set mode directly (no spin-wait needed;
-        // Core 1 will pick it up when it starts).
+        // Core 1 not yet in run loop — set mode directly
+        GPU_LOG("[display] set_mode (direct, Core1 not running yet)");
         video_output_set_mode(vmode);
     }
 
-    // 4. Set HSTX pixel format expand registers
+    // 5. Set HSTX pixel format expand registers
     uint32_t expand_tmds, expand_shift;
     if (prof->bpp_class == 16) {
         expand_tmds  = HSTX_EXPAND_TMDS_RGB565;
@@ -174,30 +228,39 @@ void display_rp2350_apply_profile(const profile_t *prof) {
     }
     video_output_set_pixel_format(expand_tmds, expand_shift);
 
-    // 5. Cache scale factors for the scanline callback
+    // 6. Cache scale factors for the scanline callback
     s_scale_x      = prof->scale_x;
     _disp_scale_y  = prof->scale_y;
     s_bytes_per_px = (prof->bpp_class == 16) ? 2u : 1u;
-    s_output_width = (prof->timing_id == TIMING_640x480_60) ? 640u : 1280u;
+    s_output_width = (uint16_t)out_w;
 
-    // 6. Restart DVI output (profiles.c already called stop() before calling us)
-    if (s_core1_started) {
+    if (!s_core1_in_run_loop) {
+        // ── FIRST CALL: signal Core 1 and do the one-time handshake ─────────
+        GPU_LOG("[display] signalling Core 1 to start (g_core1_video_ready=true)");
+        GPU_LOG_FLUSH();
+        g_core1_video_ready = true;
+        // Wait for Core 1 to push its "I'm about to enter core1_run" ack.
+        // This ensures video_output_start() is called after Core 1 is ready.
+        multicore_fifo_pop_blocking();
+        s_core1_in_run_loop = true;
+        GPU_LOG("[display] Core 1 ack received — calling video_output_start()");
+        video_output_start();
+        GPU_LOG("[display] DVI output started");
+    } else {
+        // Subsequent calls: Core 1 is already running, just restart
+        GPU_LOG("[display] video_output_start (profile switch restart)");
         video_output_start();
     }
-}
 
-// =============================================================================
-// display_rp2350_mark_core1_started — call after multicore_launch_core1()
-// =============================================================================
-void display_rp2350_mark_core1_started(void) {
-    s_core1_started = true;
+    GPU_LOG("[display] apply_profile complete");
 }
 
 // =============================================================================
 // display_rp2350_stop
 // =============================================================================
 void display_rp2350_stop(void) {
-    if (s_core1_started) {
+    if (s_core1_in_run_loop) {
+        GPU_LOG("[display] video_output_stop");
         video_output_stop();
     }
 }
@@ -212,17 +275,27 @@ void display_rp2350_swap_buffers(void) {
 }
 
 // =============================================================================
-// Core 1 entry — runs pico_hdmi polling loop, never returns
+// Core 1 entry — spins until pico_hdmi is configured, then runs DVI loop.
+// The multicore_fifo_push_blocking() acts as a handshake: Core 0 (in
+// apply_profile) pops this value before calling video_output_start(), so the
+// start call is guaranteed to happen after Core 1 is in the run loop.
 // =============================================================================
 void display_rp2350_core1_entry(void) {
+    // Spin until Core 0 has fully configured pico_hdmi (video_output_init,
+    // set_mode, set_pixel_format all done). This replaces the old design
+    // where video_output_init(640,480) was called as a placeholder at boot.
+    while (!g_core1_video_ready) {
+        tight_loop_contents();
+    }
+    // Ack to Core 0: we are about to enter the run loop.
+    // Core 0 waits for this push in display_rp2350_apply_profile().
+    multicore_fifo_push_blocking(1u);
+    // Never returns:
     video_output_core1_run();
 }
 
 // =============================================================================
 // display_rp2350_set_pixel_format — live pixel format switch (SET_PIXEL_FORMAT 0x14)
-// Maps format_enum (PIXEL_FORMAT_* from opcodes.h) to HSTX expand_tmds /
-// expand_shift register pairs defined in pico_hdmi/pixel_formats.h.
-// Only expand_tmds and expand_shift change; PLL, framebuffer, and mode are untouched.
 // =============================================================================
 bool display_rp2350_set_pixel_format(uint8_t format_enum) {
     uint32_t expand_tmds, expand_shift;
@@ -239,7 +312,6 @@ bool display_rp2350_set_pixel_format(uint8_t format_enum) {
             break;
         case 0x02: // PIXEL_FORMAT_INDEX8 (palette; framebuffer stores palette index)
             // No separate HSTX constant — rendered identically to RGB332 for now.
-            // The palette lookup is a Phase 3 concern (LUT in scanline callback).
             expand_tmds  = HSTX_EXPAND_TMDS_RGB332;
             expand_shift = HSTX_EXPAND_SHIFT_8BPP;
             break;

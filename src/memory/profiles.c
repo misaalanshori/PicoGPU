@@ -12,6 +12,7 @@
 #include "error_codes.h"
 #include "opcodes.h"
 #include "feature_flags.h"
+#include "gpu_log.h"
 
 #if FEATURE_NAMED_VRAM
   #include "../assets/vram_named.h"
@@ -179,19 +180,22 @@ const profile_t *profile_lookup(uint8_t profile_id) {
 // SYSTEM_CONFIG handler — full INITIALIZING sequence (spec §3.5)
 // =============================================================================
 void handle_system_config(const uint8_t *payload, uint16_t len) {
-    if (len < 2) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
+    GPU_LOG("[syscfg] SYSTEM_CONFIG received, len=%u", len);
+    if (len < 2) { coprocessor_set_error(ERR_INVALID_PARAM); GPU_LOG("[syscfg] ERR: payload too short"); return; }
 
     uint8_t profile_id = payload[0];
     uint8_t reserve_vm = payload[1];
+    GPU_LOG("[syscfg] profile_id=0x%02X reserve_vm=%u", profile_id, reserve_vm);
 
     const profile_t *prof = profile_lookup(profile_id);
-    if (!prof) { coprocessor_set_error(ERR_UNSUPPORTED_PROFILE); return; }
+    if (!prof) { coprocessor_set_error(ERR_UNSUPPORTED_PROFILE); GPU_LOG("[syscfg] ERR: unknown profile 0x%02X", profile_id); return; }
 
     if (reserve_vm && prof->vm_heap_bytes == 0) {
-        coprocessor_set_error(ERR_VM_UNAVAILABLE); return;
+        coprocessor_set_error(ERR_VM_UNAVAILABLE); GPU_LOG("[syscfg] ERR: VM unavailable for profile 0x%02X", profile_id); return;
     }
 
     // Assert BUSY — blocks host during INITIALIZING
+    GPU_LOG("[syscfg] asserting BUSY, entering INITIALIZING state");
     spi_set_busy(true);
     g_state.state = GPU_STATE_INITIALIZING;
 
@@ -241,14 +245,19 @@ void handle_system_config(const uint8_t *payload, uint16_t len) {
         return;
     }
     vram_init(vram_ptr, sprite_bytes);
+    GPU_LOG("[syscfg] VRAM region: ptr=%p size=%lu bytes", (void*)vram_ptr, (unsigned long)sprite_bytes);
 
     // Reserve VM heap
     if (reserve_vm && prof->vm_heap_bytes > 0) {
         arena_alloc(prof->vm_heap_bytes, 4); // reserved, Phase 4+
+        GPU_LOG("[syscfg] VM heap reserved: %lu bytes", (unsigned long)prof->vm_heap_bytes);
     }
 
     // 3. Now restart video with correct FB pointers in place
+    GPU_LOG("[syscfg] calling display_rp2350_apply_profile");
+    GPU_LOG_FLUSH();
     display_rp2350_apply_profile(prof);
+    GPU_LOG("[syscfg] display_rp2350_apply_profile returned");
 
 #if FEATURE_DEFERRED_DRAW
     // Allocate deferred draw queue for single-deferred profiles
@@ -283,12 +292,15 @@ void handle_system_config(const uint8_t *payload, uint16_t len) {
     g_state.state               = GPU_STATE_ACTIVE;
 
     spi_set_busy(false);
+    GPU_LOG("[syscfg] SYSTEM_CONFIG complete — GPU state = ACTIVE, profile=0x%02X", profile_id);
+    GPU_LOG_FLUSH();
 }
 
 // =============================================================================
 // SOFT_RESET
 // =============================================================================
 void handle_soft_reset(void) {
+    GPU_LOG("[syscfg] SOFT_RESET");
     display_rp2350_stop();
     arena_reset();
     g_fb_back = g_fb_front = NULL;

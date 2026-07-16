@@ -28,6 +28,7 @@
 #include "feature_flags.h"
 
 #include "pico/time.h"
+#include "gpu_log.h"
 #include <string.h>
 #include <stdint.h>
 
@@ -389,6 +390,7 @@ static void handle_set_blend_mode(const uint8_t *payload, uint16_t len) {
 // dispatch_command — main entry point from packets.c
 // =============================================================================
 void dispatch_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
+    GPU_LOG("[dispatch] opcode=0x%02X len=%u state=%u", opcode, len, (unsigned)g_state.state);
     // -------------------------------------------------------------------------
     // Query opcodes are accepted in ALL states (spec §5.5)
     // -------------------------------------------------------------------------

@@ -13,18 +13,18 @@ static uint8_t __attribute__((aligned(4096))) g_ring_buf[RING_BUFFER_SIZE];
 // This gives a zero-copy, interrupt-free path for normal reads.
 static uint32_t g_rb_read_idx;
 
-// DMA channel used by spi_slave.c — kept here so rb_available() can query it.
-// spi_slave.c sets this via spi_slave_init() before any reads occur.
-#define SPI_DMA_CHAN 0
+// DMA channel used by spi_slave.c — set via rb_set_dma_channel().
+// Defaults to 0 but must be updated after spi_slave_init() claims its channel.
+static int g_spi_dma_chan = 0;
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+void rb_set_dma_channel(int chan) {
+    g_spi_dma_chan = chan;
+}
 
 // Read the DMA's current write address and convert to a ring index.
 static inline uint32_t _dma_write_idx(void)
 {
-    uint32_t wa = dma_hw->ch[SPI_DMA_CHAN].write_addr;
+    uint32_t wa = dma_hw->ch[g_spi_dma_chan].write_addr;
     return (wa - (uint32_t)g_ring_buf) & (RING_BUFFER_SIZE - 1u);
 }
 
@@ -70,5 +70,13 @@ bool rb_is_busy(void)
 // so this is a no-op stub kept for API compatibility.
 void rb_dma_completion_handler(void)
 {
-    // No-op: write position derived live from dma_hw->ch[SPI_DMA_CHAN].write_addr
+    // No-op: write position derived live from dma_hw->ch[g_spi_dma_chan].write_addr
+}
+
+// Advance the read pointer by n bytes, discarding them.
+// Used after spi_slave_send_response() to skip the dummy MOSI bytes the PIO
+// captured while the host was clocking in the MISO response.
+void rb_advance(uint32_t n)
+{
+    g_rb_read_idx = (g_rb_read_idx + n) & (RING_BUFFER_SIZE - 1u);
 }

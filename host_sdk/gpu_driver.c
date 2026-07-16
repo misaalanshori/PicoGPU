@@ -66,11 +66,16 @@ bool gpu_wait_not_busy(uint32_t timeout_ms) {
 // CRC covers: opcode + len bytes + payload (not sync byte)
 // payload must be <= GPU_MAX_CHUNK_BYTES bytes.
 // =============================================================================
+// Static scratch buffer — avoids stack pressure on embedded targets.
+// gpu_send_command is not re-entrant (always called from one Core 0 context).
+// Max packet: sync(1) + opcode(1) + len(2) + payload(4096) + crc(2) = 4102 bytes.
+static uint8_t s_pkt_buf[GPU_MAX_CHUNK_BYTES + 6u];
+
 void gpu_send_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
     // Wait for GPU to be ready
     gpu_wait_not_busy(0);
 
-    // Compute CRC incrementally — no large scratch buffer needed.
+    // Compute CRC over opcode + len_lo + len_hi + payload (spec §5.2)
     if (!s_crc_ready) crc16_init_table();
     uint16_t crc = 0xFFFF;
     uint8_t  pre[3] = { opcode, (uint8_t)(len & 0xFF), (uint8_t)(len >> 8) };
@@ -79,16 +84,28 @@ void gpu_send_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
     for (uint16_t i = 0; i < len && payload; i++)
         crc = (uint16_t)((crc << 8) ^ s_crc_table[(crc >> 8) ^ payload[i]]);
 
-    uint8_t crc_bytes[2] = { (uint8_t)(crc & 0xFF), (uint8_t)(crc >> 8) };
-    uint8_t sync = GPU_SYNC_BYTE;
+    // Assemble the complete packet into one contiguous buffer.
+    // Sending all bytes in a single spi_write call guarantees a continuous
+    // SCK stream with no inter-chunk gaps — the previous 3-call approach
+    // caused endTransaction/beginTransaction pauses between sync, header,
+    // and CRC bytes which could confuse tight PIO receive programs.
+    uint32_t pkt_len = 0;
+    s_pkt_buf[pkt_len++] = GPU_SYNC_BYTE;
+    s_pkt_buf[pkt_len++] = opcode;
+    s_pkt_buf[pkt_len++] = (uint8_t)(len & 0xFF);
+    s_pkt_buf[pkt_len++] = (uint8_t)(len >> 8);
+    if (len > 0 && payload) {
+        memcpy(&s_pkt_buf[pkt_len], payload, len);
+        pkt_len += len;
+    }
+    s_pkt_buf[pkt_len++] = (uint8_t)(crc & 0xFF);   // CRC low byte
+    s_pkt_buf[pkt_len++] = (uint8_t)(crc >> 8);      // CRC high byte
 
     gpu_hal_cs_assert();
-    gpu_hal_spi_write(&sync, 1);
-    gpu_hal_spi_write(pre, 3);
-    if (len > 0 && payload) gpu_hal_spi_write(payload, len);
-    gpu_hal_spi_write(crc_bytes, 2);
+    gpu_hal_spi_write(s_pkt_buf, pkt_len);  // one uninterrupted SPI transaction
     gpu_hal_cs_deassert();
 }
+
 
 // =============================================================================
 // Query: send command, wait, receive fixed-size response

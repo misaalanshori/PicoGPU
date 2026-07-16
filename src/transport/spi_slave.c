@@ -91,11 +91,15 @@ static void _spi_slave_pio_init(void)
     pio_sm_set_enabled(pio1, 0, true);
 }
 
+static int s_spi_dma_chan = -1;  // claimed at init; -1 = not yet claimed
+
 static void _spi_slave_dma_init(void)
 {
-    rb_init();
+    // Claim a DMA channel dynamically — do NOT hardcode channel 0, which may
+    // already be claimed by pico_hdmi's HSTX DMA allocations.
+    s_spi_dma_chan = dma_claim_unused_channel(true);  // panic if none free
 
-    dma_channel_config cfg = dma_channel_get_default_config(SPI_DMA_CHAN);
+    dma_channel_config cfg = dma_channel_get_default_config(s_spi_dma_chan);
 
     // Transfer 1 byte per trigger
     channel_config_set_transfer_data_size(&cfg, DMA_SIZE_8);
@@ -117,14 +121,18 @@ static void _spi_slave_dma_init(void)
     // Using RING_BUFFER_SIZE here would halt DMA after 4096 bytes — a
     // silent data-loss bug for any transfer longer than the ring.
     dma_channel_configure(
-        SPI_DMA_CHAN,
+        s_spi_dma_chan,
         &cfg,
         rb_get_buffer(),                          // write: ring buffer base
         &pio1->rxf[0],                            // read:  PIO1 SM0 RX FIFO
         UINT32_MAX,                               // run forever; dreq controls rate
         /*trigger=*/true
     );
+    // Inform ring_buffer.c which DMA channel to poll for the write address.
+    rb_set_dma_channel(s_spi_dma_chan);
 }
+
+
 
 // ---------------------------------------------------------------------------
 // Public API
