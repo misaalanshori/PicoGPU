@@ -40,8 +40,10 @@ static uint16_t spi_slave_program_instructions[3];  // filled by _spi_slave_pio_
 #define SPI_SLAVE_WRAP_BOT  0u
 #define SPI_SLAVE_WRAP_TOP  2u
 
-// DMA channel reserved for SPI → ring-buffer transfers
-#define SPI_DMA_CHAN  0
+// DMA channel for SPI → ring-buffer transfers.
+// pico_hdmi hardcodes DMACH_PING=0 and DMACH_PONG=1 (video_output_rt.c line ~1376).
+// The SPI slave MUST use channel 2 or higher to avoid a panic in video_output_init.
+#define SPI_DMA_CHAN  2
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -95,9 +97,12 @@ static int s_spi_dma_chan = -1;  // claimed at init; -1 = not yet claimed
 
 static void _spi_slave_dma_init(void)
 {
-    // Claim a DMA channel dynamically — do NOT hardcode channel 0, which may
-    // already be claimed by pico_hdmi's HSTX DMA allocations.
-    s_spi_dma_chan = dma_claim_unused_channel(true);  // panic if none free
+    // pico_hdmi hardcodes DMACH_PING=0 and DMACH_PONG=1 in video_output_rt.c.
+    // We MUST NOT claim those channels here; use channel SPI_DMA_CHAN (2) instead.
+    // dma_channel_claim() panics if the channel is already taken, which is the
+    // desired behaviour: a double-claim would cause silent corruption.
+    dma_channel_claim(SPI_DMA_CHAN);
+    s_spi_dma_chan = SPI_DMA_CHAN;
 
     dma_channel_config cfg = dma_channel_get_default_config(s_spi_dma_chan);
 

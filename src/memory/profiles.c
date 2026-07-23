@@ -37,17 +37,20 @@ uint32_t  g_deferred_queue_write = 0;
 // PLL parameters for HSTX clock (TIP §6.2)
 // pll_usb: VCO = XOSC(12MHz) * FBDIV, output = VCO / (postdiv1 * postdiv2)
 //   480p60: VCO=756MHz (63*12), /6/1 = 126 MHz  -> pixel clock = 126/5 = 25.2 MHz
-//   720p60: VCO=744MHz (62*12), /2/1 = 372 MHz  -> pixel clock = 372/5 = 74.4 MHz
+//   720p60: VCO=1116MHz (93*12), /3/1 = 372 MHz -> pixel clock = 372/5 = 74.4 MHz
+// NOTE: RP2350 VCO minimum is 750 MHz. 744 MHz is OUT OF RANGE — pll_init will
+// spin forever waiting for PLL lock. Must use VCO >= 750 MHz.
+// The boot placeholder in main.c already uses 1116 MHz / 3 / 1 = 372 MHz.
 // =============================================================================
 #define PLL_VCO_480P   (756u * 1000000u)
 #define PLL_DIV1_480P  6
 #define PLL_DIV2_480P  1
 #define HSTX_HZ_480P   (126u * 1000000u)
 
-#define PLL_VCO_720P   (744u * 1000000u)
-#define PLL_DIV1_720P  2
+#define PLL_VCO_720P   (1116u * 1000000u)  // was 744 MHz — BELOW 750 MHz minimum, caused PLL lock hang
+#define PLL_DIV1_720P  3                   // was 2
 #define PLL_DIV2_720P  1
-#define HSTX_HZ_720P   (372u * 1000000u)
+#define HSTX_HZ_720P   (372u * 1000000u)  // unchanged: 1116/3/1 = 372 MHz
 
 // =============================================================================
 // Profile Table (spec §3.4)

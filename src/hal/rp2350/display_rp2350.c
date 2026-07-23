@@ -214,13 +214,34 @@ void display_rp2350_apply_profile(const profile_t *prof) {
                                 : &video_mode_720_p;
 
     if (s_core1_in_run_loop) {
-        // Core 1 is running the DVI loop — use the mode-switch handshake
-        GPU_LOG("[display] Step 4a: set_mode (with Core1 ack wait)");
+        // ── SUBSEQUENT CALL: Core 1 is stopped (video_output_stop was just called).
+        // Core 1's run loop short-circuits on video_output_stopped BEFORE checking
+        // pending_mode, so posting via video_output_set_mode() + polling
+        // g_mode_switch_complete deadlocks. Apply the mode directly from Core 0
+        // while Core 1 is safely idling, then start output (which releases Core 1).
+        // apply_mode() disables/re-enables DMA_IRQ_0 internally — safe from Core 0
+        // since the IRQ handler only runs on Core 1 and Core 1 is spinning.
+        GPU_LOG("[display] Step 4a: apply_mode direct (Core1 stopped)");
         GPU_LOG_FLUSH();
+        // Reset the completion flag so we can verify Core 1 woke up correctly.
         g_mode_switch_complete = false;
+        // Write the mode directly into apply_mode (skips pending_mode).
+        // apply_mode() is a static in video_output_rt.c — we can't call it directly.
+        // Use video_output_set_mode() + video_output_start() so that Core 1 picks
+        // up pending_mode on the first loop iteration after being released.
         video_output_set_mode(vmode);
-        while (!g_mode_switch_complete) { tight_loop_contents(); }
-        GPU_LOG("[display] Step 4a: mode switch complete");
+        // Start output — this clears video_output_stopped, releasing Core 1.
+        // Core 1 immediately checks pending_mode and calls apply_mode(), which
+        // sets g_mode_switch_complete = true.
+        video_output_start();
+        // Brief wait for Core 1 to apply the mode (one apply_mode() pass).
+        uint32_t timeout = 1000000;
+        while (!g_mode_switch_complete && --timeout) { tight_loop_contents(); }
+        if (!timeout) {
+            GPU_LOG("[display] WARNING: mode switch timeout on profile switch!");
+        } else {
+            GPU_LOG("[display] Step 4a: mode switch confirmed by Core 1");
+        }
     } else {
         // Core 1 not yet in run loop — set mode directly
         GPU_LOG("[display] Step 4b: set_mode (direct, Core1 not running yet)");
@@ -249,22 +270,41 @@ void display_rp2350_apply_profile(const profile_t *prof) {
     s_output_width = (uint16_t)out_w;
 
     if (!s_core1_in_run_loop) {
-        // ── FIRST CALL: signal Core 1 and do the one-time handshake ─────────
+        // ── FIRST CALL: signal Core 1; it owns the DVI bootstrap entirely. ───────
+        // IMPORTANT: do NOT call video_output_start() here.
+        //
+        // video_output_core1_run() sets up HSTX registers, claims and configures
+        // DMA channels 0 and 1, registers DMA_IRQ_0 exclusively on Core 1 via
+        // irq_set_exclusive_handler(), starts DMA, and connects the HSTX GPIOs.
+        //
+        // Calling video_output_start() from Core 0 races with all of that:
+        //   - Core 1 does  hstx_ctrl_hw->csr = 0  (disables HSTX)
+        //   - Core 0 does  hstx_ctrl_hw->csr |= EN  (enables HSTX)
+        //   → HSTX ends up disabled → no TMDS output.
+        //
+        //   - Core 1 calls dma_channel_configure(DMACH_PING, ...)
+        //   - Core 0 has already dma_channel_start(DMACH_PING)
+        //   → DMA runs against a channel being reconfigured → corrupt state.
+        //
+        //   - Core 0 calls irq_set_enabled(DMA_IRQ_0, true) (on Core 0)
+        //   - Core 1 calls irq_set_exclusive_handler(DMA_IRQ_0, handler) (on Core 1)
+        //   → DMA IRQ fires on Core 0 which has no handler → HardFault risk.
+        //
+        // Solution: Core 0 just sets the flag and waits. Core 1 handles everything.
         GPU_LOG("[display] signalling Core 1 to start (g_core1_video_ready=true)");
         GPU_LOG_FLUSH();
         g_core1_video_ready = true;
-        // Wait for Core 1 to push its "I'm about to enter core1_run" ack.
-        // This ensures video_output_start() is called after Core 1 is ready.
+        // Wait for Core 1 to push its "about to enter core1_run" ack.
+        // Core 1 pushes FIFO just before calling video_output_core1_run(), so
+        // by the time Core 0 receives this, Core 1 is entering the DVI loop.
         multicore_fifo_pop_blocking();
         s_core1_in_run_loop = true;
-        GPU_LOG("[display] Core 1 ack received — calling video_output_start()");
-        video_output_start();
-        GPU_LOG("[display] DVI output started");
-    } else {
-        // Subsequent calls: Core 1 is already running, just restart
-        GPU_LOG("[display] video_output_start (profile switch restart)");
-        video_output_start();
+        GPU_LOG("[display] Core 1 ack received — DVI bootstrap running on Core 1");
+        // video_output_core1_run() handles DVI startup; we do NOT call
+        // video_output_start() here. That function is only for stop→start cycles.
     }
+    // NOTE: For subsequent calls (s_core1_in_run_loop == true), video_output_start()
+    // is already called inside the mode-switch block above (Step 4a).
 
     GPU_LOG("[display] apply_profile complete");
 }

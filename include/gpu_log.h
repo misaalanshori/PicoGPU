@@ -18,7 +18,14 @@
   // Prefix every message so serial output is unambiguous.
   #define GPU_LOG(fmt, ...)  printf("[GPU] " fmt "\n", ##__VA_ARGS__)
   // Flush helper — useful before a potential crash point.
-  #define GPU_LOG_FLUSH()    do { stdio_flush(); } while(0)
+  // When PICO_STDIO_USB_STDOUT_TIMEOUT_US=0 (non-blocking writes), stdio_flush()
+  // still stalls Core 0 waiting for the USB host to drain the buffer — so we
+  // skip it. Individual printf() calls are already best-effort in this mode.
+  #if defined(PICO_STDIO_USB_STDOUT_TIMEOUT_US) && (PICO_STDIO_USB_STDOUT_TIMEOUT_US == 0)
+    #define GPU_LOG_FLUSH()  ((void)0)
+  #else
+    #define GPU_LOG_FLUSH()  do { stdio_flush(); } while(0)
+  #endif
 #else
   #define GPU_LOG(fmt, ...)  ((void)0)
   #define GPU_LOG_FLUSH()    ((void)0)
