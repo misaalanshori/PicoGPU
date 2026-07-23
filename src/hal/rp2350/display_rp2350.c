@@ -32,6 +32,7 @@
 
 #include "pico_hdmi/video_output_rt.h"
 #include "pico_hdmi/pixel_formats.h"
+#include "pico_hdmi/hstx_data_island_queue.h"
 
 #include "hardware/pll.h"
 #include "hardware/clocks.h"
@@ -172,6 +173,12 @@ void display_rp2350_apply_profile(const profile_t *prof) {
     uint32_t out_w = (prof->timing_id == TIMING_640x480_60) ? 640u : 1280u;
     uint32_t out_h = (prof->timing_id == TIMING_640x480_60) ? 480u : 720u;
 
+    // Video mode pointer — derived from timing, used in both the first-call
+    // path (pre-queued before video_output_init) and subsequent-call path.
+    const video_mode_t *vmode = (prof->timing_id == TIMING_640x480_60)
+                                ? &video_mode_480_p
+                                : &video_mode_720_p;
+
     // 1. Retune pll_usb for this profile's HSTX clock
     GPU_LOG("[display] Step 1: pll_init pll_usb vco=%luHz /(%u*%u)",
             (unsigned long)prof->pll_vco_hz, prof->pll_postdiv1, prof->pll_postdiv2);
@@ -192,11 +199,38 @@ void display_rp2350_apply_profile(const profile_t *prof) {
 
     if (!s_video_initialized) {
         // ── FIRST CALL: initialise pico_hdmi with the real geometry ──────────
-        GPU_LOG("[display] Step 3: video_output_init(%lu, %lu) — FIRST CALL",
+        //
+        // DVI mode: we have no audio subsystem, so skip HDMI data islands
+        // entirely. DVI mode uses simpler command lists and is compatible with
+        // any DVI/HDMI sink without data-island negotiation.
+        video_output_set_dvi_mode(true);
+        GPU_LOG("[display] DVI mode enabled (no audio data islands)");
+
+        // hstx_di_queue_init() MUST be called before video_output_init().
+        // video_output_init() calls configure_audio_packets() internally,
+        // which calls hstx_di_queue_set_sample_rate() etc. — those write to
+        // queue state that is uninitialised until hstx_di_queue_init() runs.
+        // Without this, build_all_command_lists() writes corrupt packet data
+        // into the vblank_di_* and vblank_acr_* command list buffers.
+        hstx_di_queue_init();
+        GPU_LOG("[display] Step 3a: hstx_di_queue_init done");
+
+        // CRITICAL ORDER: set_mode BEFORE video_output_init().
+        // video_output_init() consumes pending_mode as initial_mode so that
+        // Core 1's while(1) first iteration sees pending_mode == NULL and does
+        // NOT call apply_mode() → hstx_resync(). An unwanted hstx_resync()
+        // would reconnect GPIOs without fast slew / 12mA drive, breaking the
+        // TMDS signal before the monitor ever locks to it.
+        video_output_set_mode(vmode);
+        GPU_LOG("[display] Step 3b: set_mode pre-queued for video_output_init");
+
+        GPU_LOG("[display] Step 3c: video_output_init(%lu, %lu) — FIRST CALL",
                 (unsigned long)out_w, (unsigned long)out_h);
         GPU_LOG_FLUSH();
         video_output_init(out_w, out_h);
-        GPU_LOG("[display] Step 3: video_output_init done");
+        // pending_mode is now NULL (consumed by init as initial_mode).
+        // Core 1's while(1) will NOT see a pending mode switch.
+        GPU_LOG("[display] Step 3c: video_output_init done (pending_mode consumed)");
         GPU_LOG_FLUSH();
         video_output_set_scanline_callback(scanline_cb);
         video_output_set_vsync_callback(vsync_cb);
@@ -205,13 +239,10 @@ void display_rp2350_apply_profile(const profile_t *prof) {
     } else {
         // ── SUBSEQUENT CALL: Core 1 is in run loop, stop DVI first ──────────
         GPU_LOG("[display] video_output_stop (profile switch)");
+        GPU_LOG_FLUSH();
         video_output_stop();
+        GPU_LOG("[display] video_output_stop done");
     }
-
-    // 3/4. Set video mode
-    const video_mode_t *vmode = (prof->timing_id == TIMING_640x480_60)
-                                ? &video_mode_480_p
-                                : &video_mode_720_p;
 
     if (s_core1_in_run_loop) {
         // ── SUBSEQUENT CALL: Core 1 is stopped (video_output_stop was just called).
@@ -242,13 +273,9 @@ void display_rp2350_apply_profile(const profile_t *prof) {
         } else {
             GPU_LOG("[display] Step 4a: mode switch confirmed by Core 1");
         }
-    } else {
-        // Core 1 not yet in run loop — set mode directly
-        GPU_LOG("[display] Step 4b: set_mode (direct, Core1 not running yet)");
-        GPU_LOG_FLUSH();
-        video_output_set_mode(vmode);
-        GPU_LOG("[display] Step 4b: set_mode done");
     }
+    // else: first call — set_mode was already called before video_output_init()
+    //       and was consumed by init as initial_mode. No action needed here.
 
     // 5. Set HSTX pixel format expand registers
     uint32_t expand_tmds, expand_shift;
