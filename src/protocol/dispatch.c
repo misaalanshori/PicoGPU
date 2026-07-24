@@ -73,6 +73,8 @@ static inline void put_u16le(uint8_t *buf, uint16_t v) {
 // Capabilities bitmask from FEATURE_* flags (spec §12.2)
 // =============================================================================
 static uint32_t build_capabilities(void) {
+    // Bit layout — MUST match the host SDK's gpu_opcodes.h GPU_CAP_* defines.
+    // Do NOT renumber these bits; the SDK is the source of truth.
     uint32_t caps = 0;
 #if FEATURE_TARGET_RP2350
     caps |= (1u << 0);
@@ -83,44 +85,31 @@ static uint32_t build_capabilities(void) {
 #if FEATURE_FPU_PRIMITIVES
     caps |= (1u << 2);
 #endif
-#if FEATURE_ARBITRARY_ROTATION
-    caps |= (1u << 3);
-#endif
-#if FEATURE_VECTOR_FONTS
-    caps |= (1u << 4);
-#endif
-#if FEATURE_PAWN_VM
-    caps |= (1u << 5);
-#endif
-#if FEATURE_PAWN_FLOAT
-    caps |= (1u << 6);
-#endif
-#if FEATURE_ST7796_COMPAT
-    caps |= (1u << 7);
-#endif
+    // bits 3-7: ARBITRARY_ROTATION, VECTOR_FONTS, PAWN_VM, PAWN_FLOAT, ST7796_COMPAT
+    // (not implemented; leave 0 so host correctly shows them as absent)
 #if FEATURE_DITHERING
-    caps |= (1u << 11);
+    caps |= (1u << 11);  // GPU_CAP_DITHERING
 #endif
 #if FEATURE_DISPLAY_LIST
-    caps |= (1u << 12);
+    caps |= (1u << 12);  // GPU_CAP_DISPLAY_LIST
 #endif
 #if FEATURE_NAMED_VRAM
-    caps |= (1u << 13);
+    caps |= (1u << 13);  // GPU_CAP_NAMED_VRAM
 #endif
 #if FEATURE_BEGIN_END_FRAME
-    caps |= (1u << 14);
+    caps |= (1u << 14);  // GPU_CAP_BEGIN_END_FRAME
 #endif
 #if FEATURE_FRAME_STATS
-    caps |= (1u << 15);
+    caps |= (1u << 15);  // GPU_CAP_FRAME_STATS
 #endif
 #if FEATURE_EVENT_BUFFER
-    caps |= (1u << 16);
+    caps |= (1u << 16);  // GPU_CAP_EVENT_BUFFER
 #endif
 #if FEATURE_VM_PARALLEL_CORE1
-    caps |= (1u << 18);
+    caps |= (1u << 18);  // GPU_CAP_VM_PARALLEL_CORE1
 #endif
 #if FEATURE_VM_COOPERATIVE
-    caps |= (1u << 19);
+    caps |= (1u << 19);  // GPU_CAP_VM_COOPERATIVE
 #endif
     return caps;
 }

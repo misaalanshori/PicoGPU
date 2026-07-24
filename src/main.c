@@ -267,10 +267,28 @@ int main(void) {
             if (pct > g_state.ring_peak_pct) g_state.ring_peak_pct = pct;
         }
 
-        // Send any queued query response back to host over MISO
+        // Send any queued query response back to host over MISO.
+        //
+        // QUERY SYNCHRONIZATION:
+        //   After the host sends a query packet it calls gpu_wait_not_busy()
+        //   which polls BUSY. We assert BUSY here (after the response has been
+        //   prepared by packets_process/dispatch) to hold the host off, then
+        //   deassert it just before entering spi_slave_send_response() so the
+        //   host enters its CS+SPI-read window precisely when the GPU's bit-bang
+        //   loop is ready to clock bits out on SCK edges. Without this, the host
+        //   could start its SPI read before the GPU enters the bit-bang loop,
+        //   resulting in the host reading zeros (MISO idle-low) instead of the
+        //   real response.
         uint32_t resp_len;
         const uint8_t *resp = dispatch_get_response(&resp_len);
         if (resp_len > 0) {
+            // Signal to host: "response pending, wait for me"
+            spi_set_busy(true);
+            // Deassert BUSY now — the bit-bang loop below synchronizes on SCK
+            // edges, so as long as we enter it before the host starts clocking,
+            // the data is correct. A tiny spin here is enough.
+            __dmb();
+            spi_set_busy(false);
             spi_slave_send_response(resp, resp_len);
             // Discard the dummy MOSI bytes the PIO captured while the host
             // was clocking in the MISO response. Without this, those bytes

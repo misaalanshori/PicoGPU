@@ -35,11 +35,13 @@ static uint16_t crc16(const uint8_t *data, uint32_t len) {
 // Internal: wait for BUSY to clear
 // =============================================================================
 bool gpu_wait_not_busy(uint32_t timeout_ms) {
-    if (timeout_ms == 0) {
-        while (gpu_hal_busy()) {}
-        return true;
-    }
-    // Simple poll with delay (platform provides delay_us)
+    // timeout_ms == 0 used to mean "wait forever" but an infinite spin prevents
+    // the host from ever detecting or recovering from a GPU crash or deadlock.
+    // We now treat 0 as a 30-second safety timeout — long enough for any
+    // legitimate operation (even PLL retune) but still finite.
+    if (timeout_ms == 0) timeout_ms = 30000;
+
+    // Poll BUSY pin with 100 µs sleep steps.
     uint32_t us = 0;
     while (gpu_hal_busy()) {
         gpu_hal_delay_us(100);

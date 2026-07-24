@@ -6,7 +6,7 @@
 // =============================================================================
 // Covers ASCII 0x20 (space) through 0x7F (DEL marker)
 // 96 characters x 8 bytes each = 768 bytes, stored in flash (XIP)
-// Each byte represents one row; bit 7 = leftmost column.
+// Each byte represents one row; bit 0 = leftmost column.
 
 #define FONT_8X8_FIRST_CHAR  0x20
 #define FONT_8X8_LAST_CHAR   0x7E

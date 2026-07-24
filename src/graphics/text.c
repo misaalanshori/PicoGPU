@@ -70,7 +70,7 @@ void handle_render_text(const uint8_t *payload, uint16_t len)
             uint8_t bits = font_default_8x8[glyph_idx][row];
 
             for (uint8_t col = 0u; col < FONT_8X8_CHAR_WIDTH; col++) {
-                if ((bits >> (7u - col)) & 1u) {
+                if ((bits >> col) & 1u) {
                     // With scale: draw a scale×scale block
                     for (uint8_t sy = 0u; sy < scale; sy++) {
                         for (uint8_t sx = 0u; sx < scale; sx++) {
