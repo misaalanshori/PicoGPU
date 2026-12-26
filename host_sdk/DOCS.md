@@ -61,12 +61,12 @@ PicoGPU is a dedicated graphics coprocessor built on Raspberry Pi RP2350 (or RP2
 | Signal | Direction | GPU GPIO | Purpose |
 |---|---|---|---|
 | MOSI | Host → GPU | GP0 | SPI data in |
-| CS | Host → GPU | GP1 | Transaction framing — assert LOW during packet |
+| CS | Host → GPU | GP1 | Frames every packet and every response (one CS-low window each) |
 | SCK | Host → GPU | GP2 | SPI clock (24–30+ MHz) |
-| MISO | GPU → Host | GP3 | Query responses only |
-| D/C | Host → GPU | GP4 | LOW = opcode byte; HIGH = payload bytes |
-| BUSY | GPU → Host | GP5 | HIGH when ring buffer ≥80% full or during INITIALIZING |
-| TE | GPU → Host | GP6 | Pulses HIGH during VBLANK (~0.7–1.4 ms) |
+| MISO | GPU → Host | GP3 | Query responses; driven only while CS is LOW |
+| D/C | Host → GPU | GP4 | Reserved, ignored by the firmware |
+| BUSY | GPU → Host | GP5 | HIGH = do not start a transaction (see §8) |
+| TE | GPU → Host | GP6 | HIGH for the whole VBLANK (1.43 ms at 480p, 0.67 ms at 720p) |
 | RESET | Host → GPU | GP7 | Active LOW; returns GPU to UNINITIALIZED immediately |
 | DVI CK− | GPU → Monitor | GP12 | Clock differential pair |
 | DVI CK+ | GPU → Monitor | GP13 | |
@@ -85,24 +85,23 @@ PicoGPU is a dedicated graphics coprocessor built on Raspberry Pi RP2350 (or RP2
 
 ### 2.2 D/C Pin Protocol
 
-D/C is a hardware packet-framing signal that the GPU reads alongside MOSI:
-- Hold D/C **LOW** for the sync byte (`0xAA`) and opcode byte.
-- Hold D/C **HIGH** for the payload length bytes, payload bytes, and CRC bytes.
-
-> **Note (Current Limitation):** The current firmware reads D/C as a GPIO input but does not yet use it for hardware parser resync. The parser relies on the `0xAA` sync scan + CRC rejection as its primary resync mechanism. D/C-based hard resync is planned. Host drivers should still assert D/C correctly for future compatibility.
+D/C is wired but ignored. CS already gives the GPU hard packet boundaries: each CS-low window is one packet, so a damaged packet cannot affect the next one. Leave D/C at a constant level.
 
 ### 2.3 SPI Electrical
 
 - Mode 0 (CPOL=0, CPHA=0) — data sampled on rising SCK edge.
 - MSB first.
-- CS must be HIGH between packets.
+- CS must be HIGH between packets, and around each response read.
+- Commands are tested at 20 MHz. Read responses more slowly (the demo uses 8 MHz): MISO data has to travel from the GPU to the host within half a clock, while MOSI data has a full half clock of setup time.
 - DVI outputs require 220Ω series resistors on all 8 signal lines.
 
 ### 2.4 RESET Pin
 
 - Active LOW; hold for at least 1 µs.
 - Immediately returns GPU to UNINITIALIZED regardless of current state.
-- Works even if the SPI parser is stuck or the main loop is hung.
+- BUSY goes HIGH on the falling edge and LOW once the GPU is UNINITIALIZED. Packets still queued are discarded.
+- Works even if the main loop is hung: a watchdog then reboots the chip after 1 s.
+- After a RESET or power-up, call `gpu_wait_ready()`. For the first fraction of a second after power-on the GPU does not drive BUSY yet.
 
 ---
 
@@ -128,29 +127,39 @@ Every command sent from host to GPU has the following frame:
 
 1. Poll BUSY LOW before asserting CS.
 2. Assert CS LOW.
-3. Send sync byte, opcode, length, payload, CRC in a single continuous SPI transaction.
+3. Send sync byte, opcode, length, payload, CRC. Gaps between bytes are fine as long as CS stays LOW.
 4. Deassert CS HIGH.
 
 The SDK's `gpu_send_command()` handles steps 1–4 automatically.
 
 ### 3.3 Packet Size Limit
 
-The GPU's ring buffer is 4096 bytes. The parser rejects any packet whose payload exceeds 4096 bytes (`ERR_PAYLOAD_TOO_LARGE`). Commands with larger payloads (e.g. `UPLOAD_VRAM`, `BLIT_SPRITE`) are automatically split into multiple packets by the SDK. Do not exceed this limit in raw packet construction.
+The parser rejects any packet whose payload exceeds 4096 bytes (`ERR_PAYLOAD_TOO_LARGE`). Commands with larger payloads (e.g. `UPLOAD_VRAM`, `BLIT_SPRITE`) are automatically split into multiple packets by the SDK. Do not exceed this limit in raw packet construction.
 
 ### 3.4 Query Response Protocol
 
-Commands `0xE0`–`0xEA` return data on MISO. The exchange:
+Commands `0xE0`–`0xEA`, `VRAM_ALLOC_NAMED` and `VRAM_LOOKUP` return data on MISO. The exchange:
 
-1. Send the query packet (steps 1–4 above).
-2. Release CS.
-3. Poll BUSY LOW.
-4. Wait ≥50 µs (guard time for Core 0 to prepare the response).
-5. Assert CS, clock dummy bytes on MOSI, read response bytes on MISO.
-6. Release CS.
+1. Send the query packet (steps 1–4 above). BUSY is HIGH from the start of the packet.
+2. Wait for BUSY LOW. The GPU releases it only when the response is ready, however much work was queued before the query.
+3. Assert CS, clock in the response while sending `0x00`, deassert CS.
 
-Response sizes are fixed per opcode and known at compile time. There is no length prefix in the response. The SDK's `gpu_query()` handles this sequence.
+```
+┌─────────────┬─────────┬─────────────┬──────────┐
+│ Marker (1B) │ Len (1B)│ Payload (N) │  CRC-16  │
+└─────────────┴─────────┴─────────────┴──────────┘
+```
 
-> **Caution:** The 50 µs guard is a conservative placeholder. Under very heavy ring buffer load, Core 0 scheduling latency may be longer. If you observe stale responses, increase the guard time.
+| Marker | Meaning | Payload |
+|---|---|---|
+| `0xA5` | Query answered | The response documented for the opcode |
+| `0x5A` | Query rejected | 1 byte: error code |
+
+The CRC covers length and payload (same polynomial as packets). Anything else means no valid response: an idle, floating or disconnected MISO line can never look like an answer. A response is available for one CS window; if the host sends another command instead, it is discarded.
+
+`gpu_query()` handles all of this and retries if a frame was corrupted.
+
+> **Compatibility:** response framing was introduced in firmware 1.1.0. Firmware and host SDK must be updated together.
 
 ---
 
@@ -293,19 +302,19 @@ The bpp class determines framebuffer byte size. The actual pixel *encoding* (RGB
 
 | Profile ID | Constant | Logical Res | Output | Scale | Buffering | FB Size | VRAM (VM off) |
 |---|---|---|---|---|---|---|---|
-| `0x01` | `GPU_PROFILE_320x240_DOUBLE` | 320×240 | 640×480@60 | 2×2 | Double | 75 KB | 314 KB |
-| `0x02` | `GPU_PROFILE_640x480_SINGLE` | 640×480 | 640×480@60 | 1×1 | Single | 300 KB | 164 KB |
-| `0x03` | `GPU_PROFILE_320x180_DOUBLE` | 320×180 | 1280×720@60 | 4×4 | Double | 112.5 KB | 351.5 KB |
-| `0x04` | `GPU_PROFILE_640x360_SINGLE` | 640×360 | 1280×720@60 | 2×2 | Single | 225 KB | 239 KB |
-| `0x05` | `GPU_PROFILE_640x360_DOUBLE` | 640×360 | 1280×720@60 | 2×2 | Double | 450 KB | 18 KB |
+| `0x01` | `GPU_PROFILE_320x240_DOUBLE` | 320×240 | 640×480@60 | 2×2 | Double | 2× 75 KB | 278 KB |
+| `0x02` | `GPU_PROFILE_640x480_SINGLE` | 640×480 | 640×480@60 | 1×1 | Single | 300 KB | 128 KB |
+| `0x03` | `GPU_PROFILE_320x180_DOUBLE` | 320×180 | 1280×720@60 | 4×4 | Double | 2× 56 KB | 320 KB |
+| `0x04` | `GPU_PROFILE_640x360_SINGLE` | 640×360 | 1280×720@60 | 2×2 | Single | 225 KB | 205 KB |
 
 #### 16bpp Profiles (RP2350 only, requires `FEATURE_RGB565`)
 
 | Profile ID | Constant | Logical Res | Output | Scale | Buffering | FB Size | VRAM (VM off) |
 |---|---|---|---|---|---|---|---|
-| `0x11` | `GPU_PROFILE_320x240_16BPP` | 320×240 | 640×480@60 | 2×2 | Double | 150 KB | 164 KB |
-| `0x12` | `GPU_PROFILE_320x180_16BPP` | 320×180 | 1280×720@60 | 4×4 | Double | 225 KB | 239 KB |
-| `0x13` | `GPU_PROFILE_640x360_16BPP` | 640×360 | 1280×720@60 | 2×2 | Single | 450 KB | 18 KB |
+| `0x11` | `GPU_PROFILE_320x240_16BPP` | 320×240 | 640×480@60 | 2×2 | Double | 2× 150 KB | 128 KB |
+| `0x12` | `GPU_PROFILE_320x180_16BPP` | 320×180 | 1280×720@60 | 4×4 | Double | 2× 112.5 KB | 205 KB |
+
+> `0x05` (640×360 double, 8bpp) and `0x13` (640×360, 16bpp) are reserved: their framebuffers need 450 KB, more than the SRAM left after system use.
 
 > `0xFF` — returned by `GET_PROFILE` when UNINITIALIZED. Not a valid `SYSTEM_CONFIG` argument.
 
@@ -317,7 +326,8 @@ Sending an unknown profile ID returns `ERR_UNSUPPORTED_PROFILE` and the GPU stay
 - Two framebuffers — one displayed (front), one drawn into (back).
 - `SWAP_BUFFERS` atomically flips them at the next VBLANK. Zero tearing.
 - `SWAP_BUFFERS_IMMEDIATE` flips immediately (may tear). Useful when timing via TE pin.
-- The back buffer persists between frames — only changed pixels need to be redrawn.
+- Commands that draw after a swap request wait for the flip, so a finished frame is never drawn over. This paces a fast host to the display refresh; BUSY holds it back meanwhile.
+- Each buffer keeps its content across flips. **Draw static content every frame** (or into both buffers): drawing it once and then calling `gpu_end_frame()` repeatedly alternates between a full and an empty buffer.
 
 **Single buffer (`_SINGLE` profiles):**
 - One framebuffer — the GPU renders and displays from the same memory.
@@ -337,14 +347,12 @@ The sprite cache (VRAM) is a flat byte array in SRAM, sized by the profile and w
 
 | Profile | VRAM available (VM reserved) | VRAM available (VM not reserved) |
 |---|---|---|
-| `0x01` 320×240 Double 8bpp | 250 KB | 314 KB |
-| `0x02` 640×480 Single 8bpp | 100 KB | 164 KB |
-| `0x03` 320×180 Double 8bpp | 223.5 KB | 351.5 KB |
-| `0x04` 640×360 Single 8bpp | 175 KB | 239 KB |
-| `0x05` 640×360 Double 8bpp | 0 (VM not supported) | 18 KB |
-| `0x11` 320×240 Double 16bpp | 100 KB | 164 KB |
-| `0x12` 320×180 Double 16bpp | 175 KB | 239 KB |
-| `0x13` 640×360 Single 16bpp | 0 (VM not supported) | 18 KB |
+| `0x01` 320×240 Double 8bpp | 222 KB | 278 KB |
+| `0x02` 640×480 Single 8bpp | 76 KB | 128 KB |
+| `0x03` 320×180 Double 8bpp | 200 KB | 320 KB |
+| `0x04` 640×360 Single 8bpp | 152 KB | 205 KB |
+| `0x11` 320×240 Double 16bpp | 80 KB | 128 KB |
+| `0x12` 320×180 Double 16bpp | 152 KB | 205 KB |
 
 Sprite capacity examples:
 
@@ -367,8 +375,9 @@ gpio_put(RESET_PIN, 0);
 gpu_hal_delay_us(10);
 gpio_put(RESET_PIN, 1);
 
-// Step 2 — Wait for BUSY to go LOW (GPU is in UNINITIALIZED, ready)
-gpu_wait_not_busy(1000);   // 1-second timeout
+// Step 2 — Wait until the GPU answers. A build with logging enabled waits up to
+// 6 s at power-up for a serial monitor.
+gpu_wait_ready(10000);
 
 // Step 3 — Optional: query capabilities to auto-detect firmware variant
 uint32_t caps = gpu_get_capabilities();
@@ -417,12 +426,13 @@ gpu_set_pixel_format(GPU_PIXEL_FORMAT_RGB332);
 
 ## 8. Flow Control — BUSY Pin
 
-The GPU exposes a BUSY pin to prevent ring buffer overflow.
+BUSY tells the host whether it may start a transaction.
 
-- **BUSY HIGH:** The ring buffer is ≥80% full (≥3,277 of 4,096 bytes occupied), OR the GPU is in INITIALIZING.
-- **BUSY LOW:** Safe to send the next packet.
+- **BUSY rises in hardware as soon as CS falls**, so it is HIGH during and directly after every packet. There is no moment at which a host that checks BUSY can get ahead of the GPU.
+- **BUSY falls** once the GPU can take another maximum-size packet, usually within a few microseconds. After a query it falls when the response is ready; after `SYSTEM_CONFIG` or `SOFT_RESET`, when that has finished.
+- It is also HIGH while the GPU boots and from the falling edge of RESET until the reset is done.
 
-The SDK's `gpu_send_command()` calls `gpu_wait_not_busy(0)` (infinite wait) before asserting CS. You do not normally need to poll BUSY manually.
+Never start a transaction while BUSY is HIGH. The SDK's `gpu_send_command()` waits (30 s safety limit) before asserting CS, so you do not normally poll BUSY yourself.
 
 ### 8.1 When to Poll BUSY Manually
 
@@ -466,7 +476,7 @@ Initializes the GPU with the specified profile. Triggers INITIALIZING. Blocks un
 void gpu_soft_reset(void);
 ```
 
-Returns the GPU to UNINITIALIZED. Clears all state (see §5.5). Equivalent to a hardware RESET when the SPI link is healthy. Does **not** block — after calling, poll BUSY or wait a fixed delay before sending `SYSTEM_CONFIG`.
+Returns the GPU to UNINITIALIZED. Clears all state (see §5.5). Equivalent to a hardware RESET when the SPI link is healthy. BUSY stays HIGH until it is done, so the next command waits automatically.
 
 ### 9.3 `gpu_begin_frame()` / `gpu_end_frame()`
 
@@ -1001,7 +1011,7 @@ If `font_id` is invalid, the response is all zeros and `GET_STATUS` returns `ERR
 void gpu_swap_buffers(void);
 ```
 
-In double-buffer profiles: requests a front/back buffer swap at the next VBLANK. The swap happens atomically in the GPU's VSYNC callback — zero tearing. After swapping, the new back buffer retains its previous content (the old front buffer).
+In double-buffer profiles: requests a front/back buffer swap at the next VBLANK. The swap happens at the start of vertical blanking — zero tearing. After swapping, the new back buffer retains its previous content (the old front buffer).
 
 No-op in single-buffer profiles.
 
@@ -1030,7 +1040,7 @@ void te_irq_handler(void) {
 
 The VBLANK window is approximately:
 - **640×480@60:** ~1.4 ms (45 lines × 31.8 µs/line)
-- **1280×720@60:** ~0.7 ms (25 lines × 27.8 µs/line)
+- **1280×720@60:** ~0.67 ms (30 lines × 22.2 µs/line)
 
 For single-buffer profiles, budget your frame to fit within this window for tear-free output.
 
@@ -1305,8 +1315,8 @@ Returns per-frame performance metrics. Requires `ENABLE_FRAME_STATS` to have bee
 |---|---|---|
 | `render_ms` | uint16 | Frame render time in milliseconds |
 | `ring_peak_pct` | uint8 | Peak ring buffer fill % this frame (0–100). If consistently near 100, the host is sending too fast |
-| `missed_frames` | uint8 | Frames where SWAP_BUFFERS didn't complete in the VBLANK window |
-| `frame_count` | uint32 | Total frames since `ENABLE_FRAME_STATS` was last enabled |
+| `missed_frames` | uint8 | Display refreshes that passed while a frame was still being drawn (saturates at 255) |
+| `frame_count` | uint32 | `END_FRAME` commands since `ENABLE_FRAME_STATS` was last enabled |
 
 **Response:** 8 bytes. Returns `false` on timeout.
 

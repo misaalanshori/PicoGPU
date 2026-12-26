@@ -15,7 +15,7 @@ Your MCU  ──── SPI ────►  PicoGPU (RP2350)  ──── DVI/H
               ◄──── MISO ─────                ◄──── BUSY/TE ─────
 ```
 
-**Current implementation status:** Phases 0–3 complete. Pawn VM scripting (Phase 4) is defined and stubbed.
+**Current implementation status:** Phases 0–3 complete. Every output profile and demo scene passes the [timing simulator](sim/README.md), which runs the real firmware on a PC. Pawn VM scripting (Phase 4) is defined and stubbed.
 
 ---
 
@@ -35,10 +35,10 @@ Your MCU  ──── SPI ────►  PicoGPU (RP2350)  ──── DVI/H
 | GP0 | MOSI | Host → GPU | SPI data in |
 | GP1 | CS | Host → GPU | Active LOW, managed per-packet |
 | GP2 | SCK | Host → GPU | SPI clock |
-| GP3 | MISO | GPU → Host | Query responses only |
-| GP4 | D/C | Host → GPU | LOW = command byte, HIGH = payload |
-| GP5 | BUSY | GPU → Host | HIGH when ring buffer ≥80% full or during init |
-| GP6 | TE | GPU → Host | Pulses HIGH during VBLANK |
+| GP3 | MISO | GPU → Host | Query responses; driven only while CS is LOW |
+| GP4 | D/C | Host → GPU | Reserved (ignored; CS frames packets) |
+| GP5 | BUSY | GPU → Host | HIGH = do not start a transaction |
+| GP6 | TE | GPU → Host | HIGH for the whole VBLANK |
 | GP7 | RESET | Host → GPU | Active LOW; returns GPU to UNINITIALIZED |
 | GP12 | DVI CK− | GPU → Monitor | Clock differential pair |
 | GP13 | DVI CK+ | GPU → Monitor | |
@@ -67,7 +67,7 @@ cd PicoGPU
 pio run -e rp2350_fast
 ```
 
-The default `rp2350_fast` environment builds with all Phase 0–3 features enabled and the optional 432 MHz CPU overclock.
+The default `rp2350_fast` environment builds with all Phase 0–3 features enabled at 384 MHz / 1.30 V.
 
 ### Flash
 
@@ -87,7 +87,8 @@ All features are enabled or disabled at compile time via `-D` flags in `platform
 
 | Flag | Default | Description |
 |---|---|---|
-| `CPU_SPEED_FAST` | `1` | 432 MHz @ 1.40 V (overclock). Set `0` for spec-safe 384 MHz @ 1.30 V |
+| `CPU_SPEED_FAST` | `0` | `1` = 432 MHz @ 1.40 V (overclock). `0` = 384 MHz @ 1.30 V |
+| `GPU_LOG_COMMANDS` | `0` | Log every received command over USB serial (slow) |
 | `FEATURE_TARGET_RP2350` | `1` | RP2350 build — enables HSTX, hardware FPU paths |
 | `FEATURE_RGB565` | `1` | 16bpp profiles available |
 | `FEATURE_FPU_PRIMITIVES` | `1` | Bézier curves, gradient fills, Gouraud triangle |
@@ -103,7 +104,7 @@ All features are enabled or disabled at compile time via `-D` flags in `platform
 | `FEATURE_VECTOR_FONTS` | `0` | stb_truetype scalable fonts (planned) |
 | `FEATURE_PAWN_VM` | `0` | Pawn scripting VM (Phase 4, planned) |
 
-> Setting `CPU_SPEED_FAST=0` disables the VREG limit override and runs at 384 MHz / 1.30 V, which is within Raspberry Pi's documented RP2350 envelope.
+> Video timing does not depend on the CPU clock. The higher speed only makes drawing faster.
 
 ---
 
@@ -116,8 +117,8 @@ Crystal (12 MHz)
 ├── pll_sys  → clk_sys   = 432 MHz (CPU_SPEED_FAST=1) or 384 MHz
 │            → clk_usb   = 48 MHz  (pll_sys / 9 or / 8)
 │            → clk_adc   = 48 MHz
-└── pll_usb  → clk_hstx  = 372 MHz  (720p60:  VCO=1116 MHz / 3 / 1)
-                         or 126 MHz  (480p60:  VCO=756 MHz  / 6 / 1)
+└── pll_usb  → clk_hstx  = 372 MHz  (720p60:  VCO=1488 MHz / 4 / 1)
+                         or 126 MHz  (480p60:  VCO=1512 MHz / 6 / 2)
 ```
 
 `pll_usb` is reclaimed for the HSTX pixel clock. `clk_usb` is rerouted to derive from `pll_sys` instead. The QMI (QSPI flash) clock divider is set to 4 before raising `pll_sys` to keep flash access at ≤108 MHz.
@@ -134,19 +135,19 @@ A profile defines the logical render resolution, the physical DVI output timing,
 
 | Profile ID | Const | Render Res | Output | Scale | Buffering | FB Size | VRAM (no VM) |
 |---|---|---|---|---|---|---|---|
-| `0x01` | `GPU_PROFILE_320x240_DOUBLE` | 320×240 | 640×480@60 | 2× | Double | 75 KB | 314 KB |
-| `0x02` | `GPU_PROFILE_640x480_SINGLE` | 640×480 | 640×480@60 | 1× | Single | 300 KB | 164 KB |
-| `0x03` | `GPU_PROFILE_320x180_DOUBLE` | 320×180 | 1280×720@60 | 4× | Double | 56 KB | 352 KB |
-| `0x04` | `GPU_PROFILE_640x360_SINGLE` | 640×360 | 1280×720@60 | 2× | Single | 225 KB | 239 KB |
-| `0x05` | `GPU_PROFILE_640x360_DOUBLE` | 640×360 | 1280×720@60 | 2× | Double | 450 KB | 18 KB |
+| `0x01` | `GPU_PROFILE_320x240_DOUBLE` | 320×240 | 640×480@60 | 2× | Double | 2× 75 KB | 278 KB |
+| `0x02` | `GPU_PROFILE_640x480_SINGLE` | 640×480 | 640×480@60 | 1× | Single | 300 KB | 128 KB |
+| `0x03` | `GPU_PROFILE_320x180_DOUBLE` | 320×180 | 1280×720@60 | 4× | Double | 2× 56 KB | 320 KB |
+| `0x04` | `GPU_PROFILE_640x360_SINGLE` | 640×360 | 1280×720@60 | 2× | Single | 225 KB | 205 KB |
 
 ### 16bpp Profiles (RP2350 + `FEATURE_RGB565`)
 
 | Profile ID | Const | Render Res | Output | Scale | Buffering | FB Size | VRAM (no VM) |
 |---|---|---|---|---|---|---|---|
-| `0x11` | `GPU_PROFILE_320x240_16BPP` | 320×240 | 640×480@60 | 2× | Double | 150 KB | 164 KB |
-| `0x12` | `GPU_PROFILE_320x180_16BPP` | 320×180 | 1280×720@60 | 4× | Double | 225 KB | 239 KB |
-| `0x13` | `GPU_PROFILE_640x360_16BPP` | 640×360 | 1280×720@60 | 2× | Single | 450 KB | 18 KB |
+| `0x11` | `GPU_PROFILE_320x240_16BPP` | 320×240 | 640×480@60 | 2× | Double | 2× 150 KB | 128 KB |
+| `0x12` | `GPU_PROFILE_320x180_16BPP` | 320×180 | 1280×720@60 | 4× | Double | 2× 112.5 KB | 205 KB |
+
+IDs `0x05` (640×360 double, 8bpp) and `0x13` (640×360, 16bpp) are reserved: their 450 KB framebuffers do not fit.
 
 **VRAM is the sprite/asset cache** — all remaining SRAM after framebuffer(s) and system overhead (~80 KB). Numbers above assume no VM heap reserved.
 
@@ -161,9 +162,9 @@ All host→GPU communication uses a fixed packet format:
 ```
 
 - CRC-16/CCITT (poly `0x1021`, init `0xFFFF`) covers opcode + length + payload — not the sync byte.
-- Maximum payload: 4096 bytes (ring buffer size).
-- The host must wait for BUSY LOW before each packet.
-- Query responses (opcodes `0xE0`–`0xEA`) are returned on MISO after a BUSY-clear + 50 µs guard.
+- Maximum payload: 4096 bytes. One packet per CS-low window.
+- The host must wait for BUSY LOW before each packet. BUSY rises in hardware when CS falls and drops when the GPU has room for another full packet.
+- Query responses are read in a second CS window once BUSY drops, framed as `[0xA5][len][payload][CRC-16]` (`0x5A` = rejected).
 
 The SDK in `PicoGPU/host_sdk/` handles all of this automatically.
 
@@ -174,8 +175,9 @@ The SDK in `PicoGPU/host_sdk/` handles all of this automatically.
 ```
 main.c
 ├── Core 0 — Command processing loop
-│   ├── spi_slave (PIO) → ring_buffer → packets.c (parse + CRC)
-│   ├── dispatch.c (state machine + opcode routing)
+│   ├── transport/spi_slave.c          — PIO receive / transmit / BUSY, DMA ring
+│   ├── protocol/packets.c             — CRC check, response framing
+│   ├── protocol/dispatch.c            — State machine + opcode routing
 │   │   ├── graphics/primitives.c      — 20 drawing primitives
 │   │   ├── graphics/primitives_fpu.c  — FPU: Bézier, gradient, Gouraud
 │   │   ├── graphics/blit.c            — BLIT_SPRITE, DRAW_VRAM_SPRITE
@@ -189,12 +191,10 @@ main.c
 │   │   ├── assets/display_list.c      — Record/playback command lists
 │   │   ├── memory/profiles.c          — SYSTEM_CONFIG, arena partition
 │   │   └── state/coprocessor_state.c  — Global GPU state
-│   └── MISO response dispatch
 │
-└── Core 1 — DVI output loop (never returns)
-    └── pico_hdmi HSTX DMA engine
-        ├── DMA ping-pong to HSTX FIFO
-        └── VBLANK callback → buffer swap, deferred flush
+├── Core 1 — VBLANK interrupts only: buffer flips and the TE pin
+│
+└── DMA — hal/rp2350/dvi_scanout.c: whole frames to HSTX, no CPU involved
 ```
 
 ### Pixel Write Pipeline
@@ -212,11 +212,17 @@ Every pixel written by a drawing command passes through this gate order in `effe
 
 **Fast path:** filled primitives and `FILL_SCREEN` use `effect_fill_hspan()` — scissor-clipped `memset`. Dithering, blend mode, and chroma key are **not** applied to span fills.
 
+### Video Output
+
+`dvi_scanout.c` describes a complete frame, blanking included, as a list of DMA control blocks. One DMA channel feeds them to a second one, which feeds HSTX, and the last block restarts the list. Pixels go straight from the framebuffer to HSTX; 2× and 4× horizontal scaling comes from the bus replicating 8/16-bit writes across the 32-bit HSTX word.
+
+No CPU code runs per line, so drawing, USB, flash access and interrupts cannot disturb the signal. A buffer flip rewrites the pixel addresses during vertical blanking, which leaves over 500 µs of slack. Output starts and stops on frame boundaries.
+
 ### Memory Layout (typical, 320×240 double-buffer, 8bpp, no VM)
 
 ```
 SRAM total:         520 KB
-System overhead:    ~80 KB  (pico_hdmi DMA, stack, BSS)
+System overhead:    ~80 KB  (24 KB scanout list, 8 KB SPI ring, USB, stacks)
 ──────────────────────────
 Arena:              ~440 KB
   Framebuffer A:    75 KB   (320×240×1)
@@ -245,7 +251,7 @@ Power-on / RESET / SOFT_RESET
 
 - **All query commands** (`0xE0`–`0xEA`) are accepted in any state.
 - **Drawing commands** require ACTIVE state; they return `ERR_NOT_INITIALIZED` otherwise.
-- **Hardware RESET** (GP7 active LOW) sets a flag polled by the main loop. Truly stuck Core 0 handlers are not recoverable without power cycling (watchdog not yet implemented).
+- **Hardware RESET** (GP7 active LOW) works even if a command handler is stuck: if the main loop does not react within 1 s, a watchdog reboots the chip.
 
 ---
 
@@ -254,11 +260,11 @@ Power-on / RESET / SOFT_RESET
 | Core | Role |
 |---|---|
 | **Core 0** | Command processing: drains SPI ring buffer, parses packets, routes opcodes, executes draw commands, manages MISO responses |
-| **Core 1** | DVI output: runs `pico_hdmi` HSTX DMA loop, handles VBLANK IRQ, executes deferred buffer swaps |
+| **Core 1** | Two interrupts per frame: flips buffers and raises TE when vertical blanking starts, lowers TE when it ends. Otherwise asleep |
 
-The two cores share the framebuffer pointer atomically. Core 0 writes to `g_fb_back`; Core 1 reads `g_fb_front` for DMA. `SWAP_BUFFERS` sets `g_state.swap_pending`; Core 1's VBLANK callback atomically swaps the pointers.
+`SWAP_BUFFERS` and `END_FRAME` set `g_state.swap_pending`; Core 1 flips the pointers at the next VBLANK. Until then, commands that draw wait, so the frame about to be shown is never overwritten.
 
-Core 0 raises the BUSY pin when the ring buffer exceeds 80% capacity. This is the primary backpressure mechanism — the host must respect it.
+Backpressure is in hardware: a PIO state machine raises BUSY the moment CS falls, and the firmware releases it once another full-size packet fits in the ring.
 
 ---
 
@@ -280,8 +286,9 @@ picoGPU/
 │   │   ├── memory/                 ← Arena allocator, profile table
 │   │   ├── protocol/               ← Packet parser, opcode dispatcher
 │   │   ├── state/                  ← GPU state struct
-│   │   ├── transport/              ← SPI PIO slave, ring buffer
-│   │   └── hal/rp2350/             ← Display HAL (HSTX, profile apply)
+│   │   ├── transport/              ← SPI PIO slave, DMA ring, flow control
+│   │   └── hal/rp2350/             ← Display HAL, DMA scanout engine
+│   ├── sim/                        ← PC simulator: runs firmware.elf, checks timing
 │   └── host_sdk/                   ← Host-side driver (plain C)
 │       ├── gpu_driver.h / .c       ← Public API + implementation
 │       ├── gpu_opcodes.h           ← Opcode/error/format constants (host copy)
@@ -308,12 +315,6 @@ The SDK is MCU-agnostic. Implement six HAL functions (`gpu_hal_spi_write`, `gpu_
 ---
 
 ## Known Hardware Caveats
-
-**D/C pin** — Wired but not yet used for hardware packet resync. The parser uses the `0xAA` sync scan + CRC-16 for corruption recovery. D/C-gated hard resync is planned.
-
-**SPI CS not PIO-gated** — The PIO SPI receiver samples on every SCK edge regardless of CS. Dummy MISO-read clocks can inject bytes. Mitigated by the sync + CRC mechanism; always deassert CS only at byte boundaries.
-
-**Hardware RESET limitation** — RESET (GP7) sets a flag polled by the Core 0 loop. A truly hung command handler (e.g. a pathological flood fill) will block RESET until it returns. Watchdog timer is not yet implemented.
 
 **Overclock** — `CPU_SPEED_FAST=1` runs at 432 MHz / 1.40 V, which requires `vreg_disable_voltage_limit()`. This exceeds the documented RP2350 envelope. Stability is silicon-specific. Use `CPU_SPEED_FAST=0` for the spec-compliant 384 MHz / 1.30 V configuration.
 
