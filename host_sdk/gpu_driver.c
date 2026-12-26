@@ -568,7 +568,7 @@ uint8_t gpu_get_events(gpu_event_record_t *out, uint8_t max_count) {
     for (uint8_t i = 0; i < n; i++) {
         const uint8_t *p = raw + 1 + i * 8;
         out[i].event_type   = p[0];
-        out[i].reserved     = p[1];
+        out[i].flags        = p[1];
         out[i].timestamp_ms = (uint16_t)p[2] | ((uint16_t)p[3] << 8);
         out[i].payload      = (uint32_t)p[4] | ((uint32_t)p[5]<<8)
                             | ((uint32_t)p[6]<<16) | ((uint32_t)p[7]<<24);
@@ -792,3 +792,107 @@ void gpu_exec_display_list(uint8_t slot_id) {
     gpu_send_command(GPU_OP_EXEC_DISPLAY_LIST, p, 1);
 }
 
+// =============================================================================
+// Phase 4: Scripts
+// =============================================================================
+#define LOAD_PROC_HDR_SIZE 10u
+#define LOAD_PROC_DATA_MAX (GPU_MAX_CHUNK_BYTES - LOAD_PROC_HDR_SIZE)
+#define VM_NAME_MAX        31u  // longest function name in Pawn
+#define VM_ARGS_MAX        8u
+
+// Send one chunk until the GPU confirms it. Returns its status code.
+static uint8_t load_chunk(const uint8_t *head, const uint8_t *data, uint32_t len) {
+    uint8_t status = GPU_ERR_CRC_MISMATCH;
+    for (int attempt = 0; attempt < 5; attempt++) {
+        send_packet(GPU_OP_LOAD_PROCEDURE, head, LOAD_PROC_HDR_SIZE, data, len);
+        status = gpu_get_status();
+        if (status != GPU_ERR_CRC_MISMATCH) break;  // a damaged packet changed nothing
+    }
+    return status;
+}
+
+bool gpu_load_procedure(uint8_t proc_id, const uint8_t *amx_data, uint32_t byte_count) {
+    for (int attempt = 0; attempt < 3; attempt++) {
+        gpu_vm_reset();  // so that "loaded" below can only mean this script
+        uint32_t offset = 0;
+        uint8_t  status;
+        do {
+            const uint32_t left  = byte_count - offset;
+            const uint32_t chunk = left < LOAD_PROC_DATA_MAX ? left : LOAD_PROC_DATA_MAX;
+            uint8_t h[LOAD_PROC_HDR_SIZE];
+            h[0] = proc_id;
+            for (int i = 0; i < 4; i++) {
+                h[1 + i] = (uint8_t)(offset >> (8 * i));
+                h[5 + i] = (uint8_t)(chunk >> (8 * i));
+            }
+            h[9] = chunk == left;
+            status = load_chunk(h, amx_data + offset, chunk);
+            offset += chunk;
+        } while (status == GPU_ERR_OK && offset < byte_count);
+
+        uint8_t state = 0;
+        if (status == GPU_ERR_OK && gpu_get_vm_state(&state, NULL) && state == GPU_VM_LOADED) return true;
+        // These would not change by trying again.
+        if (status == GPU_ERR_VM_UNAVAILABLE || status == GPU_ERR_OUT_OF_MEMORY ||
+            status == GPU_ERR_FEATURE_UNAVAILABLE || status == GPU_ERR_NOT_INITIALIZED) break;
+    }
+    return false;
+}
+
+// Function name with its terminator. Returns 0 if it is missing or too long.
+static uint32_t put_name(uint8_t *p, const char *name) {
+    uint32_t n = 0;
+    if (!name) return 0;
+    while (name[n]) {
+        if (n >= VM_NAME_MAX) return 0;
+        p[n] = (uint8_t)name[n];
+        n++;
+    }
+    p[n] = 0;
+    return n + 1u;
+}
+
+void gpu_exec_procedure(const char *name, const int32_t *args, uint8_t count) {
+    uint8_t p[VM_NAME_MAX + 1u + 4u * VM_ARGS_MAX];
+    uint32_t n = put_name(p, name);
+    if (n == 0 || count > VM_ARGS_MAX) return;
+    for (uint8_t i = 0; i < count; i++) {
+        const uint32_t v = (uint32_t)args[i];
+        p[n++] = (uint8_t)v;
+        p[n++] = (uint8_t)(v >> 8);
+        p[n++] = (uint8_t)(v >> 16);
+        p[n++] = (uint8_t)(v >> 24);
+    }
+    gpu_send_command(GPU_OP_EXEC_PROCEDURE, p, (uint16_t)n);
+}
+
+void gpu_schedule_procedure(const char *name, uint8_t trigger) {
+    uint8_t p[VM_NAME_MAX + 2u];
+    uint32_t n = put_name(p, name);
+    if (n == 0) return;
+    p[n++] = trigger;
+    gpu_send_command(GPU_OP_SCHEDULE_PROCEDURE, p, (uint16_t)n);
+}
+
+void gpu_unschedule_procedure(const char *name) {
+    uint8_t p[VM_NAME_MAX + 1u];
+    const uint32_t n = put_name(p, name ? name : "");
+    if (n == 0) return;
+    gpu_send_command(GPU_OP_UNSCHEDULE_PROCEDURE, p, (uint16_t)n);
+}
+
+void gpu_vm_reset(void) {
+    gpu_send_command(GPU_OP_VM_RESET, NULL, 0);
+}
+
+void gpu_set_vm_mode(uint8_t mode) {
+    gpu_send_command(GPU_OP_SET_VM_MODE, &mode, 1);
+}
+
+bool gpu_get_vm_state(uint8_t *state, uint8_t *heap_pct) {
+    uint8_t r[2];
+    if (!gpu_query(GPU_OP_GET_VM_STATE, NULL, 0, r, 2)) return false;
+    if (state)    *state    = r[0];
+    if (heap_pct) *heap_pct = r[1];
+    return true;
+}

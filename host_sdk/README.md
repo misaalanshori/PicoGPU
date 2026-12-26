@@ -27,6 +27,6 @@ gpu_render_text(10, 70, 0, 0xFFFF, 1, "Hello GPU");
 gpu_swap_buffers();
 ```
 
-The SDK and the firmware share a wire protocol: update both together (current: 1.1).
+The SDK and the firmware share a wire protocol: update both together (current: 1.2).
 
 **Full documentation:** see [`DOCS.md`](DOCS.md) — every API, every wire format, every behavior and caveat.

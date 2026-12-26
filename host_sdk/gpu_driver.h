@@ -174,7 +174,7 @@ void gpu_end_frame(void);
 // Event record — 8 bytes, matches GET_EVENTS (0xE9) wire format
 typedef struct {
     uint8_t  event_type;    // GPU_EVT_* code
-    uint8_t  reserved;      // always 0x00
+    uint8_t  flags;         // GPU_EVT_FLAG_*, otherwise 0
     uint16_t timestamp_ms;  // ms timestamp from GPU clock
     uint32_t payload;       // event-specific data
 } gpu_event_record_t;
@@ -185,6 +185,16 @@ typedef struct {
 #define GPU_EVT_VRAM_NEARLY_FULL 0x03u
 #define GPU_EVT_ERROR            0x04u
 #define GPU_EVT_BUFFER_OVERFLOW  0xFFu
+
+// GPU_EVT_VM_PROC_DONE: not a result. Procedure number <payload> was still busy
+// when its trigger came again, so it missed that one. Reported once in a row.
+#define GPU_EVT_FLAG_SKIPPED     0x01u
+
+// GPU_EVT_ERROR payload, when a script failed: error code, interpreter error
+// code (see DOCS.md section 26), and where in the bytecode it happened.
+#define GPU_EVT_ERROR_CODE(p)      ((uint8_t)(p))
+#define GPU_EVT_ERROR_VM_CODE(p)   ((uint8_t)((p) >> 8))
+#define GPU_EVT_ERROR_VM_OFFSET(p) ((uint16_t)((p) >> 16))
 
 // GET_EVENTS (0xE9): drain the GPU event buffer.
 // Sends the query, reads the variable-length response (B0=count, then N×8-byte records).
@@ -253,5 +263,38 @@ void gpu_vram_free_named(const char *name);
 void gpu_begin_display_list(uint8_t slot_id, uint32_t vram_offset, uint32_t max_bytes);
 void gpu_end_display_list(void);
 void gpu_exec_display_list(uint8_t slot_id);
+
+// =============================================================================
+// Phase 4 — Scripts (Pawn VM)
+// =============================================================================
+// Needs gpu_system_config(profile, GPU_RESERVE_VM_YES). Compile scripts with
+// PicoGPU/tools/pawnc.py.
+
+// Upload a compiled script, replacing the current one, and check that the GPU
+// accepted it. Damaged packets are repeated. proc_id must be 0. On failure
+// gpu_get_status() tells why.
+bool gpu_load_procedure(uint8_t proc_id, const uint8_t *amx_data, uint32_t byte_count);
+
+// Run a public function once, with up to 8 arguments. In blocking mode
+// gpu_get_status() then returns GPU_ERR_VM_FAULT if it failed. The return value
+// arrives as a GPU_EVT_VM_PROC_DONE event.
+void gpu_exec_procedure(const char *name, const int32_t *args, uint8_t count);
+
+// Run a public function at every trigger (GPU_TRIGGER_*), up to 8 functions.
+// If it returns something other than 0, that arrives as an event.
+void gpu_schedule_procedure(const char *name, uint8_t trigger);
+
+// Stop scheduling a function; NULL for all of them.
+void gpu_unschedule_procedure(const char *name);
+
+// Stop and forget the script. Works in every mode, also if it is stuck.
+void gpu_vm_reset(void);
+
+// GPU_VM_MODE_*. SYSTEM_CONFIG and RESET return to blocking mode.
+void gpu_set_vm_mode(uint8_t mode);
+
+// state: GPU_VM_UNAVAILABLE / EMPTY / LOADED; heap_pct: share of the VM heap
+// that the script and its stack occupy. Returns false if there was no answer.
+bool gpu_get_vm_state(uint8_t *state, uint8_t *heap_pct);
 
 

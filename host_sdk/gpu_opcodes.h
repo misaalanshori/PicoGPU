@@ -122,6 +122,25 @@
 #define GPU_ERR_VRAM_NAME_TABLE_FULL GPU_ERR_OUT_OF_MEMORY
 #define GPU_ERR_DISPLAY_LIST_FULL   GPU_ERR_OUT_OF_MEMORY
 #define GPU_ERR_UNSUPPORTED         GPU_ERR_FEATURE_UNAVAILABLE
+#define GPU_ERR_VM_NOT_LOADED       GPU_ERR_VM_UNAVAILABLE
+
+// =============================================================================
+// Scripts (Pawn VM)
+// =============================================================================
+// SET_VM_MODE
+#define GPU_VM_MODE_BLOCKING        0x00u  // a procedure finishes before the next command
+#define GPU_VM_MODE_COOPERATIVE     0x01u  // procedures and commands take turns
+#define GPU_VM_MODE_PARALLEL        0x02u  // procedures run on the GPU's second core
+
+// SCHEDULE_PROCEDURE
+#define GPU_TRIGGER_VBLANK          0x00u
+#define GPU_TRIGGER_BEGIN_FRAME     0x01u
+#define GPU_TRIGGER_END_FRAME       0x02u
+
+// GET_VM_STATE, first byte
+#define GPU_VM_UNAVAILABLE          0u     // no VM heap reserved
+#define GPU_VM_EMPTY                1u     // heap reserved, nothing loaded
+#define GPU_VM_LOADED               2u
 
 // =============================================================================
 // Protocol constants

@@ -32,7 +32,7 @@
 23. [Scissor Stack — Clip Rectangles](#23-scissor-stack--clip-rectangles)
 24. [RLE Encoding for Pixel Data](#24-rle-encoding-for-pixel-data)
 25. [Pixel Write Pipeline — Gate Order](#25-pixel-write-pipeline--gate-order)
-26. [VM Commands — Phase 4 Stub Reference](#26-vm-commands--phase-4-stub-reference)
+26. [Scripts — Pawn VM](#26-scripts--pawn-vm)
 27. [Capabilities Discovery](#27-capabilities-discovery)
 28. [Error Codes — Complete Reference](#28-error-codes--complete-reference)
 29. [Integration Patterns and Recipes](#29-integration-patterns-and-recipes)
@@ -899,6 +899,8 @@ Blits a sprite from VRAM to the framebuffer at `(x, y)`. The sprite data at `vra
 
 **Rotation notes:**
 - Orthogonal rotations (0°/90°/180°/270°) work on both RP2040 and RP2350. They use pure index arithmetic — no trigonometry.
+- Sprites that are not square swap width and height at 90° and 270°; `x`, `y` stays the top left corner. Flips are applied before the rotation.
+- Up to firmware 1.1.0, 90° and 270° mirrored the sprite instead of rotating it.
 - Arbitrary-angle rotation (e.g. 45°) is **RP2350 only**, compiled with `FEATURE_ARBITRARY_ROTATION`. Not supported via this API currently (future extension).
 
 **Clip rect and chroma key apply.**
@@ -1333,18 +1335,16 @@ Returns per-frame performance metrics. Requires `ENABLE_FRAME_STATS` to have bee
 ### 18.7 VM State
 
 ```c
-// Send manually:
-uint8_t r[2];
-gpu_query(GPU_OP_GET_VM_STATE, NULL, 0, r, 2);
-uint8_t vm_status     = r[0];  // 0=unavailable, 1=available/empty, 2=loaded
-uint8_t heap_used_pct = r[1];  // 0–100
+bool gpu_get_vm_state(uint8_t *state, uint8_t *heap_pct);
 ```
 
-| `r[0]` | Meaning |
+| `state` | Meaning |
 |---|---|
-| 0 | No VM heap reserved (RESERVE_VM=0, or profile has no VM slot) |
-| 1 | VM heap reserved and empty (no procedure loaded) |
-| 2 | Procedure loaded and ready |
+| `GPU_VM_UNAVAILABLE` (0) | No VM heap reserved |
+| `GPU_VM_EMPTY` (1) | VM heap reserved, no script loaded |
+| `GPU_VM_LOADED` (2) | Script loaded and ready |
+
+`heap_pct` is the share of the VM heap that the script and its stack occupy, 0–100. See [section 26](#26-scripts--pawn-vm).
 
 ---
 
@@ -1357,9 +1357,9 @@ The GPU maintains an unsolicited event ring buffer (capacity: 16 events). Events
 | Constant | Value | Payload | Meaning |
 |---|---|---|---|
 | `GPU_EVT_FRAME_COMPLETE` | `0x01` | frame_count (uint32) | Emitted at every VBLANK when frame stats are enabled |
-| `GPU_EVT_VM_PROC_DONE` | `0x02` | return value (uint32) | A scheduled or one-shot procedure completed |
+| `GPU_EVT_VM_PROC_DONE` | `0x02` | return value (int32) | A script procedure completed, or missed its trigger if `flags` contains `GPU_EVT_FLAG_SKIPPED` (section 26.4) |
 | `GPU_EVT_VRAM_NEARLY_FULL` | `0x03` | bytes_free (uint32) | VRAM < 20% free |
-| `GPU_EVT_ERROR` | `0x04` | error_code (uint32) | A command returned an error |
+| `GPU_EVT_ERROR` | `0x04` | error code in bits 0–7, details above | A script was stopped (section 26.4) |
 | `GPU_EVT_BUFFER_OVERFLOW` | `0xFF` | dropped_count (uint32) | Events were dropped due to ring overflow |
 
 ### 19.2 Draining Events
@@ -1624,77 +1624,169 @@ Bayer dithering applies a per-channel bias derived from the spatial position `(x
 
 ---
 
-## 26. VM Commands — Phase 4 Stub Reference
+## 26. Scripts — Pawn VM
 
-The Pawn VM (`FEATURE_PAWN_VM`) is defined in the firmware architecture but **not yet implemented in Phase 0–3**. All VM opcodes (`0x90`–`0x94` and `0x17`) currently return `ERR_FEATURE_UNAVAILABLE` and perform no action.
+*Firmware 1.2.0 or newer. Check `GPU_CAP_PAWN_VM`.*
 
-Do **not** use these commands in production firmware v1.x. They are documented here for completeness and future integration planning.
+A script is a small program that runs **on the GPU** and draws by itself. Load it once, let the GPU run it at every display refresh, and the host only sends what changes: a score, a position, a sensor value.
 
-### 26.1 SET_VM_MODE (0x17)
+Scripts are written in [Pawn](https://www.compuphase.com/pawn/), a simple C-like language. Its language guide is in the Pawn repository (`doc/Pawn_Language_Guide.pdf`).
+
+### 26.1 Example
+
+`counter.p`, on the GPU:
 
 ```c
-// Not yet available — returns ERR_FEATURE_UNAVAILABLE
-// Payload: [mode(1B)]
+#include <picogpu>
+
+new score
+
+public on_score(value)          // called by the host
+    score = value
+
+public on_vblank()              // called 60 times per second
+{
+    FillScreen(Rgb(0, 0, 64))
+    RenderText(10, 10, 0, Rgb(255, 255, 255), 2, "Score %d", score)
+    FillCircle(160 + VblankCount() % 100, 120, 20, Rgb(255, 0, 0))
+    SwapBuffers()
+}
 ```
 
-| Mode constant | Value | Description |
-|---|---|---|
-| `VM_MODE_BLOCKING_CORE0` | `0x00` | Execute VM procedure on Core 0, blocking the render loop |
-| `VM_MODE_COOPERATIVE_CORE0` | `0x01` | Execute VM in quantized slices; yield back to render loop every 1000 instructions |
-| `VM_MODE_PARALLEL_CORE1` | `0x02` | Execute VM on Core 1 in parallel with rendering (RP2350 only) |
+Compile it into a C array:
 
-### 26.2 LOAD_PROCEDURE (0x90)
-
-```
-Payload: [proc_bytecode: N bytes]
-Response: none
+```bash
+python PicoGPU/tools/pawnc.py counter.p -H counter.h
 ```
 
-Loads a Pawn VM bytecode image into the VM heap (reserved via `RESERVE_VM=YES` in `SYSTEM_CONFIG`). The bytecode is verified for format correctness but not pre-validated for runtime safety.
+On the host:
 
-### 26.3 EXEC_PROCEDURE (0x91)
+```c
+#include "counter.h"
 
-```
-Payload: [entry_point_offset(4B LE)]
-Response: none (completion reported via GPU_EVT_VM_PROC_DONE event)
-```
+gpu_system_config(GPU_PROFILE_320x240_DOUBLE, GPU_RESERVE_VM_YES);
+if (!gpu_load_procedure(0, counter_amx, sizeof(counter_amx))) { /* gpu_get_status() tells why */ }
+gpu_set_vm_mode(GPU_VM_MODE_PARALLEL);
+gpu_schedule_procedure("on_vblank", GPU_TRIGGER_VBLANK);
 
-Begins executing the loaded procedure starting at the specified bytecode offset.
-
-### 26.4 VM_RESET (0x92)
-
-```
-Payload: none
-Response: none
+// later, whenever the score changes:
+int32_t score = 1200;
+gpu_exec_procedure("on_score", &score, 1);
 ```
 
-Halts any running VM execution and resets the VM heap to empty.
+Scene 17 of `PicoGPU_Demo` is a complete example. To try a script without any hardware, see `sim/README.md`.
 
-### 26.5 SCHEDULE_PROCEDURE (0x93)
+**Always compile with `pawnc.py`** (or `pawncc -O1`). With `-O2` and `-O3` the Pawn compiler, at least version 4.1.7599, generates wrong code for conditions like `if (a != 1 || b != 2)`.
 
-```
-Payload: [entry_point(4B)][trigger_type(1B)]
-```
+### 26.2 Functions
 
-Schedules the loaded procedure to run automatically on a trigger event:
-
-| Trigger constant | Value | When |
-|---|---|---|
-| `TRIGGER_VBLANK` | `0x00` | Every VBLANK interrupt |
-| `TRIGGER_BEGIN_FRAME` | `0x01` | When BEGIN_FRAME is received |
-| `TRIGGER_END_FRAME` | `0x02` | When END_FRAME is received |
-
-### 26.6 UNSCHEDULE_PROCEDURE (0x94)
-
-```
-Payload: [trigger_type(1B)]
+```c
+bool gpu_load_procedure(uint8_t proc_id, const uint8_t *amx_data, uint32_t byte_count);
+void gpu_exec_procedure(const char *name, const int32_t *args, uint8_t count);
+void gpu_schedule_procedure(const char *name, uint8_t trigger);
+void gpu_unschedule_procedure(const char *name);   // NULL = all
+void gpu_set_vm_mode(uint8_t mode);
+void gpu_vm_reset(void);
+bool gpu_get_vm_state(uint8_t *state, uint8_t *heap_pct);
 ```
 
-Removes the scheduled procedure for the given trigger.
+| Function | Notes |
+|---|---|
+| Load | One script at a time; it can have any number of `public` functions. Loading replaces the current script and clears its schedules. `proc_id` must be 0 |
+| Exec | Runs a public function once, `"main"` for `main()`. Up to 8 arguments. While another procedure is running it waits in a queue of 8; when that is full the status is `GPU_ERR_BUSY` |
+| Schedule | Up to 8 functions. A function has one trigger; unschedule it first to change that. Functions with the same trigger run in the order they were scheduled |
+| Reset | Stops and removes the script, even one that is stuck |
 
-### 26.7 GET_VM_STATE (0xE4) — Current Behavior
+`SYSTEM_CONFIG` and RESET remove the script too and return to blocking mode.
 
-In Phase 0–3 firmware, `GET_VM_STATE` always returns `[0x00, 0x00]` — VM unavailable. Once Phase 4 is implemented, `r[0]` will reflect the actual VM state (0=unavailable, 1=idle, 2=loaded/running) and `r[1]` the heap utilization percentage.
+| Trigger | When |
+|---|---|
+| `GPU_TRIGGER_VBLANK` | Every display refresh, no matter what the host does |
+| `GPU_TRIGGER_BEGIN_FRAME` | After the host's `BEGIN_FRAME`. In blocking mode it finishes before the next command, so it can draw the background |
+| `GPU_TRIGGER_END_FRAME` | At the host's `END_FRAME`, always finished before the buffers flip, so it can draw on top |
+
+If a procedure is still running when its trigger comes again, that trigger is skipped.
+
+### 26.3 Modes
+
+| Mode | Behaviour |
+|---|---|
+| `GPU_VM_MODE_BLOCKING` (default) | A procedure finishes before the next SPI command. `gpu_get_status()` after `gpu_exec_procedure()` tells whether it worked. Stopped after 250 ms |
+| `GPU_VM_MODE_COOPERATIVE` | Commands and scripts take turns, at most 25 µs plus one drawing call each |
+| `GPU_VM_MODE_PARALLEL` | Scripts run on the second core. Commands are only delayed while both want to draw at the same moment |
+
+In the last two modes a procedure may run as long as it likes, including forever, as long as nothing else has to run. Use them for animations. Which picture is on top when host and script draw at the same time is up to you; the frame triggers or separate areas of the screen settle it.
+
+The mode can be changed at any time, also while a script is running.
+
+### 26.4 Results and errors
+
+Both arrive as events (section 19):
+
+| Event | Meaning |
+|---|---|
+| `GPU_EVT_VM_PROC_DONE` | A procedure started with `gpu_exec_procedure()` returned; the payload is its return value. Scheduled procedures only report values other than 0 |
+| the same with `GPU_EVT_FLAG_SKIPPED` in `flags` | Schedule number `payload` was still busy and missed its trigger. Reported once until it catches up |
+| `GPU_EVT_ERROR` with `GPU_EVT_ERROR_CODE(payload) == GPU_ERR_VM_FAULT` | A procedure was stopped. `GPU_EVT_ERROR_VM_CODE` is the reason, `GPU_EVT_ERROR_VM_OFFSET` the place in the bytecode. A scheduled procedure is taken off the schedule |
+
+| Reason | Meaning |
+|---|---|
+| 3 | Out of stack or heap: recursion too deep, or increase `#pragma dynamic` |
+| 4 | Array index out of bounds |
+| 5 | Access to memory that does not belong to the script |
+| 11 | Division by zero |
+| 25 | Wrong arguments for a function, such as a format string with too few values |
+| 64 | Ran longer than 250 ms in blocking mode |
+
+The GPU also writes failures, and whatever the script passes to `Log()`, to its USB serial port with the function's name and the reason in words.
+
+A failing script cannot harm the GPU: the memory protection unit confines it to its own memory, and it can be stopped at any point.
+
+### 26.5 What scripts can call
+
+Everything is declared in `tools/include/picogpu.inc`, with comments.
+
+- **Drawing**: the same functions as in this SDK, with the same arguments in the same order (`DrawLine` = `gpu_line`, `FillRect` = `gpu_rect_filled`, …). They return 0 or a `GPU_ERR_*` code. `RenderText` formats like `printf`.
+- **Video memory**: `UploadVram`, `VramRead`, `VramWrite`, and `VramFind("name")` for slots the host created with `gpu_vram_alloc_named()`. This is also the way to hand a script larger amounts of data.
+- **Time**: `WaitVblank()`, `VblankCount()`, `TimeMs()`, and Pawn's `sleep` statement in milliseconds.
+- **General**: `core.inc` without properties, `float.inc` (computed by the FPU), and `strformat`, `strlen`, `strcmp`, `strcopy`, `strcat`.
+
+A script has its own clip rectangle, blend mode, dithering and transparency settings, reset whenever a procedure starts. It neither sees nor changes the host's.
+
+### 26.6 Size and speed
+
+| Profile | VM heap |
+|---|---|
+| `0x01`, `0x11` | 56 KB |
+| `0x02` | 52 KB |
+| `0x03` | 120 KB |
+| `0x04`, `0x12` | 60 KB |
+
+About 4 KB of that is reserved. The rest holds the bytecode, the script's variables, and its stack and heap, 16 KB unless `#pragma dynamic` says otherwise.
+
+As a guide, from the simulator at 384 MHz: 0.3 µs for one pass of an empty `for` loop, 1 µs for calling a simple function such as `min()`, 7 µs for a drawing call plus the time it takes to draw. The demo's scene, with 48 stars, 5 sprites and 4 lines of text, needs about a third of a frame (5 ms).
+
+### 26.7 Wire formats
+
+Little-endian. `name` is a function name including its terminating zero.
+
+| Opcode | Payload |
+|---|---|
+| `SET_VM_MODE` `0x17` | `[mode(1B)]` |
+| `LOAD_PROCEDURE` `0x90` | `[proc_id(1B)][offset(4B)][count(4B)][is_final(1B)][data]`. Chunks in order from offset 0, up to 4086 bytes each. A gap discards the script; repeating the last chunk is allowed |
+| `EXEC_PROCEDURE` `0x91` | `[name][argument(4B)]…` |
+| `VM_RESET` `0x92` | none |
+| `SCHEDULE_PROCEDURE` `0x93` | `[name][trigger(1B)]` |
+| `UNSCHEDULE_PROCEDURE` `0x94` | `[name]`, empty name for all |
+| `GET_VM_STATE` `0xE4` | none; response `[state(1B)][heap_pct(1B)]` |
+
+| Status | Reason |
+|---|---|
+| `GPU_ERR_VM_UNAVAILABLE` | No heap reserved, or no script loaded |
+| `GPU_ERR_INVALID_PARAM` | Unknown function, malformed payload, not a compiled script, or damaged |
+| `GPU_ERR_OUT_OF_MEMORY` | Script too large, or more than 8 schedules |
+| `GPU_ERR_FEATURE_UNAVAILABLE` | The script uses a function this firmware does not have; its name is on the serial port |
+| `GPU_ERR_VM_FAULT` | The procedure failed (blocking mode only) |
 
 ---
 
@@ -1726,7 +1818,7 @@ if (caps & GPU_CAP_FRAME_STATS)     { /* GET_FRAME_STATS available after ENABLE_
 | 2 | `GPU_CAP_FPU_PRIMITIVES` | Bézier, gradient rect, Gouraud triangle |
 | 3 | `GPU_CAP_ARBITRARY_ROTATION` | Non-orthogonal sprite rotation |
 | 4 | `GPU_CAP_VECTOR_FONTS` | stb_truetype scalable font support |
-| 5 | `GPU_CAP_PAWN_VM` | Pawn VM compiled in |
+| 5 | `GPU_CAP_PAWN_VM` | Scripts available (section 26) |
 | 6 | `GPU_CAP_PAWN_FLOAT` | Float native functions in VM |
 | 7 | `GPU_CAP_ST7796_COMPAT` | ST7796 emulation compiled in |
 | 11 | `GPU_CAP_DITHERING` | Bayer dither modes |
@@ -1754,7 +1846,7 @@ The error code from the most recently completed command is readable via `gpu_get
 | `0x03` | `GPU_ERR_INVALID_PARAM` | Parameter out of range: off-screen coord, zero size, incompatible format, etc. |
 | `0x04` | `GPU_ERR_VRAM_FULL` | UPLOAD_VRAM or VRAM_ALLOC_NAMED: VRAM exhausted |
 | `0x05` | `GPU_ERR_NOT_INITIALIZED` | Draw command received while UNINITIALIZED |
-| `0x06` | `GPU_ERR_VM_UNAVAILABLE` | No VM heap reserved, or VM not compiled in |
+| `0x06` | `GPU_ERR_VM_UNAVAILABLE` | No VM heap reserved, or no script loaded |
 | `0x07` | `GPU_ERR_OUT_OF_MEMORY` | Arena out of memory; or display list byte_count overflow |
 | `0x08` | `GPU_ERR_FEATURE_UNAVAILABLE` | Command valid, but feature not compiled in (e.g. FPU primitive on RP2040) |
 | `0x09` | `GPU_ERR_CLIP_STACK_OVERFLOW` | PUSH_CLIP_RECT with stack already at depth 8 |
@@ -1762,7 +1854,7 @@ The error code from the most recently completed command is readable via `gpu_get
 | `0x0B` | `GPU_ERR_VRAM_NOT_FOUND` | VRAM_LOOKUP or VRAM_FREE_NAMED: name hash not in table |
 | `0x0C` | `GPU_ERR_DISPLAY_LIST_ACTIVE` | BEGIN_DISPLAY_LIST while already recording |
 | `0x0D` | `GPU_ERR_NO_DISPLAY_LIST` | END_DISPLAY_LIST with no active recording |
-| `0x0E` | `GPU_ERR_VM_FAULT` | AMX runtime fault during procedure execution |
+| `0x0E` | `GPU_ERR_VM_FAULT` | A script procedure failed (section 26.4) |
 | `0x0F` | `GPU_ERR_BUSY` | Command received while GPU was in a state that cannot accept it |
 | `0x10` | `GPU_ERR_FRAME_NOT_OPEN` | Command requires an open frame (BEGIN_FRAME not called) |
 | `0xFF` | `GPU_ERR_INTERNAL` | Unclassified internal firmware error |
