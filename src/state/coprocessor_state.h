@@ -25,11 +25,11 @@ typedef struct {
     bool        chroma_key_enabled;  // false at boot
     uint16_t    chroma_key_color;    // RGB565; default 0xF81F (magenta)
     bool        frame_stats_enabled; // false at boot
-    bool        swap_pending;        // SWAP_BUFFERS deferred to VBLANK
+    volatile bool swap_pending;      // flip requested; cleared by Core 1 at VBLANK
     uint32_t    frame_count;         // incremented each END_FRAME
     uint16_t    last_render_ms;      // frame render time in ms (Phase 2)
     uint8_t     ring_peak_pct;       // peak ring-buffer fill % since last BEGIN_FRAME
-    uint8_t     missed_frames;       // count of frames where swap was not consumed by VBLANK
+    uint8_t     missed_frames;       // VBLANKs that passed while a frame was still being drawn
     // Phase 2 frame timing
     uint64_t    frame_start_us;      // time_us_64() captured at BEGIN_FRAME
     bool        in_frame;            // true between BEGIN_FRAME and END_FRAME

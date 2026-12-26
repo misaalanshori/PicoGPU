@@ -5,8 +5,9 @@
 //   pll_sys  → clk_sys  = 432 MHz (CPU_SPEED_FAST=1) or 384 MHz
 //   pll_sys  → clk_usb  = 48 MHz  (pll_sys / 9 or /8, rerouted from pll_usb)
 //   pll_sys  → clk_adc  = 48 MHz
-//   pll_usb  → clk_hstx = 372 MHz (1116 MHz VCO / 3 / 1) for 720p60
-//            or           126 MHz (756 MHz VCO / 6 / 1) for 480p60
+//   pll_usb  → clk_hstx = 372 MHz (1488 MHz VCO / 4 / 1) for 720p60
+//            or           126 MHz (1512 MHz VCO / 6 / 2) for 480p60
+//            (tuned by SYSTEM_CONFIG, see memory/profiles.c)
 //
 //   QMI (QSPI flash) divider must be set BEFORE raising clk_sys above the
 //   XIP clock's safe range. The RP2350 default QMI clkdiv is 1 (pass-through
@@ -54,8 +55,7 @@ static void gpio_irq_handler(uint gpio, uint32_t events) {
 }
 
 // =============================================================================
-// Core 1 entry — spins on g_core1_video_ready, then runs pico_hdmi DVI loop.
-// Never returns.
+// Core 1 entry — services the VBLANK interrupts (buffer flips, TE). Never returns.
 // =============================================================================
 static void core1_entry(void) {
     display_rp2350_core1_entry();
@@ -69,10 +69,7 @@ static void core1_entry(void) {
 //   2. QMI (QSPI flash) clock divider set BEFORE raising pll_sys.
 //   3. pll_sys to target frequency.
 //   4. clk_usb / clk_adc re-routed to keep 48 MHz (from pll_sys, not pll_usb).
-//   5. pll_usb reserved for HSTX — initial boot VCO = 372 MHz placeholder.
-//      NOTE: pll_usb is repurposed AFTER clk_usb is rerouted in step 4,
-//      so USB CDC remains active throughout.
-//   6. clk_hstx pointed at pll_usb.
+//   5. clk_hstx stopped; pll_usb is now free for SYSTEM_CONFIG to tune.
 //   7. DMA bus priority elevated (must precede DMA channel configuration).
 //   8. GPU peripheral init (display HAL → SPI slave → protocol).
 // =============================================================================
@@ -143,18 +140,11 @@ static void hw_init_all(void) {
         384 * MHZ, 48 * MHZ);
 #endif
 
-    // ── Step 5: pll_usb → 372 MHz boot placeholder for HSTX ────────────────
-    // pll_usb is now free to repurpose (clk_usb is already on pll_sys above).
-    // This initial VCO is for 720p60 HSTX. SYSTEM_CONFIG will re-init pll_usb
-    // for the actual profile later; this just gives a safe boot-time clock.
-    GPU_LOG("[hw_init] Step 5: pll_usb → 372MHz (HSTX boot placeholder)");
-    pll_init(pll_usb, 1, 1116 * MHZ, 3, 1);
-
-    // ── Step 6: clk_hstx from pll_usb ───────────────────────────────────────
-    GPU_LOG("[hw_init] Step 6: clk_hstx → pll_usb");
-    clock_configure(clk_hstx, 0,
-        CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,
-        372 * MHZ, 372 * MHZ);
+    // ── Step 5: park clk_hstx ───────────────────────────────────────────────
+    // pll_usb is now free. SYSTEM_CONFIG tunes it for the selected profile and
+    // starts clk_hstx (display_rp2350_apply_profile).
+    GPU_LOG("[hw_init] Step 5: clk_hstx stopped until SYSTEM_CONFIG");
+    clock_stop(clk_hstx);
 
     // ── Step 7: DMA bus priority (before ANY DMA channel is configured) ─────
     // Prevents HSTX timing glitches when Core 0 hammers SRAM with pixel writes.
@@ -230,14 +220,9 @@ int main(void) {
     GPU_LOG("[main] hw_init_all start");
     hw_init_all();
 
-    // ── Launch Core 1: spins on g_core1_video_ready until SYSTEM_CONFIG ─────
-    // Core 1 does NOT enter video_output_core1_run() yet — it will only do so
-    // once display_rp2350_apply_profile() signals it via g_core1_video_ready.
-    GPU_LOG("[main] launching Core 1 (will spin until SYSTEM_CONFIG)");
+    // ── Launch Core 1 and wait until its scanout interrupt is installed ─────
     multicore_launch_core1(core1_entry);
-    // NOTE: display_rp2350_mark_core1_started() has been removed.
-    // The Core 1 "in run loop" flag is now managed inside apply_profile()
-    // via the FIFO handshake.
+    multicore_fifo_pop_blocking();
 
     GPU_LOG("[main] Core 1 launched. GPU state = UNINITIALIZED. Waiting for SYSTEM_CONFIG.");
     GPU_LOG_FLUSH();

@@ -167,7 +167,9 @@ static void handle_get_capabilities(void) {
 }
 
 static void handle_get_frame_stats(void) {
-    uint8_t buf[8];
+    uint8_t buf[8] = { 0 };
+    // Spec §5.3: all zero while ENABLE_FRAME_STATS is off.
+    if (!g_state.frame_stats_enabled) { dispatch_set_response(buf, 8); return; }
     put_u16le(buf + 0, g_state.last_render_ms);
     buf[2] = g_state.ring_peak_pct;
     buf[3] = g_state.missed_frames;
@@ -232,17 +234,23 @@ static void handle_enable_transparency(const uint8_t *payload, uint16_t len) {
     coprocessor_set_error(ERR_OK);
 }
 
+// Queue a flip for the next VBLANK. A flip that is still pending must land
+// first, otherwise two would cancel out.
+static void queue_swap(void) {
+    if (g_fb_back == g_fb_front) return;  // single-buffer profile: no-op
+    display_rp2350_wait_swap();
+    display_rp2350_request_swap();
+}
+
 static void handle_swap_buffers(void) {
     if (!g_fb_back) { coprocessor_set_error(ERR_NOT_ACTIVE); return; }
-    // Deferred: flip happens at next VBLANK in scanline callback (line==0)
-    g_state.swap_pending = true;
+    queue_swap();
     coprocessor_set_error(ERR_OK);
 }
 
 static void handle_swap_buffers_immediate(void) {
     if (!g_fb_back) { coprocessor_set_error(ERR_NOT_ACTIVE); return; }
-    // Immediate: flip now (may tear)
-    display_rp2350_swap_buffers();
+    display_rp2350_swap_immediate();  // may tear
     coprocessor_set_error(ERR_OK);
 }
 
@@ -307,12 +315,12 @@ static void handle_set_pixel_format(const uint8_t *payload, uint16_t len) {
     coprocessor_set_error(ERR_OK);
 }
 
+static uint32_t s_frame_vblank;  // VBLANK count when the frame began
+
 static void handle_begin_frame(void) {
-    // Missed frame detection: if a previous deferred swap is still pending,
-    // it means the VBLANK didn't fire before the next frame started.
-    if (g_state.swap_pending && g_state.in_frame) {
-        if (g_state.missed_frames < 255u) g_state.missed_frames++;
-    }
+    // Time only this frame's own work, not the wait for the previous flip.
+    display_rp2350_wait_swap();
+    s_frame_vblank = display_rp2350_vblank_count();
 
     // Reset per-frame stats accumulators
     g_state.ring_peak_pct = 0;
@@ -333,15 +341,17 @@ static void handle_end_frame(void) {
     if (g_state.frame_stats_enabled && g_state.in_frame) {
         uint64_t delta_us  = time_us_64() - g_state.frame_start_us;
         g_state.last_render_ms = (uint16_t)(delta_us / 1000u);
+        // Every VBLANK that passed while drawing showed a repeated frame.
+        uint32_t missed = g_state.missed_frames +
+                          (display_rp2350_vblank_count() - s_frame_vblank);
+        g_state.missed_frames = (uint8_t)(missed < 255u ? missed : 255u);
     }
 
     // Increment frame counter
     g_state.frame_count++;
 
     // Double-buffer: schedule VBLANK swap (same as SWAP_BUFFERS)
-    if (g_fb_back && g_fb_back != g_fb_front) {
-        g_state.swap_pending = true;
-    }
+    if (g_fb_back) queue_swap();
 
 #if FEATURE_DEFERRED_DRAW
     // Single-deferred mode: flush the deferred command queue now
@@ -501,6 +511,11 @@ void dispatch_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
         return;
     }
 #endif
+
+    // A flip is still pending: g_fb_back is the finished frame waiting to be
+    // shown. Drawing into it now would put half of the next frame on screen.
+    // Meanwhile the ring keeps filling and BUSY paces the host to the display.
+    display_rp2350_wait_swap();
 
     switch (opcode) {
         case OP_DRAW_PRIMITIVE:     handle_draw_primitive(payload, len);         return;

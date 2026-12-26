@@ -179,10 +179,6 @@ void spi_slave_init(void)
     gpio_set_dir(PIN_BUSY, GPIO_OUT);
     gpio_put(PIN_BUSY, 0);
 
-    // TE   (GP6): input (tearing-effect from display)
-    gpio_init(PIN_TE);
-    gpio_set_dir(PIN_TE, GPIO_IN);
-
     // RESET (GP7): Host→Coprocessor input. Configure as input with pull-up.
     // C6 fix: do NOT drive this as GPIO_OUT even momentarily — the host may
     // already be holding the line, causing bus contention. main.c will attach

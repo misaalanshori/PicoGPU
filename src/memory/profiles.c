@@ -34,27 +34,24 @@ uint32_t  g_deferred_queue_write = 0;
 
 
 // =============================================================================
-// PLL parameters for HSTX clock (TIP §6.2)
-// pll_usb: VCO = XOSC(12MHz) * FBDIV, output = VCO / (postdiv1 * postdiv2)
-//   480p60: VCO=756MHz (63*12), /6/1 = 126 MHz  -> pixel clock = 126/5 = 25.2 MHz
-//   720p60: VCO=1116MHz (93*12), /3/1 = 372 MHz -> pixel clock = 372/5 = 74.4 MHz
-// NOTE: RP2350 VCO minimum is 750 MHz. 744 MHz is OUT OF RANGE — pll_init will
-// spin forever waiting for PLL lock. Must use VCO >= 750 MHz.
-// The boot placeholder in main.c already uses 1116 MHz / 3 / 1 = 372 MHz.
+// PLL parameters for the HSTX clock (TIP §6.2)
+// pll_usb: VCO = 12 MHz * FBDIV, clk_hstx = VCO / (postdiv1 * postdiv2),
+// pixel clock = clk_hstx / 5. The VCO must stay within 750-1600 MHz or the PLL
+// never locks; running it near the top of that range gives the least jitter,
+// which matters because clk_hstx times the TMDS bits.
+//   480p60: 1512 MHz / 6 / 2 = 126 MHz -> 25.2 MHz pixel clock
+//   720p60: 1488 MHz / 4 / 1 = 372 MHz -> 74.4 MHz pixel clock
 // =============================================================================
-#define PLL_VCO_480P   (756u * 1000000u)
+#define PLL_VCO_480P   (1512u * 1000000u)
 #define PLL_DIV1_480P  6
-#define PLL_DIV2_480P  1
+#define PLL_DIV2_480P  2
 #define HSTX_HZ_480P   (126u * 1000000u)
 
-#define PLL_VCO_720P   (1116u * 1000000u)  // was 744 MHz — BELOW 750 MHz minimum, caused PLL lock hang
-#define PLL_DIV1_720P  3                   // was 2
+#define PLL_VCO_720P   (1488u * 1000000u)
+#define PLL_DIV1_720P  4
 #define PLL_DIV2_720P  1
-#define HSTX_HZ_720P   (372u * 1000000u)  // unchanged: 1116/3/1 = 372 MHz
+#define HSTX_HZ_720P   (372u * 1000000u)
 
-// =============================================================================
-// Profile Table (spec §3.4)
-// =============================================================================
 // =============================================================================
 // Profile Table (spec §3.4)
 // =============================================================================
@@ -192,8 +189,9 @@ void handle_system_config(const uint8_t *payload, uint16_t len) {
     spi_set_busy(true);
     g_state.state = GPU_STATE_INITIALIZING;
 
-    // 1. Stop video output immediately (before touching any FB pointers)
+    // 1. Stop video (on a frame boundary) before touching any FB pointers
     display_rp2350_stop();
+    g_state.swap_pending = false;
 
     // 2. Reset arena and re-allocate all regions BEFORE restarting video,
     //    so the scanline callback always sees valid framebuffer pointers.
@@ -219,8 +217,7 @@ void handle_system_config(const uint8_t *payload, uint16_t len) {
         GPU_LOG_FLUSH();
         if (!g_fb_front) {
             coprocessor_set_error(ERR_OUT_OF_MEMORY);
-            spi_set_busy(false);
-            g_state.state = GPU_STATE_UNINITIALIZED;
+                g_state.state = GPU_STATE_UNINITIALIZED;
             return;
         }
     } else {
@@ -257,10 +254,7 @@ void handle_system_config(const uint8_t *payload, uint16_t len) {
     }
 
     // 3. Now restart video with correct FB pointers in place
-    GPU_LOG("[syscfg] calling display_rp2350_apply_profile");
-    GPU_LOG_FLUSH();
     display_rp2350_apply_profile(prof);
-    GPU_LOG("[syscfg] display_rp2350_apply_profile returned");
 
 #if FEATURE_DEFERRED_DRAW
     // Allocate deferred draw queue for single-deferred profiles
@@ -289,12 +283,14 @@ void handle_system_config(const uint8_t *payload, uint16_t len) {
     g_state.chroma_key_color    = 0xF81F;
     g_state.dither_mode         = DITHER_NONE;
     g_state.blend_mode          = BLEND_OVERWRITE;
-    g_state.swap_pending        = false;
     g_state.frame_count         = 0;
+    g_state.missed_frames       = 0;
+    g_state.in_frame            = false;
     g_state.last_error          = ERR_OK;
     g_state.state               = GPU_STATE_ACTIVE;
 
     spi_set_busy(false);
+
     GPU_LOG("[syscfg] SYSTEM_CONFIG complete — GPU state = ACTIVE, profile=0x%02X", profile_id);
     GPU_LOG_FLUSH();
 }
