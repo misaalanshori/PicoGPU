@@ -265,13 +265,18 @@ On the monitor, 18 scenes run in a loop of a bit over two minutes:
 | You changed | Do this |
 |---|---|
 | Firmware (`src`, `include`) | `python sim/run.py`, then flash the GPU |
-| Host SDK (`host_sdk`) | Copy it to the demo (below), `python sim/run.py`, then flash both boards |
+| Host SDK (`host_sdk`) | Copy it to the demo and the LVGL driver (below), `python sim/run.py`, then flash both boards |
+| Drawing code (`src/graphics`) | Also `python test/run.py` in `PicoGPU_LVGL_Demo`, if you have it |
 | Demo | `python sim/run.py`, then flash the ESP32 |
 | The demo's script, `PicoGPU_Demo/src/scripts/show.p` | Compile it (below), then flash the ESP32 |
 | Timing in the simulator (`sim/src`) | `python sim/run.py` and `python sim/calibrate.py` |
 
 ```powershell
 Copy-Item host_sdk\* ..\PicoGPU_Demo\lib\host_sdk\
+```
+
+```powershell
+Copy-Item host_sdk\*.c, host_sdk\*.h ..\PicoGPU_LVGL_Driver\src\host_sdk\
 ```
 
 ```powershell
