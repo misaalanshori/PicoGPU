@@ -406,7 +406,7 @@ impl Driver {
             dma: s.soc.dma.ch.iter().enumerate().map(|(i, c)| DmaView { ch: i, read: c.read, write: c.write, count: c.count, ctrl: c.ctrl, busy: c.busy, xfers: c.xfers, triggers: c.triggers }).collect(),
             sm: s.soc.pio.iter().flat_map(|p| p.sm.iter().enumerate().map(move |(i, m)| SmView { pio: p.id, sm: i, en: m.en, pc: m.pc, ins: p.mem[m.pc as usize & 31], stalled: m.stalled, tx: m.tx.len(), rx: m.rx.len(), pushes: m.pushes })).collect(),
             ram: Arc::new(s.soc.ram.clone()), regs: Arc::new(s.soc.peek_registers()), pins: s.soc.pins, edges: Some(self.edges.clone()), wire: h.si.as_ref().map(|s| Arc::new((s.c.clone(), s.recent()))), transfers: Arc::new(self.transfers.iter().rev().take(400).rev().cloned().collect()), transfers_seen: self.seen,
-            history: self.history.iter().copied().collect(), usb_log: Arc::new(String::from_utf8_lossy(&s.soc.usb.log).to_string()), host_log: Arc::new(h.log.iter().rev().take(2000).rev().cloned().collect()),
+            history: self.history.iter().copied().collect(), usb_log: Arc::new(tail(&s.soc.usb.log)), host_log: Arc::new(h.log.iter().rev().take(2000).rev().cloned().collect()),
             events: Arc::new(events), wires_cm: self.cfg.wires_cm, serial: self.cfg.serial, hold: self.hold,
         };
         *self.out.snap.lock().unwrap() = Arc::new(snap);
@@ -415,6 +415,14 @@ impl Driver {
         // the monitor redraws at the pace the viewer can show
         h.sim.soc.hstx.mon.capture_req = true;
     }
+}
+
+/// The end of the serial log. It grows without limit and is copied for every
+/// snapshot.
+fn tail(log: &[u8]) -> String {
+    let mut l = &log[log.len().saturating_sub(100_000)..];
+    if l.len() < log.len() { l = &l[l.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1)..] }
+    String::from_utf8_lossy(l).to_string()
 }
 
 const EYE_SYMS: usize = 1600;
