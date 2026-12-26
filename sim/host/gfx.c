@@ -74,7 +74,8 @@ static void t_memory(void) {
     }
 }
 
-static const char *const names[] = { "rect", "filled rect", "filled rounded rect", "filled circle", "filled ellipse", "triangle", "filled triangle", "filled polygon", "line" };
+enum { KINDS = 13, TRIANGLE = 5 };
+static const char *const names[KINDS] = { "rect", "filled rect", "filled rounded rect", "filled circle", "filled ellipse", "triangle", "filled triangle", "filled polygon", "line", "circle", "ellipse", "rounded rect", "arc" };
 static void shape(int kind, uint16_t c) {
     const int x = rnd(-40, W), y = rnd(-40, H), w = rnd(1, 150), h = rnd(1, 150), r = rnd(0, 90);
     switch (kind) {
@@ -85,6 +86,10 @@ static void shape(int kind, uint16_t c) {
         case 4: begin(PRIM_ELLIPSE_FILLED); b2(x); b2(y); b2(r + 1); b2(rnd(1, 90)); break;
         case 5: case 6: begin(kind == 5 ? PRIM_TRIANGLE : PRIM_TRIANGLE_FILLED); for (int i = 0; i < 3; i++) { b2(rnd(-30, W + 30)); b2(rnd(-30, H + 30)); } break;
         case 7: { const int k = rnd(3, 9); begin(PRIM_POLYGON_FILLED); b1(k); b2(c); for (int i = 0; i < k; i++) { const double a = 6.2832 * i / k; b2(x + (int)(cos(a) * rnd(5, 90))); b2(y + (int)(sin(a) * rnd(5, 90))); } return; }
+        case 9: begin(PRIM_CIRCLE); b2(x); b2(y); b2(r); b1(rnd(0, 9)); break;
+        case 10: begin(PRIM_ELLIPSE); b2(x); b2(y); b2(r + 1); b2(rnd(1, 90)); b1(rnd(0, 9)); break;
+        case 11: begin(PRIM_RECT_ROUNDED); b2(x); b2(y); b2(w); b2(h); b1(rnd(0, 30)); b1(rnd(0, 9)); break;
+        case 12: begin(PRIM_ARC); b2(x); b2(y); b2(r); b2(rnd(0, 400)); b2(rnd(0, 400)); b1(rnd(0, 9)); break;
         default: begin(PRIM_LINE); b2(rnd(-30, W + 30)); b2(rnd(-30, H + 30)); b2(x); b2(y); b1(rnd(1, 7)); break;
     }
     b2(c);
@@ -94,8 +99,8 @@ static void shape(int kind, uint16_t c) {
 // as overwriting, and drawing twice with XOR restores what was there.
 static void t_shapes(void) {
     static uint32_t plain[sizeof fb / 4];
-    for (int i = 0; i < 1800; i++) {
-        const int kind = i % 9;
+    for (int i = 0; i < 2600; i++) {
+        const int kind = i % KINDS;
         const uint16_t c = color();
         what = names[kind];
         shape(kind, c);
@@ -103,11 +108,11 @@ static void t_shapes(void) {
         memcpy(plain, fb, sizeof fb);
         clear(); g_state.blend_mode = BLEND_XOR; draw();
         // the outline's sides may meet or cross
-        if (kind != 5) CHECK(!memcmp(plain, fb, sizeof fb), "XOR on black differs");
+        if (kind != TRIANGLE) CHECK(!memcmp(plain, fb, sizeof fb), "XOR on black differs");
         noise(); draw(); draw();
         CHECK(!memcmp(copy, fb, sizeof fb), "XOR twice does not restore the picture");
         for (int m = BLEND_XOR; m <= BLEND_AND; m++) {
-            if (kind == 5 && m == BLEND_XOR) continue;
+            if (kind == TRIANGLE && m == BLEND_XOR) continue;
             noise(); g_state.blend_mode = (uint8_t)m; draw();
             for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
                 const uint16_t was = px(copy, x, y), hit = px(plain, x, y);
@@ -120,6 +125,40 @@ static void t_shapes(void) {
         g_state.blend_mode = BLEND_OVERWRITE; g_state.dither_mode = (uint8_t)rnd(1, 2); clear(); draw();
         CHECK(!memcmp(plain, fb, sizeof fb), "dithering changes an exact colour");
         g_state.dither_mode = 0;
+    }
+}
+
+// Borders have the requested width all around, without holes
+static void t_borders(void) {
+    for (int i = 0; i < 600; i++) {
+        const int r = rnd(5, 110), bw = rnd(1, 8) % (r - 1) + 1, cx = rnd(0, W - 1), cy = rnd(0, H - 1), arc = i % 3 == 2;
+        const int start = rnd(0, 359), span = rnd(5, 355), wide = i % 3 == 1 ? 3 * r / 2 : r;
+        const double pi = acos(-1);
+        what = arc ? "arc's border" : wide != r ? "ellipse's border" : "circle's border";
+        if (arc)            { begin(PRIM_ARC); b2(cx); b2(cy); b2(r); b2(start); b2(start + span); }
+        else if (wide != r) { begin(PRIM_ELLIPSE); b2(cx); b2(cy); b2(wide); b2(r); }
+        else                { begin(PRIM_CIRCLE); b2(cx); b2(cy); b2(r); }
+        b1(bw); b2(0xffff); clear(); draw();
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            // distance from the centre in units of the outer edge
+            const double dx = x - cx, dy = cy - y, d = hypot(dx * r / wide, dy);
+            const double a = fmod(atan2(dy, dx) * 180 / pi - start + 720, 360), slack = 90 / (1 + hypot(dx, dy));
+            const bool in = !arc || (a > slack && a < span - slack), out = arc && a > span + slack && a < 360 - slack;
+            const double inner = wide == r ? r - bw : r * hypot(dx, dy) / (hypot(dx, dy) + bw);  // ellipse: roughly
+            if (wide == r || bw == 1) {
+                if (in && d < r - 0.8 && d > (bw == 1 ? r - 0.2 : inner + 0.8) && !px(fb, x, y)) { CHECK(0, "r %d width %d: hole at %d,%d", r, bw, x - cx, cy - y); goto next; }
+                if ((out || d > r + 0.8 || d < (bw == 1 ? r - 1.6 : inner - 0.8)) && px(fb, x, y)) { CHECK(0, "r %d width %d: pixel too much at %d,%d", r, bw, x - cx, cy - y); goto next; }
+            }
+        }
+        // thickness where the border crosses the axes
+        if (!arc && cx < W) {
+            int down = 0, side = 0;
+            for (int k = 0; k <= r; k++) if (cy - k >= 0) down += px(fb, cx, cy - k) != 0;
+            for (int k = 0; k <= wide; k++) if (cx - k >= 0) side += px(fb, cx - k, cy) != 0;
+            if (cy - r >= 0) CHECK(down == bw, "r %d width %d: %d pixels at the top", r, bw, down);
+            if (cx - wide >= 0) CHECK(side == bw, "r %d width %d: %d pixels at the side", r, bw, side);
+        }
+        next:;
     }
 }
 
@@ -203,6 +242,14 @@ static void t_regions(void) {
             const bool in = x >= x1 && x < x1 + w && y >= y1 && y < y1 + h && sx >= 0 && sy >= 0 && sx < W && sy < H;
             if (px(fb, x, y) != px(copy, in ? sx : x, in ? sy : y)) { CHECK(0, "overlapping copy wrong at %d,%d", x, y); break; }
         }
+        what = "wrapping copy";
+        const int ww = rnd(0, 5) ? rnd(1, W) : rnd(W, 400), hh = rnd(0, 3) ? rnd(1, H) : rnd(H - 2, 300), xx = rnd(-400, 400), yy = rnd(-300, 300), ox = rnd(-400, 400), oy = rnd(0, 4) ? rnd(-300, 300) : yy;
+        noise(); n = 0; b2(ox); b2(oy); b2(ww); b2(hh); b2(xx); b2(yy); b1(1); handle_copy_region(p, n);
+        for (int k = 0; k < W * H; k++) {
+            const int x = k % W, y = k / W, rx = ((x - xx) % W + W) % W, ry = ((y - yy) % H + H) % H;
+            const bool in = rx < ww && ry < hh;
+            if (px(fb, x, y) != (in ? px(copy, ((ox + rx) % W + W) % W, ((oy + ry) % H + H) % H) : px(copy, x, y))) { CHECK(0, "%dx%d from %d,%d to %d,%d: wrong at %d,%d", ww, hh, ox, oy, xx, yy, x, y); break; }
+        }
         what = "fill screen";
         n = 0; b2(fill); handle_fill_screen(p, n);
         CHECK(px(fb, 0, 0) == fill && px(fb, W - 1, H - 1) == fill && px(fb, W / 2 + 1, H / 2) == fill, "not filled");
@@ -265,10 +312,36 @@ static void t_sprites(void) {
     }
 }
 
+static void t_tiles(void) {
+    static uint8_t vram[40000];
+    for (int i = 0; i < 300; i++) {
+        const int b = g_fb_bpp / 8, tw = rnd(1, 20), th = rnd(1, 20), cols = rnd(1, 30), rows = rnd(1, 30), tiles = 12, sx = rnd(-500, 500), sy = rnd(-500, 500);
+        const uint32_t map = (uint32_t)(tw * th * tiles * b);
+        for (unsigned k = 0; k < map; k++) vram[k] = (uint8_t)rnd(0, 3);
+        for (int k = 0; k < cols * rows; k++) vram[map + (uint32_t)k] = (uint8_t)rnd(0, tiles - 1);
+        vram_init(vram, sizeof vram);
+        g_state.chroma_key_enabled = rnd(0, 1); g_state.chroma_key_color = (uint16_t)(b == 2 ? 0x0102 : 2); g_state.blend_mode = (uint8_t)(rnd(0, 2) ? 0 : rnd(1, 3));
+        const int cx = rnd(0, 100), cy = rnd(0, 100), cw = rnd(1, W), ch = rnd(1, H), clip = rnd(0, 1);
+        if (clip) scissor_push((int16_t)cx, (int16_t)cy, (int16_t)cw, (int16_t)ch);
+        what = "tile map";
+        noise(); n = 0; b2(0); b2(0); b2((int)(map & 0xffff)); b2((int)(map >> 16)); b1(tw); b1(th); b2(cols); b2(rows); b2(sx); b2(sy); handle_draw_tilemap(p, n);
+        for (int k = 0; k < W * H; k++) {
+            const int x = k % W, y = k / W, mx = ((x + sx) % (cols * tw) + cols * tw) % (cols * tw), my = ((y + sy) % (rows * th) + rows * th) % (rows * th);
+            const uint8_t *t = vram + (vram[map + (uint32_t)(my / th * cols + mx / tw)] * tw * th + my % th * tw + mx % tw) * b;
+            const uint16_t c = b == 2 ? (uint16_t)(t[0] | t[1] << 8) : t[0], was = px(copy, x, y);
+            const bool skip = (g_state.chroma_key_enabled && c == g_state.chroma_key_color) || (clip && (x < cx || y < cy || x >= cx + cw || y >= cy + ch));
+            const uint16_t want = skip ? was : g_state.blend_mode == BLEND_XOR ? was ^ c : g_state.blend_mode == BLEND_OR ? was | c : g_state.blend_mode == BLEND_AND ? was & c : c;
+            if (px(fb, x, y) != want) { CHECK(0, "%dx%d tiles, mode %d, key %d: wrong at %d,%d", tw, th, g_state.blend_mode, g_state.chroma_key_enabled, x, y); break; }
+        }
+        if (clip) scissor_pop();
+        g_state.chroma_key_enabled = false; g_state.blend_mode = BLEND_OVERWRITE;
+    }
+}
+
 int main(void) {
     use(8);
     what = "memory"; t_memory();
-    for (int bpp = 8; bpp <= 16; bpp += 8) { use(bpp); t_shapes(); t_curves(); t_gradients(); t_regions(); t_sprites(); }
+    for (int bpp = 8; bpp <= 16; bpp += 8) { use(bpp); t_shapes(); t_borders(); t_curves(); t_gradients(); t_regions(); t_sprites(); t_tiles(); }
     printf(failures ? "%d failures\n" : "PASS\n", failures);
     return failures != 0;
 }
