@@ -177,6 +177,9 @@ static void hw_init_all(void) {
 
     // ── Step 7: DMA bus priority (before ANY DMA channel is configured) ─────
     // Prevents HSTX timing glitches when Core 0 hammers SRAM with pixel writes.
+    // This covers memory only: erratum RP2350-E27 swaps the signals on the port
+    // PIO, DMA registers and the HSTX FIFO share. Nothing there holds the port
+    // for more than a cycle, so that costs the video next to nothing.
     GPU_LOG("[hw_init] Step 7: DMA bus priority elevated");
     busctrl_hw->priority = BUSCTRL_BUS_PRIORITY_DMA_W_BITS |
                            BUSCTRL_BUS_PRIORITY_DMA_R_BITS;
