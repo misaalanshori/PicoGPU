@@ -36,6 +36,10 @@ bool scissor_test(int16_t x, int16_t y);
 // empty after clipping or y is outside the current clip rect.
 bool scissor_clip_hspan(int16_t *x0, int16_t *x1, int16_t y);
 
+// The part of a rectangle on the target that may be drawn on. false: none.
+typedef struct { int x0, y0, x1, y1; } box_t;  // x1 and y1 are outside
+bool clip_box(int x, int y, int w, int h, box_t *b);
+
 // Return pointer to the top clip rect, or NULL if stack is empty.
 const clip_rect_t *scissor_top(void);
 

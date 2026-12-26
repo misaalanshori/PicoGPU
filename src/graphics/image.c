@@ -158,24 +158,8 @@ static void put_row(int x, int y, int n, const uint16_t *c, uint32_t solid, cons
 }
 
 // ---------------------------------------------------------------------------
-// Clipping
+// Rectangles
 // ---------------------------------------------------------------------------
-typedef struct { int x0, y0, x1, y1; } box_t;  // x1 and y1 are outside
-
-static bool clip_box(int x, int y, int w, int h, box_t *b) {
-    const clip_rect_t *c = scissor_top();
-    *b = (box_t){ x > 0 ? x : 0, y > 0 ? y : 0, x + w, y + h };
-    if (b->x1 > g_fb_width)  b->x1 = g_fb_width;
-    if (b->y1 > g_fb_height) b->y1 = g_fb_height;
-    if (c) {
-        if (b->x0 < c->x) b->x0 = c->x;
-        if (b->y0 < c->y) b->y0 = c->y;
-        if (b->x1 > c->x + c->w) b->x1 = c->x + c->w;
-        if (b->y1 > c->y + c->h) b->y1 = c->y + c->h;
-    }
-    return b->x0 < b->x1 && b->y0 < b->y1;
-}
-
 // A colour in the target's format as RGB565
 static uint32_t color565(uint16_t c) {
     if (g_fb_bpp == 16) return c;
