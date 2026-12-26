@@ -146,6 +146,7 @@ uint32_t *hdmi_audio_line_memory(void) { return s_channels ? s_line_memory : NUL
 
 void hdmi_audio_reset(void) {
     s_channels    = 0;
+    s_underruns   = 0;
     s_line_memory = NULL;
     s_arena_ring  = NULL;
 }

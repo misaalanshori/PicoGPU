@@ -284,7 +284,7 @@ fn cmd_demo(o: Opts) {
 /// Longest and mean handler time per interrupt, against the video line time.
 fn isr_report(h: &Host) {
     let mhz = h.sim.soc.sys_hz as f64 / 1e6;
-    let names = [(0, "TIMER0_0"), (3, "TIMER0_3"), (10, "DMA_IRQ_0"), (11, "DMA_IRQ_1"), (14, "USB"), (17, "PIO1_IRQ_0"), (21, "GPIO")];
+    let names = [(0, "TIMER0_0"), (3, "TIMER0_3"), (10, "DMA_IRQ_0"), (11, "DMA_IRQ_1"), (14, "USB"), (17, "PIO1_IRQ_0"), (21, "GPIO"), (46, "USER_0"), (47, "USER_1"), (48, "USER_2"), (49, "USER_3"), (50, "USER_4"), (51, "USER_5")];
     for c in 0..2 {
         for (i, n) in names {
             let k = h.sim.cpu[c].irq_count[i];
@@ -520,10 +520,14 @@ fn cmd_modes(o: Opts) {
 /// sent, without a gap, at the right rate, while the GPU draws. Without new
 /// samples there is silence, and the picture stays.
 fn cmd_audio(o: Opts) {
-    const CASES: [(u8, u16, u8); 7] = [(0x02, 48000, 1), (0x02, 44100, 2), (0x01, 32000, 2), (0x11, 48000, 2), (0x04, 48000, 1), (0x12, 44100, 2), (0x03, 32000, 1)];
+    const CASES: [(u8, u16, u8); 13] = [
+        (0x02, 48000, 1), (0x02, 44100, 2), (0x01, 32000, 2), (0x11, 48000, 2), (0x04, 48000, 1), (0x12, 44100, 2), (0x03, 32000, 1),
+        (0x06, 48000, 2), (0x23, 48000, 1), (0x22, 48000, 2), (0x54, 48000, 1), (0x61, 48000, 2), (0x62, 48000, 1),
+    ];
     let mut failed = false;
     for &i in &o.list {
         let (id, rate, ch) = CASES[i];
+        let slow = if id == 0x62 { 2 } else { 1 };  // 30 frames per second
         let mut h = boot(&o);
         let d = Demo::load(&o.dll);
         let api = h.api();
@@ -543,7 +547,7 @@ fn cmd_audio(o: Opts) {
         }
         if bytes != 0 { k.cmd(0xB0, &audio_in(vram - bytes, bytes)) } else { k.cmd(0xB0, &[rate as u8, (rate >> 8) as u8, ch]) }
         if k.q::<1>(0xE0) != Some([0]) { errs.push("AUDIO_CONFIG failed".into()) }
-        h.delay_us(80_000);
+        h.delay_us(80_000 * slow);
         if !h.sim.soc.hstx.mon.locked { errs.push("no lock 80 ms after AUDIO_CONFIG".into()) }
         h.sim.soc.hstx.mon.packets.errors.clear();
         h.sim.soc.hstx.mon.packets.audio.clear();
@@ -583,14 +587,14 @@ fn cmd_audio(o: Opts) {
             Some((n, cts)) => { let f = 1e15 / m.pix_fs as f64 * n as f64 / (128 * cts) as f64; if (f - rate as f64).abs() > rate as f64 * 1e-3 { errs.push(format!("audio clock of {:.1} Hz (N {}, CTS {})", f, n, cts)) } }
             None => errs.push("no audio clock".into()),
         }
-        let frames = secs * 60.0;
+        let frames = secs * 60.0 / slow as f64;
         let te = h.sim.soc.te_log.iter().filter(|(t, up)| *up && *t > t0).count();
         if (te as f64 - frames).abs() > 2.0 { errs.push(format!("{} TE pulses in {:.0} frames", te, frames)) }
         for t in [0x82u8, 0x84] { let n = m.packets.count.get(&t).copied().unwrap_or(0); if (n as f64) < frames - 2.0 { errs.push(format!("InfoFrame {:02x} came {} times in {:.0} frames", t, n, frames)) } }
         let (played, silent) = (got.len(), capacity as f64 / rate as f64);
 
         // The host stops: the rest is played, then silence
-        h.delay_us((silent * 1e6) as u64 + 60_000);
+        h.delay_us((silent * 1e6) as u64 + 60_000 * slow);
         let after = state(&k);
         if after.0 >= 4 || after.2 != 1 { errs.push(format!("after the last sample: {} queued, {} underruns", after.0, after.2)) }
         let m = &h.sim.soc.hstx.mon;
@@ -603,9 +607,9 @@ fn cmd_audio(o: Opts) {
         let (bad1, good1) = (h.sim.soc.hstx.mon.bad, h.sim.soc.hstx.mon.ok);
         let te1 = h.sim.soc.te_log.len();
         h.sim.cpu[1].primask = true;
-        h.delay_us(50_000);
+        h.delay_us(50_000 * slow);
         h.sim.cpu[1].primask = false;
-        h.delay_us(70_000);
+        h.delay_us(70_000 * slow);
         let te = (h.sim.soc.te_log.len() - te1) / 2;
         if te > 5 { errs.push(format!("Core 1 still reacted: {} TE pulses in 7 frames", te)) }
         let m = &h.sim.soc.hstx.mon;
@@ -616,30 +620,31 @@ fn cmd_audio(o: Opts) {
         (k.wait)(100);
         (k.config)(id, 0);
         h.sim.soc.hstx.mon.hdmi = false;
-        h.delay_us(80_000);
+        h.delay_us(80_000 * slow);
         let te0 = h.sim.soc.te_log.len();
-        h.delay_us(40_000);
+        h.delay_us(40_000 * slow);
         if h.sim.soc.te_log.len() < te0 + 4 { errs.push("no TE pulses after RESET: Core 1 is stuck".into()) }
         h.sim.soc.hstx.mon.hdmi = true;
         k.cmd(0xB0, &[rate as u8, (rate >> 8) as u8, ch]);
         k.q::<1>(0xE0);
-        h.delay_us(80_000);
+        h.delay_us(80_000 * slow);
         if !h.sim.soc.hstx.mon.locked { errs.push(format!("no lock after RESET and AUDIO_CONFIG: {}", h.sim.soc.hstx.mon.events.last().map_or("", |e| &e.what))) }
 
         // Without sound it is DVI again
         k.cmd(0xB0, &[0, 0, 1]);
         k.q::<1>(0xE0);
         h.sim.soc.hstx.mon.hdmi = false;
-        h.delay_us(80_000);
+        h.delay_us(80_000 * slow);
         if !h.sim.soc.hstx.mon.locked { errs.push("no DVI lock after switching the sound off".into()) }
         let c0 = counters(&h);
         let te0 = h.sim.soc.te_log.len();
-        h.delay_us(40_000);
+        h.delay_us(40_000 * slow);
         if h.sim.soc.te_log.len() < te0 + 4 { errs.push("no TE pulses after switching the sound off: Core 1 is stuck".into()) }
         errs.extend(h.hang.iter().map(|x| format!("HANG {}", x)));
         errs.extend(h.sim.fault().iter().map(|f| format!("FAULT: {}", f)));
         errs.extend(h.sim.soc.warnings.iter().take(3).map(|w| format!("warn: {}", w)));
         println!("{} sound: profile {:#04x}, {} Hz, {} channels: {} samples heard, {} left, buffer {}, FIFO slack {:.0} ns, {}", if errs.is_empty() { "PASS" } else { "FAIL" }, id, rate, ch, played, queued, capacity, slack as f64 / 1e6, video_line(&h, c0));
+        if o.verbose { isr_report(&h) }
         for e in &errs { println!("    {}", e) }
         failed |= !errs.is_empty();
     }

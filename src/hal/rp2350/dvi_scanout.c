@@ -583,13 +583,25 @@ static int packet_playing(void) {
     return s_cfg.audio_packets - 1;  // of the frame before
 }
 
+// How far ahead of the wire the next packet may be encoded: its slot must have been
+// sent. In the ring that was 16 packets earlier, but for the first ones of a frame it
+// was one of the last of the frame before. Only the packets of the blanking, which
+// have their own memory, lie in between.
+static uint32_t furthest_ahead(void) {
+    const uint32_t active = s_filling - s_audio_head;  // huge before the active lines
+    if (active >= RING_SLOTS || active >= s_audio_active) return RING_SLOTS - 2u;
+    const uint32_t last = s_audio_active - 1u, user = last - (last - active) % RING_SLOTS;
+    const uint32_t since = s_cfg.audio_packets - user + active - 1u;
+    return since < RING_SLOTS - 2u ? since : RING_SLOTS - 2u;
+}
+
 uint32_t *dvi_scanout_next_island(void) {
     s_encoding = true;
     __dmb();
     if (s_running && s_cfg.hdmi) {
         const int playing = packet_playing();
         const uint32_t ahead = (s_filling + s_cfg.audio_packets - (uint32_t)playing) % s_cfg.audio_packets;
-        if (playing >= 0 && ahead != 0u && ahead <= RING_SLOTS - 2u) return slot_line(s_cfg.hdmi, s_filling) + island_at(s_cfg.mode);
+        if (playing >= 0 && ahead != 0u && ahead <= furthest_ahead()) return slot_line(s_cfg.hdmi, s_filling) + island_at(s_cfg.mode);
         // Fallen behind: go on in front of the wire
         if (playing >= 0 && (ahead == 0u || ahead > s_cfg.audio_packets / 2u)) {
             s_filling = ((uint32_t)playing + 2u) % s_cfg.audio_packets;

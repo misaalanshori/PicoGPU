@@ -135,7 +135,7 @@ def tests(a):
     # Sound: the packets are decoded and compared with what was sent. At 720p the
     # signal needs one word per pixel for a while, which leaves no room for DMA
     # requests that take ten times longer than on the chip.
-    for i in range(7):
+    for i in range(13):
         yield f"sound {i}", ["audio", "--scenes", i, "--ms", 200]
     for i, (n, o) in enumerate(list(margins.items())[:5]):
         for case in (0,) if n.startswith("dreq") else (0, 4):
