@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-// Total arena capacity (see feature_flags.h: ARENA_MAX_BYTES = 480 KB)
+// Total arena capacity (see feature_flags.h: ARENA_MAX_BYTES = 463 KB)
 extern uint8_t  *g_arena_base;    // start of arena backing storage
 extern uint32_t  g_arena_used;    // bytes currently allocated
 extern uint32_t  g_arena_capacity;// total bytes available

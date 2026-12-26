@@ -18,15 +18,34 @@ pub struct Mode {
     pub vtot: u32,
     pub vsw: u32,
     pub voff: u32, // vsync leading line -> first active line
-    pub positive: bool,
+    pub positive: (bool, bool), // hsync, vsync
     pub khz: u32,
 }
 
 /// Data island symbols. On lane 0, bits 0 and 1 of the value are HSYNC and VSYNC.
 const TERC4: [u32; 16] = [0x29c, 0x263, 0x2e4, 0x2e2, 0x171, 0x11e, 0x18e, 0x13c, 0x2cc, 0x139, 0x19c, 0x2c6, 0x28e, 0x271, 0x163, 0x2c3];
 
-pub const M480: Mode = Mode { name: "640x480p60", w: 640, h: 480, htot: 800, hsw: 96, hoff: 144, vtot: 525, vsw: 2, voff: 35, positive: false, khz: 25_175 };
-pub const M720: Mode = Mode { name: "1280x720p60", w: 1280, h: 720, htot: 1650, hsw: 40, hoff: 260, vtot: 750, vsw: 5, voff: 25, positive: true, khz: 74_250 };
+pub const M480: Mode = Mode { name: "640x480p60", w: 640, h: 480, htot: 800, hsw: 96, hoff: 144, vtot: 525, vsw: 2, voff: 35, positive: (false, false), khz: 25_175 };
+pub const M720: Mode = Mode { name: "1280x720p60", w: 1280, h: 720, htot: 1650, hsw: 40, hoff: 260, vtot: 750, vsw: 5, voff: 25, positive: (true, true), khz: 74_250 };
+/// Reduced blanking: 160 pixels around every line.
+const fn reduced(name: &'static str, w: u32, h: u32, vsw: u32, voff: u32, khz: u32) -> Mode {
+    Mode { name, w, h, htot: w + 160, hsw: 32, hoff: 112, vtot: h + voff + 3, vsw, voff, positive: (true, false), khz }
+}
+/// CTA-861 for 1080p30, VESA DMT for those up to 1024x768, VESA CVT for the others.
+pub const MODES: [Mode; 10] = [
+    M480,
+    M720,
+    Mode { name: "1920x1080p30", w: 1920, h: 1080, htot: 2200, hsw: 44, hoff: 192, vtot: 1125, vsw: 5, voff: 41, positive: (true, true), khz: 74_250 },
+    Mode { name: "800x600p60", w: 800, h: 600, htot: 1056, hsw: 128, hoff: 216, vtot: 628, vsw: 4, voff: 27, positive: (true, true), khz: 40_000 },
+    Mode { name: "848x480p60", w: 848, h: 480, htot: 1088, hsw: 112, hoff: 224, vtot: 517, vsw: 8, voff: 31, positive: (true, true), khz: 33_750 },
+    // The standard has a back porch of 160 pixels and 65 MHz. With 156 at 64.8 MHz lines and
+    // frames take as long as they should.
+    Mode { name: "1024x768p60", w: 1024, h: 768, htot: 1340, hsw: 136, hoff: 292, vtot: 806, vsw: 6, voff: 35, positive: (false, false), khz: 65_000 },
+    reduced("1920x1080p60", 1920, 1080, 5, 28, 138_500),
+    reduced("1600x900p60", 1600, 900, 5, 23, 97_750),
+    reduced("1680x1050p60", 1680, 1050, 6, 27, 119_000),
+    reduced("2560x1440p30", 2560, 1440, 5, 18, 119_250),
+];
 
 /// What an HDMI sink reads from the blanking: preambles, guard bands, packets.
 #[derive(Default)]
@@ -288,8 +307,9 @@ impl Monitor {
         let hsw = (self.hs_end.max(st) - st) as u32;
         if self.mode.is_none() && self.pix_fs != 0 {
             let khz = 1_000_000_000_000 / self.pix_fs;
-            for m in [M480, M720] {
-                if (khz as i64 - m.khz as i64).abs() * 1000 < m.khz as i64 * 5 { self.mode = Some(m) }
+            // Two of them have the same clock
+            for m in MODES {
+                if (khz as i64 - m.khz as i64).abs() * 1000 < m.khz as i64 * 5 && (self.mode.is_none() || m.htot == len) { self.mode = Some(m) }
             }
             if self.mode.is_none() { self.fail(format!("pixel clock {} kHz matches no mode", khz)) }
         }
@@ -322,9 +342,9 @@ impl Monitor {
             else if self.first_act != m.voff { let l = self.first_act; self.fail(format!("active video starts on line {}, expected {}", l, m.voff)) }
             let hp = self.hs_idle == Some(false);
             let vp = !self.vs_idle;
-            self.polarity_ok = hp == m.positive && vp == m.positive;
+            self.polarity_ok = (hp, vp) == m.positive;
             if !self.polarity_ok {
-                let what = format!("{} sent with {}H/{}V sync, CEA-861 wants {}", m.name, if hp { '+' } else { '-' }, if vp { '+' } else { '-' }, if m.positive { "+/+" } else { "-/-" });
+                let what = { let s = |p: bool| if p { '+' } else { '-' }; format!("{} sent with {}H/{}V sync, the standard wants {}/{}", m.name, s(hp), s(vp), s(m.positive.0), s(m.positive.1)) };
                 self.deviate(t, what);
             }
         }

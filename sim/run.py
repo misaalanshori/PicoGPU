@@ -97,6 +97,8 @@ def tests(a):
     yield "parade stands still", ["demo", "--scenes", 1, "--ms", 5600]
     for p in (1, 2, 3, 4, 17, 18):
         yield f"profile {p:#04x}", ["profiles", "--scenes", p, "--ms", 400, *shots]
+    for m in range(28):
+        yield f"mode {m}", ["modes", "--scenes", m, *shots]
     for s in range(18):
         yield f"scene {s}", ["demo", "--scenes", s, "--ms", 3500 if s == 17 else 700, *shots]
     for f in range(7):

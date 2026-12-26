@@ -22,7 +22,12 @@ void display_rp2350_core1_entry(bool (*background)(void));
 
 // Retune clk_hstx if needed and start output for a profile. Framebuffer
 // pointers and geometry must be valid. Output must be stopped.
-void display_rp2350_apply_profile(const profile_t *prof);
+bool display_rp2350_apply_profile(const profile_t *prof);
+
+// Memory that the output of a profile needs, aligned to 8 bytes. Before
+// display_rp2350_apply_profile().
+uint32_t display_rp2350_memory(const profile_t *prof);
+void display_rp2350_set_memory(void *memory, uint32_t bytes);
 
 // Sound with the active profile, see hdmi_audio.h; rate 0 = off. The output starts
 // anew, so the monitor may go dark for a moment. Returns false if there is no
@@ -50,7 +55,8 @@ void display_rp2350_wait_beam(int y0, int y1);
 uint32_t display_rp2350_vblank_count(void);
 
 // Switch pixel format within the active profile's bpp class. Takes effect at
-// the next VBLANK. Returns false if the format has no HSTX mapping for it.
+// the next VBLANK; between a format with a palette and one without, the output is
+// started anew. Returns false if the output cannot show it, or not with sound.
 bool display_rp2350_set_pixel_format(uint8_t format_enum);
 
 // g_palette has changed

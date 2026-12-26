@@ -8,7 +8,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
-#include "pico_hdmi/video_output_rt.h"  // video_mode_t
+#include "timings.h"  // video_mode_t
 
 // Core 1, before the output starts.
 void hdmi_audio_install_irq(void);
@@ -19,7 +19,7 @@ void hdmi_audio_install_irq(void);
 // per SYSTEM_CONFIG. The output has to be stopped. Returns false if there is not
 // enough memory.
 bool hdmi_audio_configure(uint32_t rate, uint32_t channels, void *ring, uint32_t ring_bytes,
-                          const video_mode_t *mode, uint32_t pixel_hz);
+                          const timing_t *timing);
 
 // Memory for dvi_config_t.hdmi, or NULL if there is no sound.
 uint32_t *hdmi_audio_line_memory(void);

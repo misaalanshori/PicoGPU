@@ -4,8 +4,10 @@
 #include "display_rp2350.h"
 #include "dvi_scanout.h"
 #include "hdmi_audio.h"
+#include "timings.h"
 #include "memory/profiles.h"
 #include "graphics/framebuffer.h"
+#include "graphics/palette.h"
 #include "graphics/target.h"
 #include "state/coprocessor_state.h"
 #include "feature_flags.h"
@@ -65,65 +67,94 @@ void display_rp2350_core1_entry(bool (*background)(void)) {
     }
 }
 
-static const video_mode_t *mode_of(const profile_t *prof) {
-    return prof->timing_id == TIMING_640x480_60 ? &video_mode_480_p : &video_mode_720_p_cea;
-}
+static void    *s_memory;        // for the lists of the scan-out
+static uint32_t s_memory_bytes;
 
+// The pixels of a format on their way out
 static uint32_t tmds_for_format(uint8_t format_enum) {
+    if (palette_has(format_enum)) return HSTX_EXPAND_TMDS_RGB565;
     switch (format_enum) {
         case PIXEL_FORMAT_RGB332: return HSTX_EXPAND_TMDS_RGB332;
         case PIXEL_FORMAT_MONO8:  return HSTX_EXPAND_TMDS_MONO8;
-        case PIXEL_FORMAT_INDEX8: return HSTX_EXPAND_TMDS_RGB332;  // no hardware palette yet
         case PIXEL_FORMAT_RGB565: return HSTX_EXPAND_TMDS_RGB565;
         default:                  return 0;
     }
 }
 
-static void start(const profile_t *prof, uint32_t tmds) {
-    const dvi_config_t cfg = {
-        .mode            = mode_of(prof),
-        .fb_width        = prof->logical_w,
-        .fb_height       = prof->logical_h,
-        .fb_stride       = (uint32_t)prof->logical_w * prof->bpp_class / 8u,
-        .bytes_per_pixel = (uint8_t)(prof->bpp_class / 8u),
-        .scale_x         = prof->scale_x,
-        .scale_y         = prof->scale_y,
-        .hdmi            = hdmi_audio_line_memory(),
+static dvi_config_t config_for(const profile_t *prof, uint8_t format) {
+    return (dvi_config_t){
+        .mode           = g_timings[prof->timing_id].mode,
+        .fb_width       = prof->logical_w,
+        .fb_height      = prof->logical_h,
+        .fb_stride      = profile_stride(prof),
+        .bits_per_pixel = prof->bpp_class,
+        .scale_x        = prof->scale_x,
+        .scale_y        = prof->scale_y,
+        .palette        = palette_has(format) ? g_palette : NULL,
+        .memory         = s_memory,
+        .memory_bytes   = s_memory_bytes,
+        .hdmi           = hdmi_audio_line_memory(),
+        .audio_packets  = g_timings[prof->timing_id].audio_packets,
     };
+}
+
+uint32_t display_rp2350_memory(const profile_t *prof) {
+    dvi_config_t cfg = config_for(prof, profile_format(prof));
+    const uint32_t bytes = dvi_scanout_memory(&cfg, prof->short_list);
+    if (prof->bpp_class != 8) return bytes;
+    cfg = config_for(prof, PIXEL_FORMAT_INDEX8);  // may be chosen later
+    const uint32_t indexed = dvi_scanout_memory(&cfg, true);
+    return indexed > bytes ? indexed : bytes;
+}
+
+void display_rp2350_set_memory(void *memory, uint32_t bytes) {
+    s_memory       = memory;
+    s_memory_bytes = bytes;
+}
+
+static bool start(const profile_t *prof, uint8_t format) {
+    const dvi_config_t cfg = config_for(prof, format);
     s_format_pending = false;
-    const bool ok = dvi_scanout_start(&cfg, g_fb_front, tmds);
+    const bool ok = dvi_scanout_start(&cfg, g_fb_front, tmds_for_format(format));
     GPU_LOG("[display] profile 0x%02X: %ux%u at %ux%u: %s", prof->profile_id, prof->logical_w,
             prof->logical_h, cfg.mode->h_active_pixels, cfg.mode->v_active_lines, ok ? "running" : "FAILED");
+    return ok;
 }
 
 bool display_rp2350_set_audio(uint32_t rate, uint32_t channels, void *ring, uint32_t ring_bytes) {
     const profile_t *prof = profile_lookup(g_state.active_profile_id);
     if (!prof) return false;
+    const timing_t *timing = &g_timings[prof->timing_id];
+    if (rate != 0 && timing->audio_packets == 0) return false;
     // DVI or HDMI is a property of the whole signal: start it anew
     display_rp2350_wait_swap();
     display_rp2350_stop();
     const bool ok = rate == 0 ? (hdmi_audio_off(), true)
-                              : hdmi_audio_configure(rate, channels, ring, ring_bytes, mode_of(prof), prof->clk_hstx_hz / 5u);
-    start(prof, tmds_for_format(g_state.active_pixel_format));
-    return ok;
+                              : hdmi_audio_configure(rate, channels, ring, ring_bytes, timing);
+    if (start(prof, g_state.active_pixel_format)) return ok;
+    // The list for sound does not fit
+    hdmi_audio_off();
+    start(prof, g_state.active_pixel_format);
+    return false;
 }
 
-void display_rp2350_apply_profile(const profile_t *prof) {
+bool display_rp2350_apply_profile(const profile_t *prof) {
     display_rp2350_stop();
 
-    if (s_hstx_hz != prof->clk_hstx_hz) {
+    const timing_t *timing = &g_timings[prof->timing_id];
+    if (s_hstx_hz != timing->hstx_hz) {
         // Nothing may consume clk_hstx while its PLL is retuned.
-        GPU_LOG("[display] clk_hstx %lu -> %lu Hz", (unsigned long)s_hstx_hz,
-                (unsigned long)prof->clk_hstx_hz);
+        GPU_LOG("[display] clk_hstx %lu -> %lu Hz", (unsigned long)s_hstx_hz, (unsigned long)timing->hstx_hz);
         clock_stop(clk_hstx);
-        pll_init(pll_usb, 1, prof->pll_vco_hz, prof->pll_postdiv1, prof->pll_postdiv2);
-        clock_configure_undivided(clk_hstx, 0, CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,
-                                  prof->clk_hstx_hz);
-        s_hstx_hz = prof->clk_hstx_hz;
+        pll_init(pll_usb, 1, timing->vco_hz, timing->postdiv1, timing->postdiv2);
+        clock_configure_undivided(clk_hstx, 0, CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB, timing->hstx_hz);
+        s_hstx_hz = timing->hstx_hz;
     }
 
     hdmi_audio_reset();  // its memory has been given away
-    start(prof, prof->bpp_class == 16 ? HSTX_EXPAND_TMDS_RGB565 : HSTX_EXPAND_TMDS_RGB332);
+    const uint8_t format = profile_format(prof);
+    palette_select(format);
+    return start(prof, format);
 }
 
 void display_rp2350_stop(void) {
@@ -165,13 +196,31 @@ void display_rp2350_wait_beam(int y0, int y1) {
     // starting ahead of the beam is safe, and behind it as long as it cannot be
     // caught up with. The limit only matters if output is not running.
     const int behind = y1 - (y1 - y0) / 3;
-    const absolute_time_t limit = make_timeout_time_ms(20);
+    const absolute_time_t limit = make_timeout_time_ms(40);
     for (int row; (row = dvi_scanout_row()) >= y0 - 2 && row < behind && !time_reached(limit);) tight_loop_contents();
 }
 
 bool display_rp2350_set_pixel_format(uint8_t format_enum) {
     const uint32_t tmds = tmds_for_format(format_enum);
     if (tmds == 0) return false;
+    const uint8_t before = g_state.active_pixel_format;
+    if (palette_has(format_enum) != palette_has(before)) {
+        // Another way of sending pixels: start anew
+        const profile_t *prof = profile_lookup(g_state.active_profile_id);
+        if (!prof) return false;
+        display_rp2350_wait_swap();
+        display_rp2350_stop();
+        palette_select(format_enum);
+        if (start(prof, format_enum)) return true;
+        palette_select(before);
+        start(prof, before);
+        return false;
+    }
+    if (palette_has(format_enum)) {
+        palette_select(format_enum);
+        dvi_scanout_palette_changed();
+        return true;
+    }
     s_format_pending = false;
     __dmb();
     s_format_tmds = tmds;
@@ -180,4 +229,4 @@ bool display_rp2350_set_pixel_format(uint8_t format_enum) {
     return true;
 }
 
-void display_rp2350_palette_changed(void) {}  // the output has no palette yet
+void display_rp2350_palette_changed(void) { dvi_scanout_palette_changed(); }

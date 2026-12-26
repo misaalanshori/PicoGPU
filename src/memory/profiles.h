@@ -9,10 +9,6 @@
 #define BUFFERING_SINGLE          1
 #define BUFFERING_SINGLE_DEFERRED 3
 
-// Output timing IDs
-#define TIMING_640x480_60   0  // 640×480 @ 60 Hz, clk_hstx via pll_usb
-#define TIMING_1280x720_60  1  // 1280×720 @ 60 Hz, clk_hstx via pll_usb
-
 // Profile table entry (spec §3.4)
 typedef struct profile_s {
     uint8_t  profile_id;
@@ -20,19 +16,19 @@ typedef struct profile_s {
     uint16_t logical_h;
     uint8_t  scale_x;
     uint8_t  scale_y;
-    uint8_t  bpp_class;    // 8 or 16
+    uint8_t  bpp_class;    // 1, 2, 4, 8 or 16
     uint8_t  buffering;    // BUFFERING_* constant
-    uint8_t  timing_id;   // TIMING_* constant
-    uint32_t fb_size_bytes;
-    uint32_t sprite_vm_on;
-    uint32_t sprite_vm_off;
-    uint32_t vm_heap_bytes;
-    // pll_usb parameters for HSTX clock (TIP §6.2)
-    uint32_t pll_vco_hz;
-    uint8_t  pll_postdiv1;
-    uint8_t  pll_postdiv2;
-    uint32_t clk_hstx_hz;
+    uint8_t  timing_id;    // TIMING_* constant (hal/rp2350/timings.h)
+    uint16_t vram_kb;      // without VM
+    uint16_t vram_vm_kb;   // with VM
+    uint16_t vm_heap_kb;   // 0: no room for scripts
+    bool     short_list;   // no room for sound either (hal/rp2350/dvi_scanout.h)
 } profile_t;
+
+static inline uint32_t profile_stride(const profile_t *p) { return (uint32_t)p->logical_w * p->bpp_class / 8u; }
+
+// The pixel format a profile starts with
+uint8_t profile_format(const profile_t *prof);
 
 // Returns pointer to profile_t for the given profile_id, or NULL if unknown.
 const profile_t *profile_lookup(uint8_t profile_id);

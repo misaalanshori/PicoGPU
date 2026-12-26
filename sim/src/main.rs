@@ -379,7 +379,7 @@ fn picture_matches(h: &mut Host, w: u32, hgt: u32, bpp: u32, mono: bool) -> Resu
     if !im.valid { return Err("captured frame was invalid".into()) }
     let fb = h.sim.var32("g_fb_front").unwrap() - 0x2000_0000;
     let (sx, sy) = (im.w / w, im.h / hgt);
-    let exp = |v: u32, n: u32| { let v = v << (8 - n); let mut o = v; let mut s = n; while s < 8 { o |= v >> s; s *= 2 } o & 255 };
+    let exp = |v: u32, n: u32| { let mut o = v << (8 - n); let mut s = n; while s < 8 { o |= o >> s; s *= 2 } o & 255 };
     for y in 0..im.h {
         for x in 0..im.w {
             let i = (y / sy) * w + x / sx;
@@ -399,6 +399,122 @@ fn picture_matches(h: &mut Host, w: u32, hgt: u32, bpp: u32, mono: bool) -> Resu
 }
 
 const PROFILES: [(u8, u32, u32, u32); 6] = [(0x01, 320, 240, 8), (0x02, 640, 480, 8), (0x03, 320, 180, 8), (0x04, 640, 360, 8), (0x11, 320, 240, 16), (0x12, 320, 180, 16)];
+
+/// Every resolution with every kind of pixel it has: ID, size, scale, bits, signal.
+const MODES: [(u8, u32, u32, u32, u32, &str); 28] = [
+    (0x01, 320, 240, 2, 8, "640x480p60"), (0x02, 640, 480, 1, 8, "640x480p60"), (0x03, 320, 180, 4, 8, "1280x720p60"), (0x04, 640, 360, 2, 8, "1280x720p60"),
+    (0x05, 640, 360, 2, 8, "1280x720p60"), (0x06, 848, 480, 1, 8, "848x480p60"), (0x07, 400, 300, 2, 8, "800x600p60"), (0x08, 512, 384, 2, 8, "1024x768p60"),
+    (0x11, 320, 240, 2, 16, "640x480p60"), (0x12, 320, 180, 4, 16, "1280x720p60"), (0x13, 640, 360, 2, 16, "1280x720p60"), (0x14, 400, 300, 2, 16, "800x600p60"),
+    (0x15, 512, 384, 2, 16, "1024x768p60"), (0x16, 424, 240, 2, 16, "848x480p60"), (0x17, 480, 270, 4, 16, "1920x1080p30"),
+    (0x21, 640, 480, 1, 4, "640x480p60"), (0x22, 800, 600, 1, 4, "800x600p60"), (0x23, 1024, 768, 1, 4, "1024x768p60"), (0x24, 1280, 720, 1, 4, "1280x720p60"),
+    (0x51, 1280, 720, 1, 2, "1280x720p60"), (0x52, 1280, 720, 1, 2, "1280x720p60"), (0x53, 1024, 768, 1, 2, "1024x768p60"), (0x54, 1600, 900, 1, 2, "1600x900p60"),
+    (0x55, 1680, 1050, 1, 2, "1680x1050p60"), (0x61, 1920, 1080, 1, 1, "1920x1080p60"), (0x62, 1920, 1080, 1, 1, "1920x1080p30"), (0x63, 1280, 720, 1, 1, "1280x720p60"),
+    (0x64, 2560, 1440, 1, 1, "2560x1440p30"),
+];
+
+/// What a pixel of a format looks like on the monitor, which spreads the bits that it
+/// gets over the whole range.
+fn shown(format: u8, palette: &[u16], v: u16) -> u32 {
+    let wide = |v: u32, bits: u32| { let mut o = v << (8 - bits); let mut n = bits; while n < 8 { o |= o >> n; n *= 2 } o & 0xff };
+    let rgb565 = |c: u16| { let c = c as u32; wide(c >> 11, 5) << 16 | wide(c >> 5 & 63, 6) << 8 | wide(c & 31, 5) };
+    let mix = |r: u32, g: u32, b: u32| rgb565((((r * 31 + 127) / 255) << 11 | ((g * 63 + 127) / 255) << 5 | (b * 31 + 127) / 255) as u16);
+    let k = v as u32;
+    match format {
+        0x00 => wide(k >> 5, 3) << 16 | wide(k >> 2 & 7, 3) << 8 | wide(k & 3, 2),
+        0x01 => k * 0x010101,
+        0x10 => rgb565(v),
+        0x20 => mix((k >> 3) * 255, (k >> 1 & 3) * 85, (k & 1) * 255),
+        0x21 => mix(k * 17, k * 17, k * 17),
+        0x51 => mix(k * 85, k * 85, k * 85),
+        0x61 => mix(k * 255, k * 255, k * 255),
+        // Sent with 8 bits: exact greys, or RGB332
+        0x62 => {
+            let grey = |c: u16| { let (r, g, b) = ((c >> 11) as i32, (c >> 6 & 31) as i32, (c & 31) as i32); r == b && (g - r).abs() <= 1 };
+            let c = palette[k as usize] as u32;
+            if grey(palette[0]) && grey(palette[1]) { wide(c >> 5 & 63, 6) * 0x010101 }
+            else { wide(((c >> 11) * 7 + 15) / 31, 3) << 16 | wide(((c >> 5 & 63) * 7 + 31) / 63, 3) << 8 | wide(((c & 31) * 3 + 15) / 31, 2) }
+        }
+        _ => rgb565(palette[k as usize]),
+    }
+}
+
+/// Shapes in every pixel format of a profile must arrive on the monitor, also while
+/// the GPU is as busy as it can be, and with sound where there is room for it.
+fn cmd_modes(o: Opts) {
+    let mut failed = false;
+    for &i in &o.list {
+        let (id, w, hgt, scale, bpp, signal) = MODES[i];
+        let mut h = boot(&o);
+        let d = Demo::load(&o.dll);
+        let api = h.api();
+        d.sym::<extern "C" fn(*const host::HostApi)>("demo_bind")(&api);
+        d.sym::<extern "C" fn()>("sdk_hal_init")();
+        let k = Sdk::new(&d);
+        let mut errs: Vec<String> = vec![];
+        let mut r = Rng(o.seed | 1);
+        (k.config)(id, 0);
+        if k.q::<1>(0xE0) != Some([0]) || k.q::<1>(0xE1) != Some([id]) { println!("FAIL mode {:#04x}: SYSTEM_CONFIG fails", id); failed = true; continue }
+        let vram = u32::from_le_bytes(k.q::<4>(0xE2).unwrap_or_default());
+        let formats: &[u8] = match bpp { 16 => &[0x10], 8 => &[0x00, 0x01, 0x02, 0x00], 4 => &[0x20, 0x21, 0x22], 2 => &[0x51, 0x52], _ => &[0x61, 0x62, 0x61] };
+        let mut slack = u64::MAX;
+        for (round, &f) in formats.iter().enumerate() {
+            if round > 0 { k.cmd(0x14, &[f]) }
+            let index = matches!(f, 0x02 | 0x22 | 0x52 | 0x62);
+            let palette: Vec<u16> = (0..1u32 << bpp.min(8)).map(|_| r.n(65536) as u16).collect();
+            if index { let mut p = vec![0u8]; for c in &palette { p.extend(c.to_le_bytes()) } k.cmd(0x18, &p) }
+            if k.q::<1>(0xE0) != Some([0]) { errs.push(format!("format {:#04x} is refused", f)); continue }
+            let mask = ((1u32 << bpp) - 1) as u16;
+            let mut canvas = vec![0u16; (w * hgt) as usize];
+            k.cmd(0x31, &[0, 0]);
+            for _ in 0..120 {
+                let (rw, rh) = (1 + r.n(w as u64 / 2) as u32, 1 + r.n(hgt as u64 / 3) as u32);
+                let (x, y, c) = (r.n((w - rw) as u64) as u32, r.n((hgt - rh) as u64) as u32, r.n(65536) as u16 & mask);
+                let mut p = vec![0x05u8];
+                for v in [x, y, rw, rh] { p.extend((v as u16).to_le_bytes()) }
+                p.extend(c.to_le_bytes());
+                k.cmd(0x30, &p);
+                for yy in y..y + rh { canvas[(yy * w + x) as usize..(yy * w + x + rw) as usize].fill(c) }
+            }
+            k.cmd(0x13, &[]);
+            k.q::<1>(0xE0);
+            h.delay_us(120_000);
+            let c0 = counters(&h);
+            h.sim.soc.hstx.min_slack = u64::MAX;
+            for busy in [false, true] {
+                let what = format!("format {:#04x}{}", f, if busy { ", busy" } else { "" });
+                h.sim.soc.hstx.mon.image = None;
+                h.sim.soc.hstx.mon.capture_req = true;
+                for _ in 0..200 {
+                    // Copied onto itself the picture stays the same
+                    if busy { let mut p = vec![]; for v in [0, 0, w, hgt, 0, 0] { p.extend((v as u16).to_le_bytes()) } p.push(0); k.cmd(0x33, &p); k.q::<1>(0xE0); } else { h.delay_us(1000) }
+                    if h.sim.soc.hstx.mon.image.is_some() { break }
+                }
+                let Some(im) = h.sim.soc.hstx.mon.image.take() else { errs.push(format!("{}: no picture", what)); continue };
+                if o.shots && !busy { png::write(&format!("{}/mode{:02x}_{:02x}.png", o.out, id, f), im.w, im.h, &im.px) }
+                if !im.valid { errs.push(format!("{}: the captured frame was invalid", what)) }
+                if (im.w, im.h) != (w * scale, hgt * scale) { errs.push(format!("{}: picture of {}x{}", what, im.w, im.h)); continue }
+                let bad: Vec<u32> = (0..im.w * im.h).filter(|n| im.px[*n as usize] != shown(f, &palette, canvas[(n / im.w / scale * w + n % im.w / scale) as usize])).collect();
+                if let Some(n) = bad.first() {
+                    errs.push(format!("{}: {} wrong pixels, the first at {},{}: {:06x} instead of {:06x}", what, bad.len(), n % im.w, n / im.w, im.px[*n as usize], shown(f, &palette, canvas[(n / im.w / scale * w + n % im.w / scale) as usize])));
+                }
+            }
+            slack = slack.min(h.sim.soc.hstx.min_slack);
+            let c1 = counters(&h);
+            if c1.1 != c0.1 || c1.2 != c0.2 { errs.push(format!("format {:#04x}: {} bad frames, {} underruns", f, c1.1 - c0.1, c1.2 - c0.2)) }
+        }
+        match h.sim.soc.hstx.mon.mode { Some(m) if m.name == signal => {} m => errs.push(format!("the signal is {:?}", m.map(|m| m.name))) }
+        if let Some(x) = &h.sim.soc.hstx.mon.deviation { errs.push(x.clone()) }
+        if let Err(e) = serial_matches(&mut h) { errs.push(format!("serial data: {}", e)) }
+        if let Some(f) = h.sim.fault() { errs.push(format!("{}", f)) }
+        errs.extend(h.sim.soc.warnings.iter().take(3).cloned());
+        failed |= !errs.is_empty();
+        println!("{} mode {:#04x}: {}x{}, {} bits, {}, VRAM {}, slack {:.0} ns", if errs.is_empty() { "PASS" } else { "FAIL" }, id, w, hgt, bpp, signal, vram, slack as f64 / 1e6);
+        for e in &errs { println!("     {}", e) }
+        if o.verbose || !errs.is_empty() { isr_report(&h) }
+        if !errs.is_empty() { dump(&h, 6) }
+    }
+    if failed { std::process::exit(1) }
+}
 
 /// Sound over HDMI: what the sink decodes from the packets must be what the host
 /// sent, without a gap, at the right rate, while the GPU draws. Without new
@@ -928,6 +1044,7 @@ fn main() {
         "replay" => cmd_replay(o),
         "demo" => cmd_demo(o),
         "profiles" => cmd_profiles(o),
+        "modes" => cmd_modes(o),
         "stress" => cmd_stress(o),
         "audio" => cmd_audio(o),
         "faults" => cmd_faults(o),
@@ -939,6 +1056,6 @@ fn main() {
         "isa" => cmd_isa(o),
         "session" => cmd_session(o),
         "shapes" => vmtest::cmd_shapes(o),
-        _ => println!("usage: picogpu-sim boot|run|replay|demo|profiles|stress|audio|faults|link|eye|linktest|vm [options]"),
+        _ => println!("usage: picogpu-sim boot|run|replay|demo|profiles|modes|stress|audio|faults|link|eye|linktest|vm [options]"),
     }
 }

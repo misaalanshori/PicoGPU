@@ -97,9 +97,11 @@ static uint32_t acr_n(uint32_t rate) {
 }
 
 bool hdmi_audio_configure(uint32_t rate, uint32_t channels, void *ring, uint32_t ring_bytes,
-                          const video_mode_t *mode, uint32_t pixel_hz) {
+                          const timing_t *timing) {
+    const video_mode_t *mode = timing->mode;
+    const uint32_t pixel_hz = timing->hstx_hz / 5u;
     if (!s_line_memory) {
-        uint32_t *lines = (uint32_t *)arena_alloc(dvi_scanout_hdmi_bytes(mode), 4);
+        uint32_t *lines = (uint32_t *)arena_alloc(dvi_scanout_hdmi_bytes(mode, timing->audio_packets), 4);
         if (!lines) return false;
         s_line_memory = lines;
     }
@@ -116,12 +118,12 @@ bool hdmi_audio_configure(uint32_t rate, uint32_t channels, void *ring, uint32_t
     s_ring      = (int16_t *)ring;
     s_ring_size = ring_bytes / 2u;
     const uint32_t frame_pixels = (uint32_t)mode->h_total_pixels * mode->v_total_lines;
-    dvi_scanout_prepare(mode);
+    dvi_scanout_prepare(mode, timing->audio_packets);
     s_in = s_out = s_underruns = 0;
     s_playing    = false;
     s_due        = 0;
     s_frame      = 0;
-    s_per_packet = (uint32_t)(((uint64_t)rate * frame_pixels << 16) / pixel_hz / DVI_AUDIO_PER_FRAME);
+    s_per_packet = (uint32_t)(((uint64_t)rate * frame_pixels << 16) / pixel_hz / timing->audio_packets);
     s_channels   = channels;
 
     // What tells the sink about the signal: clock recovery, audio, video
@@ -131,7 +133,7 @@ bool hdmi_audio_configure(uint32_t rate, uint32_t channels, void *ring, uint32_t
     dvi_scanout_set_info(s_line_memory, 0, &p);
     hstx_packet_set_audio_infoframe(&p, rate, 2, 16);
     dvi_scanout_set_info(s_line_memory, 1, &p);
-    hstx_packet_set_avi_infoframe(&p, mode->v_active_lines == 480u ? 1 : 4, 0);
+    hstx_packet_set_avi_infoframe(&p, timing->vic, 0);
     dvi_scanout_set_info(s_line_memory, 2, &p);
     GPU_LOG("[audio] %lu Hz, %lu channels, buffer for %lu samples", (unsigned long)rate, (unsigned long)channels,
             (unsigned long)(s_ring_size / channels));

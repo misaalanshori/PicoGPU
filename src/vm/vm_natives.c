@@ -12,6 +12,7 @@
 #include "vm_internal.h"
 #include "../assets/vram.h"
 #include "../assets/vram_named.h"
+#include "../graphics/palette.h"
 #include "../graphics/target.h"
 #include "../hal/rp2350/display_rp2350.h"
 #include "../protocol/dispatch.h"
@@ -282,7 +283,9 @@ NATIVE(n_ScreenHeight) { (void)amx; (void)params; return target_screen_height();
 NATIVE(n_Rgb) {
     if (!vm_need_args(amx, params, 3)) return 0;
     const int32_t r = clamp(params[1], 0, 255), g = clamp(params[2], 0, 255), b = clamp(params[3], 0, 255);
-    if (target_screen_bpp() == 16) return (r & 0xF8) << 8 | (g & 0xFC) << 3 | b >> 3;
+    const int32_t c = (r & 0xF8) << 8 | (g & 0xFC) << 3 | b >> 3;
+    if (target_screen_bpp() == 16) return c;
+    if (palette_has(g_state.active_pixel_format)) return (cell)palette_number((uint32_t)c, 8);
     return (r & 0xE0) | (g >> 5) << 2 | b >> 6;
 }
 

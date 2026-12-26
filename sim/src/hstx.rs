@@ -280,7 +280,7 @@ impl Hstx {
             // replicate MSBs for display so full scale reads as 255
             let mut o = v;
             let mut s = n;
-            while s < 8 { o |= v >> s; s *= 2 }
+            while s < 8 { o |= o >> s; s *= 2 }
             o & 0xff
         };
         let e = self.expand_tmds;

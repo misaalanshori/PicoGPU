@@ -10,6 +10,7 @@
 #include "../assets/vram.h"
 #include "../hal/rp2350/display_rp2350.h"
 #include "../hal/rp2350/hdmi_audio.h"
+#include "../hal/rp2350/timings.h"
 #include "error_codes.h"
 #include "opcodes.h"
 #include "feature_flags.h"
@@ -35,127 +36,58 @@ uint32_t  g_deferred_queue_write = 0;
 
 
 // =============================================================================
-// PLL parameters for the HSTX clock (TIP §6.2)
-// pll_usb: VCO = 12 MHz * FBDIV, clk_hstx = VCO / (postdiv1 * postdiv2),
-// pixel clock = clk_hstx / 5. The VCO must stay within 750-1600 MHz or the PLL
-// never locks; running it near the top of that range gives the least jitter,
-// which matters because clk_hstx times the TMDS bits.
-//   480p60: 1512 MHz / 6 / 2 = 126 MHz -> 25.2 MHz pixel clock
-//   720p60: 1488 MHz / 4 / 1 = 372 MHz -> 74.4 MHz pixel clock
-// =============================================================================
-#define PLL_VCO_480P   (1512u * 1000000u)
-#define PLL_DIV1_480P  6
-#define PLL_DIV2_480P  2
-#define HSTX_HZ_480P   (126u * 1000000u)
-
-#define PLL_VCO_720P   (1488u * 1000000u)
-#define PLL_DIV1_720P  4
-#define PLL_DIV2_720P  1
-#define HSTX_HZ_720P   (372u * 1000000u)
-
-// =============================================================================
 // Profile Table (spec §3.4)
 // =============================================================================
-// Arena budget: ARENA_MAX_BYTES = 440 KB = 450560 bytes.
-// Each profile must satisfy: (buffers × fb_size_bytes) + sprite_vm_off ≤ 440 KB.
-// VRAM headroom = 440 KB − (buffers × fb_size_bytes).
+// All of this has to fit into ARENA_MAX_BYTES:
+//   framebuffers    1 or 2 times width * height * bits / 8
+//   scan-out lists  16 bytes per blanking line, 32 per active one; about 1 KB in all
+//                   for profiles with a short list. With a palette 3 or 4 rows of
+//                   RGB565 and a table on top.
+//   VRAM and heap   as listed here
+//   sound           6-7 KB for packets, and a buffer unless the host has one in VRAM
 //
-// Profiles whose double-buffered framebuffers alone exceed 440 KB are OMITTED:
-//   0x05  640×360 8bpp  double: 2×230400 = 460800 > 450560 → impossible
-//   0x13  640×360 16bpp single: 1×460800 = 460800 > 450560 → impossible
+// IDs: the high digit is that of the pixel formats, see include/opcodes.h.
 // =============================================================================
+#define X2 BUFFERING_DOUBLE
+#define X1 BUFFERING_SINGLE
 static const profile_t s_profiles[] = {
-    // 0x01: 320×240 8bpp  2× scale  double-buffer  640×480@60
-    // FB:  2 × 76800 = 153600  VRAM headroom: 450560−153600 = 296960 (290 KB)
-    {
-        .profile_id    = 0x01,
-        .logical_w     = 320,   .logical_h    = 240,
-        .scale_x       = 2,     .scale_y      = 2,
-        .bpp_class     = 8,     .buffering    = BUFFERING_DOUBLE,
-        .timing_id     = TIMING_640x480_60,
-        .fb_size_bytes = 320*240,
-        .sprite_vm_on  = 222*1024,   // with VM:   222 KB (leaves 64 KB for vm_heap)
-        .sprite_vm_off = 278*1024,   // without VM: 278 KB  total = 278+150 = 428 KB < 440 KB ✓
-        .vm_heap_bytes = 56*1024,
-        .pll_vco_hz    = PLL_VCO_480P, .pll_postdiv1 = PLL_DIV1_480P, .pll_postdiv2 = PLL_DIV2_480P,
-        .clk_hstx_hz   = HSTX_HZ_480P,
-    },
-    // 0x02: 640×480 8bpp  1× scale  single-buffer  640×480@60
-    // FB:  1 × 307200 = 307200  VRAM headroom: 450560−307200 = 143360 (140 KB)
-    {
-        .profile_id    = 0x02,
-        .logical_w     = 640,   .logical_h    = 480,
-        .scale_x       = 1,     .scale_y      = 1,
-        .bpp_class     = 8,     .buffering    = BUFFERING_SINGLE,
-        .timing_id     = TIMING_640x480_60,
-        .fb_size_bytes = 640*480,
-        .sprite_vm_on  = 76*1024,    // with VM:    76 KB (leaves 64 KB for vm_heap)
-        .sprite_vm_off = 128*1024,   // without VM: 128 KB  total = 128+300 = 428 KB < 440 KB ✓
-        .vm_heap_bytes = 52*1024,
-        .pll_vco_hz    = PLL_VCO_480P, .pll_postdiv1 = PLL_DIV1_480P, .pll_postdiv2 = PLL_DIV2_480P,
-        .clk_hstx_hz   = HSTX_HZ_480P,
-    },
-    // 0x03: 320×180 8bpp  4× scale  double-buffer  1280×720@60
-    // FB:  2 × 57600 = 115200  VRAM headroom: 450560−115200 = 335360 (328 KB)
-    {
-        .profile_id    = 0x03,
-        .logical_w     = 320,   .logical_h    = 180,
-        .scale_x       = 4,     .scale_y      = 4,
-        .bpp_class     = 8,     .buffering    = BUFFERING_DOUBLE,
-        .timing_id     = TIMING_1280x720_60,
-        .fb_size_bytes = 320*180,
-        .sprite_vm_on  = 200*1024,   // with VM:   200 KB  total = 200+120+113 = 433 KB
-        .sprite_vm_off = 320*1024,   // without VM: 320 KB  total = 320+112 = 432 KB < 440 KB ✓
-        .vm_heap_bytes = 120*1024,
-        .pll_vco_hz    = PLL_VCO_720P, .pll_postdiv1 = PLL_DIV1_720P, .pll_postdiv2 = PLL_DIV2_720P,
-        .clk_hstx_hz   = HSTX_HZ_720P,
-    },
-    // 0x04: 640×360 8bpp  2× scale  single-buffer  1280×720@60
-    // FB:  1 × 230400 = 230400  VRAM headroom: 450560−230400 = 220160 (215 KB)
-    {
-        .profile_id    = 0x04,
-        .logical_w     = 640,   .logical_h    = 360,
-        .scale_x       = 2,     .scale_y      = 2,
-        .bpp_class     = 8,     .buffering    = BUFFERING_SINGLE,
-        .timing_id     = TIMING_1280x720_60,
-        .fb_size_bytes = 640*360,
-        .sprite_vm_on  = 152*1024,   // with VM:   152 KB (leaves 60 KB for vm_heap)
-        .sprite_vm_off = 205*1024,   // without VM: 205 KB  total = 205+225 = 430 KB < 440 KB ✓
-        .vm_heap_bytes = 60*1024,
-        .pll_vco_hz    = PLL_VCO_720P, .pll_postdiv1 = PLL_DIV1_720P, .pll_postdiv2 = PLL_DIV2_720P,
-        .clk_hstx_hz   = HSTX_HZ_720P,
-    },
-    // 0x11: 320×240 16bpp  2× scale  double-buffer  640×480@60
-    // FB:  2 × 153600 = 307200  VRAM headroom: 450560−307200 = 143360 (140 KB)
-    {
-        .profile_id    = 0x11,
-        .logical_w     = 320,   .logical_h    = 240,
-        .scale_x       = 2,     .scale_y      = 2,
-        .bpp_class     = 16,    .buffering    = BUFFERING_DOUBLE,
-        .timing_id     = TIMING_640x480_60,
-        .fb_size_bytes = 320*240*2,
-        .sprite_vm_on  = 80*1024,    // with VM:    80 KB (leaves 56 KB for vm_heap)
-        .sprite_vm_off = 128*1024,   // without VM: 128 KB  total = 128+300 = 428 KB < 440 KB ✓
-        .vm_heap_bytes = 56*1024,
-        .pll_vco_hz    = PLL_VCO_480P, .pll_postdiv1 = PLL_DIV1_480P, .pll_postdiv2 = PLL_DIV2_480P,
-        .clk_hstx_hz   = HSTX_HZ_480P,
-    },
-    // 0x12: 320×180 16bpp  4× scale  double-buffer  1280×720@60
-    // FB:  2 × 115200 = 230400  VRAM headroom: 450560−230400 = 220160 (215 KB)
-    {
-        .profile_id    = 0x12,
-        .logical_w     = 320,   .logical_h    = 180,
-        .scale_x       = 4,     .scale_y      = 4,
-        .bpp_class     = 16,    .buffering    = BUFFERING_DOUBLE,
-        .timing_id     = TIMING_1280x720_60,
-        .fb_size_bytes = 320*180*2,
-        .sprite_vm_on  = 152*1024,   // with VM:   152 KB (leaves 60 KB for vm_heap)
-        .sprite_vm_off = 205*1024,   // without VM: 205 KB  total = 205+225 = 430 KB < 440 KB ✓
-        .vm_heap_bytes = 60*1024,
-        .pll_vco_hz    = PLL_VCO_720P, .pll_postdiv1 = PLL_DIV1_720P, .pll_postdiv2 = PLL_DIV2_720P,
-        .clk_hstx_hz   = HSTX_HZ_720P,
-    },
+    // ID    width height scale bits buffers signal          VRAM  with VM + heap  short list
+    // RGB332, or 256 colours of a palette
+    { 0x01,  320,  240, 2, 2,  8, X2, TIMING_640x480_60,     278,  222,  56,  false },
+    { 0x02,  640,  480, 1, 1,  8, X1, TIMING_640x480_60,     128,   76,  52,  false },
+    { 0x03,  320,  180, 4, 4,  8, X2, TIMING_1280x720_60,    320,  200, 120,  false },
+    { 0x04,  640,  360, 2, 2,  8, X1, TIMING_1280x720_60,    205,  152,  60,  false },
+    { 0x05,  640,  360, 2, 2,  8, X2, TIMING_1280x720_60,      4,    0,   0,  true  },
+    { 0x06,  848,  480, 1, 1,  8, X1, TIMING_848x480_60,      36,    0,  36,  false },
+    { 0x07,  400,  300, 2, 2,  8, X2, TIMING_800x600_60,     190,  130,  60,  false },
+    { 0x08,  512,  384, 2, 2,  8, X2, TIMING_1024x768_60,     40,    0,  40,  false },
+    // RGB565
+    { 0x11,  320,  240, 2, 2, 16, X2, TIMING_640x480_60,     128,   80,  56,  false },
+    { 0x12,  320,  180, 4, 4, 16, X2, TIMING_1280x720_60,    205,  152,  60,  false },
+    { 0x13,  640,  360, 2, 2, 16, X1, TIMING_1280x720_60,      4,    0,   0,  true  },
+    { 0x14,  400,  300, 2, 2, 16, X1, TIMING_800x600_60,     190,  130,  60,  false },
+    { 0x15,  512,  384, 2, 2, 16, X1, TIMING_1024x768_60,     40,    0,  40,  false },
+    { 0x16,  424,  240, 2, 2, 16, X2, TIMING_848x480_60,      36,    0,  36,  false },
+    { 0x17,  480,  270, 4, 4, 16, X1, TIMING_1920x1080_30,   160,  100,  60,  false },
+    // 16 colours
+    { 0x21,  640,  480, 1, 1,  4, X2, TIMING_640x480_60,     128,   80,  48,  false },
+    { 0x22,  800,  600, 1, 1,  4, X1, TIMING_800x600_60,     180,  120,  60,  false },
+    { 0x23, 1024,  768, 1, 1,  4, X1, TIMING_1024x768_60,     32,    0,  32,  false },
+    { 0x24, 1280,  720, 1, 1,  4, X1, TIMING_1280x720_60,      1,    0,   0,  true  },
+    // 4 colours
+    { 0x51, 1280,  720, 1, 1,  2, X1, TIMING_1280x720_60,    190,  130,  60,  false },
+    { 0x52, 1280,  720, 1, 1,  2, X2, TIMING_1280x720_60,      1,    0,   0,  true  },
+    { 0x53, 1024,  768, 1, 1,  2, X2, TIMING_1024x768_60,     32,    0,  32,  false },
+    { 0x54, 1600,  900, 1, 1,  2, X1, TIMING_1600x900_60,     50,    0,  50,  false },
+    { 0x55, 1680, 1050, 1, 1,  2, X1, TIMING_1680x1050_60,    16,    0,  16,  true  },
+    // 2 colours
+    { 0x61, 1920, 1080, 1, 1,  1, X1, TIMING_1920x1080_60,   155,   95,  60,  false },
+    { 0x62, 1920, 1080, 1, 1,  1, X1, TIMING_1920x1080_30,   155,   95,  60,  false },  // for cables and screens that cannot do 60
+    { 0x63, 1280,  720, 1, 1,  1, X2, TIMING_1280x720_60,    190,  130,  60,  false },
+    { 0x64, 2560, 1440, 1, 1,  1, X1, TIMING_2560x1440_30,     2,    0,   0,  true  },
 };
+#undef X1
+#undef X2
 
 #define NUM_PROFILES (sizeof(s_profiles) / sizeof(s_profiles[0]))
 
@@ -165,6 +97,22 @@ const profile_t *profile_lookup(uint8_t profile_id) {
         if (s_profiles[i].profile_id == profile_id) return &s_profiles[i];
     }
     return NULL;
+}
+
+uint8_t profile_format(const profile_t *prof) {
+    switch (prof->bpp_class) {
+        case 16: return PIXEL_FORMAT_RGB565;
+        case 4:  return PIXEL_FORMAT_RGB121;
+        case 2:  return PIXEL_FORMAT_MONO2;
+        case 1:  return PIXEL_FORMAT_MONO1;
+        default: return PIXEL_FORMAT_RGB332;
+    }
+}
+
+// Not enough memory; the GPU stays without a picture
+static void config_failed(void) {
+    coprocessor_set_error(ERR_OUT_OF_MEMORY);
+    g_state.state = GPU_STATE_UNINITIALIZED;
 }
 
 // =============================================================================
@@ -181,7 +129,8 @@ void handle_system_config(const uint8_t *payload, uint16_t len) {
     const profile_t *prof = profile_lookup(profile_id);
     if (!prof) { coprocessor_set_error(ERR_UNSUPPORTED_PROFILE); GPU_LOG("[syscfg] ERR: unknown profile 0x%02X", profile_id); return; }
 
-    if (reserve_vm && prof->vm_heap_bytes == 0) {
+    const uint32_t fb_bytes = profile_stride(prof) * prof->logical_h, vm_heap = prof->vm_heap_kb * 1024u;
+    if (reserve_vm && vm_heap == 0) {
         coprocessor_set_error(ERR_VM_UNAVAILABLE); GPU_LOG("[syscfg] ERR: VM unavailable for profile 0x%02X", profile_id); return;
     }
 
@@ -206,24 +155,16 @@ void handle_system_config(const uint8_t *payload, uint16_t len) {
     GPU_LOG_FLUSH();
 
     uint32_t fb_align = 4;
-    g_fb_back = arena_alloc(prof->fb_size_bytes, fb_align);
-    GPU_LOG("[syscfg] fb_back alloc %lu bytes -> %s", (unsigned long)prof->fb_size_bytes, g_fb_back ? "OK" : "FAIL");
+    g_fb_back = arena_alloc(fb_bytes, fb_align);
+    GPU_LOG("[syscfg] fb_back alloc %lu bytes -> %s", (unsigned long)fb_bytes, g_fb_back ? "OK" : "FAIL");
     GPU_LOG_FLUSH();
-    if (!g_fb_back) {
-        coprocessor_set_error(ERR_OUT_OF_MEMORY);
-        g_state.state = GPU_STATE_UNINITIALIZED;
-        return;
-    }
+    if (!g_fb_back) { config_failed(); return; }
 
     if (prof->buffering == BUFFERING_DOUBLE) {
-        g_fb_front = arena_alloc(prof->fb_size_bytes, fb_align);
-        GPU_LOG("[syscfg] fb_front alloc %lu bytes -> %s", (unsigned long)prof->fb_size_bytes, g_fb_front ? "OK" : "FAIL");
+        g_fb_front = arena_alloc(fb_bytes, fb_align);
+        GPU_LOG("[syscfg] fb_front alloc %lu bytes -> %s", (unsigned long)fb_bytes, g_fb_front ? "OK" : "FAIL");
         GPU_LOG_FLUSH();
-        if (!g_fb_front) {
-            coprocessor_set_error(ERR_OUT_OF_MEMORY);
-                g_state.state = GPU_STATE_UNINITIALIZED;
-            return;
-        }
+        if (!g_fb_front) { config_failed(); return; }
     } else {
         g_fb_front = g_fb_back;
     }
@@ -232,41 +173,40 @@ void handle_system_config(const uint8_t *payload, uint16_t len) {
     g_fb_width  = prof->logical_w;
     g_fb_height = prof->logical_h;
     g_fb_bpp    = prof->bpp_class;
-    g_fb_stride = (prof->bpp_class == 8) ? prof->logical_w : (prof->logical_w * 2u);
-    g_fb_size   = prof->fb_size_bytes;
+    g_fb_stride = profile_stride(prof);
+    g_fb_size   = fb_bytes;
     target_init();
 
+    // Memory of the video output, which is stopped at the moment
+    const uint32_t scan_bytes = display_rp2350_memory(prof);
+    uint8_t *scan = arena_alloc(scan_bytes, 8);
+    GPU_LOG("[syscfg] scan-out alloc %lu bytes -> %s", (unsigned long)scan_bytes, scan ? "OK" : "FAIL");
+    if (!scan) { config_failed(); return; }
+    display_rp2350_set_memory(scan, scan_bytes);
+
     // Allocate VRAM sprite cache
-    uint32_t sprite_bytes = reserve_vm ? prof->sprite_vm_on : prof->sprite_vm_off;
+    uint32_t sprite_bytes = (reserve_vm ? prof->vram_vm_kb : prof->vram_kb) * 1024u;
     uint8_t *vram_ptr     = arena_alloc(sprite_bytes, 4);
     GPU_LOG("[syscfg] VRAM alloc %lu bytes -> %s (arena used=%lu)",
             (unsigned long)sprite_bytes, vram_ptr ? "OK" : "FAIL",
             (unsigned long)(g_arena_used));
     GPU_LOG_FLUSH();
-    if (!vram_ptr && sprite_bytes > 0) {
-        coprocessor_set_error(ERR_OUT_OF_MEMORY);
-        g_state.state = GPU_STATE_UNINITIALIZED;
-        return;
-    }
+    if (!vram_ptr && sprite_bytes > 0) { config_failed(); return; }
     vram_init(vram_ptr, sprite_bytes);
     GPU_LOG("[syscfg] VRAM region: ptr=%p size=%lu bytes", (void*)vram_ptr, (unsigned long)sprite_bytes);
 
     // Reserve VM heap
-    if (reserve_vm && prof->vm_heap_bytes > 0) {
-        uint8_t *heap = arena_alloc(prof->vm_heap_bytes, 32);  // memory protection works in 32-byte units
-        GPU_LOG("[syscfg] VM heap %lu bytes -> %s", (unsigned long)prof->vm_heap_bytes, heap ? "OK" : "FAIL");
-        if (!heap) {
-            coprocessor_set_error(ERR_OUT_OF_MEMORY);
-            g_state.state = GPU_STATE_UNINITIALIZED;
-            return;
-        }
+    if (reserve_vm && vm_heap > 0) {
+        uint8_t *heap = arena_alloc(vm_heap, 32);  // memory protection works in 32-byte units
+        GPU_LOG("[syscfg] VM heap %lu bytes -> %s", (unsigned long)vm_heap, heap ? "OK" : "FAIL");
+        if (!heap) { config_failed(); return; }
 #if FEATURE_PAWN_VM
-        vm_attach_heap(heap, prof->vm_heap_bytes);
+        vm_attach_heap(heap, vm_heap);
 #endif
     }
 
     // 3. Now restart video with correct FB pointers in place
-    display_rp2350_apply_profile(prof);
+    if (!display_rp2350_apply_profile(prof)) { config_failed(); return; }
 
 #if FEATURE_DEFERRED_DRAW
     // Allocate deferred draw queue for single-deferred profiles
@@ -290,7 +230,7 @@ void handle_system_config(const uint8_t *payload, uint16_t len) {
     // Update state
     g_state.active_profile_id   = profile_id;
     g_state.bpp_class           = prof->bpp_class;
-    g_state.active_pixel_format = (prof->bpp_class == 16) ? PIXEL_FORMAT_RGB565 : PIXEL_FORMAT_RGB332;
+    g_state.active_pixel_format = profile_format(prof);
     g_state.chroma_key_enabled  = false;
     g_state.chroma_key_color    = 0xF81F;
     g_state.dither_mode         = DITHER_NONE;

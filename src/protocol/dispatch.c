@@ -19,6 +19,7 @@
 #include "../graphics/image.h"
 #include "../graphics/region.h"
 #include "../graphics/nine_patch.h"
+#include "../graphics/palette.h"
 #include "../assets/vram.h"
 #include "../assets/vram_named.h"
 #include "../assets/display_list.h"
@@ -322,7 +323,7 @@ static void handle_set_pixel_format(const uint8_t *payload, uint16_t len) {
     uint8_t fmt = payload[0];
 
     // Validate: format high nibble must match active bpp_class
-    //   0x0X = 8bpp, 0x1X = 16bpp, 0x2X = 4bpp, 0x3X = 24bpp
+    //   0x0X = 8bpp, 0x1X = 16bpp, 0x2X = 4bpp, 0x3X = 24bpp, 0x5X = 2bpp, 0x6X = 1bpp
     uint8_t fmt_nibble = fmt >> 4;
     uint8_t state_nibble;
     switch (g_state.bpp_class) {
@@ -330,6 +331,8 @@ static void handle_set_pixel_format(const uint8_t *payload, uint16_t len) {
         case 16: state_nibble = 1; break;
         case  4: state_nibble = 2; break;
         case 24: state_nibble = 3; break;
+        case  2: state_nibble = 5; break;
+        case  1: state_nibble = 6; break;
         default: coprocessor_set_error(ERR_NOT_ACTIVE); return;
     }
     if (fmt_nibble != state_nibble) {
@@ -576,6 +579,7 @@ void dispatch_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
         case OP_PUSH_CLIP_RECT:     handle_push_clip_rect(payload, len);         return;
         case OP_POP_CLIP_RECT:      handle_pop_clip_rect();                      return;
         case OP_SET_PIXEL_FORMAT:   handle_set_pixel_format(payload, len);       return;
+        case OP_SET_PALETTE:        handle_set_palette(payload, len);            return;
         case OP_BEGIN_FRAME:        handle_begin_frame();                        return;
         case OP_END_FRAME:          handle_end_frame();                          return;
         // Sound is neither drawn nor recorded
