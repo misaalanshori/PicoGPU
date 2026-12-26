@@ -22,6 +22,9 @@ pub struct Mode {
     pub khz: u32,
 }
 
+/// Data island symbols. On lane 0, bits 0 and 1 of the value are HSYNC and VSYNC.
+const TERC4: [u32; 16] = [0x29c, 0x263, 0x2e4, 0x2e2, 0x171, 0x11e, 0x18e, 0x13c, 0x2cc, 0x139, 0x19c, 0x2c6, 0x28e, 0x271, 0x163, 0x2c3];
+
 pub const M480: Mode = Mode { name: "640x480p60", w: 640, h: 480, htot: 800, hsw: 96, hoff: 144, vtot: 525, vsw: 2, voff: 35, positive: false, khz: 25_175 };
 pub const M720: Mode = Mode { name: "1280x720p60", w: 1280, h: 720, htot: 1650, hsw: 40, hoff: 260, vtot: 750, vsw: 5, voff: 25, positive: true, khz: 74_250 };
 
@@ -44,6 +47,8 @@ pub struct Monitor {
     pub pix_fs: u64,
     pub lanes_ok: bool,
     pub pads_ok: bool,
+    /// Accept HDMI framing (preambles, guard bands, data islands), not only DVI.
+    pub hdmi: bool,
     connected: bool,
     pos: u64,
     hs: bool,
@@ -89,7 +94,7 @@ pub struct Monitor {
 impl Monitor {
     pub fn new() -> Monitor {
         Monitor {
-            pix_fs: 0, lanes_ok: false, pads_ok: false, connected: false, pos: 0, hs: false, vs: false, hs_idle: None,
+            pix_fs: 0, lanes_ok: false, pads_ok: false, hdmi: false, connected: false, pos: 0, hs: false, vs: false, hs_idle: None,
             vs_idle: false, line_start: None, hs_end: 0, act_start: 0, act_n: 0, in_frame: false, lines: 0, vs_lines: 0,
             act_lines: 0, first_act: 0, vs_prev: false, problem: None, mode: None, ok: 0, bad: 0, run_ok: 0, locked: false,
             events: vec![], last_frame: 0, first_ok: 0, capture_req: false, capturing: false, cur: Image::default(), image: None,
@@ -265,6 +270,9 @@ impl Monitor {
             0x0ab => (true, false),
             0x154 => (false, true),
             0x2ab => (true, true),
+            // the guard band before video leaves the sync levels as they are
+            0x2cc if self.hdmi && w >> 10 & 0x3ff == 0x133 => { self.pos += n as u64; return }
+            v if self.hdmi && TERC4.contains(&v) => { let k = TERC4.iter().position(|x| *x == v).unwrap(); (k & 1 != 0, k & 2 != 0) }
             _ => {
                 self.garbage_syms += 1;
                 self.fail("invalid control symbol".into());
@@ -273,7 +281,7 @@ impl Monitor {
             }
         };
         // CTL0-3 must be LOW outside of HDMI data islands and their preambles.
-        if w >> 10 & 0x3ff != 0x354 || w >> 20 & 0x3ff != 0x354 { self.fail("lanes 1/2 do not carry control code 00".into()) }
+        if !self.hdmi && (w >> 10 & 0x3ff != 0x354 || w >> 20 & 0x3ff != 0x354) { self.fail("lanes 1/2 do not carry control code 00".into()) }
         // Sinks count lines at HSYNC; VSYNC has to change together with it.
         if self.hs_idle.is_some() && vs != self.vs && !(hs != self.hs && Some(hs) != self.hs_idle) {
             let after = self.line_start.map_or(0, |s| self.pos - s);

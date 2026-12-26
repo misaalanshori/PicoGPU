@@ -178,6 +178,30 @@ fn dump(h: &Host, n: usize) {
     if let Some(f) = h.sim.fault() { println!("    FAULT: {}", f) }
 }
 
+/// A firmware that needs no host. `calibrate.py` runs demos with it that are
+/// known to work on the board.
+fn cmd_run(o: Opts) {
+    let mut s = Sim::new(&load_elf(&o.elf), o.p.clone(), o.tm);
+    s.soc.usb.attached = true;
+    s.soc.usb.monitor_open = o.serial;
+    s.soc.hstx.mon.hdmi = true;
+    while s.now_fs < 9000 * FS_PER_MS && s.soc.hstx.words == 0 && s.fault().is_none() { s.run_ms(5.0) }
+    let (mut row, mut ok) = (String::new(), 0);
+    for _ in 0..(o.ms / 100.0).ceil() as usize {
+        s.run_ms(100.0);
+        row += &format!(" {}", s.soc.hstx.mon.ok - ok);
+        ok = s.soc.hstx.mon.ok;
+    }
+    let (q, m) = (&s.soc.hstx, &s.soc.hstx.mon);
+    let mhz = s.soc.sys_hz as f64 / 1e6;
+    println!("{} MHz, good frames per 100 ms:{}", mhz, row);
+    println!("bad frames {}, invalid commands {}, underruns {}, longest video interrupt {:.1} us, flash misses {} + {}", m.bad, q.bad_cmds, q.underruns, s.cpu[1].isr_max[10] as f64 / mhz, s.soc.xip.misses[0], s.soc.xip.misses[1]);
+    for e in m.events.iter().take(8) { println!("  {:8.1} ms: {}", e.t as f64 / FS_PER_MS as f64, e.what) }
+    for w in s.soc.warnings.iter().take(8) { println!("  warn: {}", w) }
+    if let Some(f) = s.fault() { println!("  FAULT: {}", f) }
+    println!("{}", if m.locked && q.bad_cmds + q.underruns == 0 { "PICTURE" } else { "NO PICTURE" });
+}
+
 fn cmd_boot(o: Opts) {
     let h = boot(&o);
     println!("{}", String::from_utf8_lossy(&h.sim.soc.usb.log));
@@ -728,6 +752,7 @@ fn main() {
     let (c, o) = parse();
     match c.as_str() {
         "boot" => cmd_boot(o),
+        "run" => cmd_run(o),
         "demo" => cmd_demo(o),
         "profiles" => cmd_profiles(o),
         "stress" => cmd_stress(o),
@@ -740,6 +765,6 @@ fn main() {
         "isa" => cmd_isa(o),
         "session" => cmd_session(o),
         "shapes" => vmtest::cmd_shapes(o),
-        _ => println!("usage: picogpu-sim boot|demo|profiles|stress|faults|link|eye|linktest|vm [options]"),
+        _ => println!("usage: picogpu-sim boot|run|demo|profiles|stress|faults|link|eye|linktest|vm [options]"),
     }
 }
