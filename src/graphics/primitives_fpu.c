@@ -4,6 +4,7 @@
 //              0x12 BEZIER_CUBIC,      0x13 GRADIENT_RECT
 
 #include "primitives_fpu.h"
+#include "primitives.h"
 #include "effects.h"
 #include "framebuffer.h"
 #include "../state/coprocessor_state.h"
@@ -43,12 +44,16 @@ void prim_bezier_quad(const uint8_t *payload, uint16_t len) {
     uint8_t  steps = payload[13];
     uint16_t color = rd16u_fpu(payload + 14);
     if (steps == 0) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
-    for (unsigned i = 0; i <= steps; i++) {  // steps can be 255
+    int from_x = x0, from_y = y0;
+    for (unsigned i = 1; i <= steps; i++) {  // steps can be 255
         float t  = (float)i / (float)steps;
         float mt = 1.0f - t;
         float px = mt*mt*(float)x0 + 2.0f*mt*t*(float)cx + t*t*(float)x1;
         float py = mt*mt*(float)y0 + 2.0f*mt*t*(float)cy + t*t*(float)y1;
-        effect_write_pixel((int16_t)px, (int16_t)py, color);
+        const int to_x = (int)px, to_y = (int)py;
+        draw_line(from_x, from_y, to_x, to_y, i == steps, color);
+        from_x = to_x;
+        from_y = to_y;
     }
     coprocessor_set_error(ERR_OK);
 }
@@ -70,7 +75,8 @@ void prim_bezier_cubic(const uint8_t *payload, uint16_t len) {
     uint8_t  steps = payload[17];
     uint16_t color = rd16u_fpu(payload + 18);
     if (steps == 0) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
-    for (unsigned i = 0; i <= steps; i++) {  // steps can be 255
+    int from_x = x0, from_y = y0;
+    for (unsigned i = 1; i <= steps; i++) {  // steps can be 255
         float t   = (float)i / (float)steps;
         float mt  = 1.0f - t;
         float mt2 = mt * mt;
@@ -79,7 +85,10 @@ void prim_bezier_cubic(const uint8_t *payload, uint16_t len) {
         float t3  = t2 * t;
         float px = mt3*(float)x0 + 3.0f*mt2*t*(float)cx0 + 3.0f*mt*t2*(float)cx1 + t3*(float)x1;
         float py = mt3*(float)y0 + 3.0f*mt2*t*(float)cy0 + 3.0f*mt*t2*(float)cy1 + t3*(float)y1;
-        effect_write_pixel((int16_t)px, (int16_t)py, color);
+        const int to_x = (int)px, to_y = (int)py;
+        draw_line(from_x, from_y, to_x, to_y, i == steps, color);
+        from_x = to_x;
+        from_y = to_y;
     }
     coprocessor_set_error(ERR_OK);
 }
