@@ -105,6 +105,6 @@ EXPORT void vm_reference(int blits) {
     gpu_capture_region(10, 10, 16, 16, 1000);
     gpu_draw_vram_sprite(290, 10, 16, 16, 1000, 0, 0);
     gpu_replace_color(0x55, 0x99);
-    gpu_scroll_screen(3, -2, 0, 0);
+    gpu_scroll_screen(3, -2, GPU_SCROLL_WRAP, 0);
 }
 #endif

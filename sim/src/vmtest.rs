@@ -272,7 +272,7 @@ fn pictures(vm: &mut Vm, h: &mut Host, o: &Opts) -> String {
         let bad: Vec<usize> = (0..a.len()).filter(|i| a[*i] != b[*i]).collect();
         let px = |i: usize| { let p = i as u32 / (bpp / 8); (p % w, p / w) };
         vm.check(bad.is_empty(), format!("profile {:#x} ({}): {} bytes differ, first at {:?}", id, MODES[mode as usize], bad.len(), bad.first().map(|i| px(*i))));
-        vm.check(a.iter().filter(|x| **x != a[a.len() - 1]).count() > a.len() / 4, format!("profile {:#x}: reference picture is nearly empty", id));
+        vm.check(a.iter().collect::<std::collections::HashSet<_>>().len() > 15, format!("profile {:#x}: reference picture is nearly empty", id));
         if o.shots { shot(h, &format!("{}/vm_profile{:02x}.png", o.out, id)); }
         n += 1;
     }
