@@ -80,28 +80,19 @@ void handle_upload_vram(const uint8_t *payload, uint32_t len)
         }
         memcpy(g_vram + offset, src_data, count);
     } else {
-        // H4 fix: RLE decode into VRAM (same format as blit.c §5.7)
-        // Format: run-mode   [count:1B][byte:1B] → count copies of byte
-        //         literal     [0x00:1B][n:1B][n raw bytes]
-        uint32_t src_pos  = 0;
-        uint32_t dst_pos  = 0;
-        while (dst_pos < count && src_pos < data_available) {
-            uint8_t token = src_data[src_pos++];
-            if (token == 0x00u) {
-                // Literal run
-                if (src_pos >= data_available) break;
-                uint8_t n = src_data[src_pos++];
-                for (uint8_t i = 0; i < n && dst_pos < count && src_pos < data_available; i++) {
-                    g_vram[offset + dst_pos++] = src_data[src_pos++];
-                }
-            } else {
-                // Repeat run
-                if (src_pos >= data_available) break;
-                uint8_t color = src_data[src_pos++];
-                for (uint8_t i = 0; i < token && dst_pos < count; i++) {
-                    g_vram[offset + dst_pos++] = color;
-                }
+        // RLE, the same format as BLIT_SPRITE (§5.7), pixels of the active format:
+        // [count][pixel] is a run, [0x00][n][n pixels] is n single pixels
+        const uint32_t px = g_fb_bpp == 16 ? 2u : 1u;
+        uint32_t src_pos = 0, dst_pos = 0;
+        while (dst_pos < count && src_pos + 1u < data_available) {
+            const uint8_t  run = src_data[src_pos++];
+            const uint32_t n   = run ? run : src_data[src_pos++];
+            for (uint32_t i = 0; i < n * px && dst_pos < count; i++) {
+                const uint32_t at = src_pos + (run ? i % px : i);
+                if (at >= data_available) break;
+                g_vram[offset + dst_pos++] = src_data[at];
             }
+            src_pos += run ? px : n * px;
         }
         if (dst_pos < count) {
             // RLE stream underrun — partial write

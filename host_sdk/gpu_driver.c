@@ -180,7 +180,10 @@ bool gpu_wait_ready(uint32_t timeout_ms) {
 // =============================================================================
 // System control
 // =============================================================================
+static uint32_t s_pixel_bytes = 1;  // of the active profile
+
 void gpu_system_config(uint8_t profile_id, uint8_t reserve_vm) {
+    s_pixel_bytes = (profile_id & 0xF0u) == 0x10u ? 2 : 1;  // 0x1n: 16bpp
     uint8_t p[2] = { profile_id, reserve_vm };
     gpu_send_command(GPU_OP_SYSTEM_CONFIG, p, 2);
     // BUSY stays HIGH until the new profile is up
@@ -361,15 +364,20 @@ void gpu_flood_fill(int16_t x, int16_t y, uint16_t fill_color) {
 // =============================================================================
 void gpu_blit_sprite(int16_t x, int16_t y, uint8_t w, uint8_t h,
                      uint8_t rle_flag, const uint8_t *pixels, uint32_t pixel_bytes) {
-    // BLIT_SPRITE streams raw pixel data. Chunk by rows so each packet fits
-    // within GPU_MAX_CHUNK_BYTES. Header is 7 bytes; data budget = 4089 bytes/chunk.
-    // Each chunk is a full BLIT_SPRITE packet — the firmware draws as it receives.
-    //
-    // Payload layout: [x(2)][y(2)][w(1)][h(1)][rle(1)][pixels...]
-    // For multi-chunk sprites, x/y/w stay the same; y advances by rows_sent.
+    // Payload: [x(2)][y(2)][w(1)][h(1)][rle(1)][pixels...]. Sprites that do not
+    // fit one packet go row by row in several, each a BLIT_SPRITE of its own.
     const uint32_t HDR   = 7u;
     const uint32_t DMAX  = GPU_MAX_CHUNK_BYTES - HDR;  // max pixel bytes per packet
-    const uint32_t bytes_per_row = (uint32_t)w * 1u;   // 1 byte/px for 8bpp (adjust for 16bpp)
+    if (w == 0 || h == 0) return;
+    if (rle_flag != GPU_BLIT_RAW) {
+        // The size of compressed data says nothing about rows: one packet
+        if (pixel_bytes > DMAX) return;
+        const uint8_t hdr[7] = { (uint8_t)x, (uint8_t)((uint16_t)x >> 8), (uint8_t)y, (uint8_t)((uint16_t)y >> 8), w, h, rle_flag };
+        send_packet(GPU_OP_BLIT_SPRITE, hdr, HDR, pixels, pixel_bytes);
+        return;
+    }
+    const uint32_t bytes_per_row = pixel_bytes / h;    // w at 8bpp, 2*w at 16bpp
+    if (bytes_per_row == 0) return;
 
     uint32_t sent = 0;
     int16_t  cur_y = y;
@@ -393,31 +401,43 @@ void gpu_blit_sprite(int16_t x, int16_t y, uint8_t w, uint8_t h,
     }
 }
 
+// data holds bytes that become vram_bytes bytes at byte_offset
+static void upload_chunk(uint32_t byte_offset, uint32_t vram_bytes, uint8_t rle_flag,
+                         const uint8_t *data, uint32_t bytes) {
+    uint8_t hdr[UPLOAD_VRAM_HDR_SIZE];
+    hdr[0] = (uint8_t)(byte_offset);        hdr[1] = (uint8_t)(byte_offset >> 8);
+    hdr[2] = (uint8_t)(byte_offset >> 16);  hdr[3] = (uint8_t)(byte_offset >> 24);
+    hdr[4] = (uint8_t)(vram_bytes);         hdr[5] = (uint8_t)(vram_bytes >> 8);
+    hdr[6] = (uint8_t)(vram_bytes >> 16);   hdr[7] = (uint8_t)(vram_bytes >> 24);
+    hdr[8] = rle_flag;
+    send_packet(GPU_OP_UPLOAD_VRAM, hdr, UPLOAD_VRAM_HDR_SIZE, data, bytes);
+}
+
 void gpu_upload_vram(uint32_t byte_offset, uint8_t rle_flag,
                      const uint8_t *data, uint32_t byte_count) {
-    // Split into chunks of UPLOAD_VRAM_DATA_MAX bytes each.
-    // Each chunk is a complete UPLOAD_VRAM packet with its own CRC and offset field.
-    // The GPU's handle_upload_vram() writes each chunk directly to g_vram+offset,
-    // so chunks can arrive in any order and the final image is correct.
-    uint32_t remaining = byte_count;
-    uint32_t offset    = byte_offset;
-
-    while (remaining > 0) {
-        uint32_t chunk = remaining < UPLOAD_VRAM_DATA_MAX ? remaining : UPLOAD_VRAM_DATA_MAX;
-
-        // Build 9-byte header
-        uint8_t hdr[UPLOAD_VRAM_HDR_SIZE];
-        hdr[0] = (uint8_t)(offset);        hdr[1] = (uint8_t)(offset >> 8);
-        hdr[2] = (uint8_t)(offset >> 16);  hdr[3] = (uint8_t)(offset >> 24);
-        hdr[4] = (uint8_t)(chunk);         hdr[5] = (uint8_t)(chunk >> 8);
-        hdr[6] = (uint8_t)(chunk >> 16);   hdr[7] = (uint8_t)(chunk >> 24);
-        hdr[8] = rle_flag;
-
-        send_packet(GPU_OP_UPLOAD_VRAM, hdr, UPLOAD_VRAM_HDR_SIZE, data, chunk);
-
-        data      += chunk;
-        offset    += chunk;
-        remaining -= chunk;
+    // Split into chunks of at most UPLOAD_VRAM_DATA_MAX bytes. Each is a complete
+    // UPLOAD_VRAM packet with its own CRC and offset, so none depends on another.
+    while (byte_count > 0) {
+        uint32_t chunk = byte_count < UPLOAD_VRAM_DATA_MAX ? byte_count : UPLOAD_VRAM_DATA_MAX;
+        uint32_t vram_bytes = chunk;
+        if (rle_flag != GPU_BLIT_RAW) {
+            // As many whole tokens as fit, and what they unpack to
+            uint32_t used = 0;
+            vram_bytes = 0;
+            while (used + 2 <= chunk) {
+                const uint32_t run = data[used], literal = data[used + 1];  // [count][pixel] or [0][n][n pixels]
+                const uint32_t size = run ? 1 + s_pixel_bytes : 2 + literal * s_pixel_bytes;
+                if (used + size > chunk) break;
+                used += size;
+                vram_bytes += (run ? run : literal) * s_pixel_bytes;
+            }
+            if (used == 0) return;  // damaged data
+            chunk = used;
+        }
+        upload_chunk(byte_offset, vram_bytes, rle_flag, data, chunk);
+        data        += chunk;
+        byte_offset += vram_bytes;
+        byte_count  -= chunk;
     }
 }
 
