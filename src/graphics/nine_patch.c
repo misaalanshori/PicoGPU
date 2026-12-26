@@ -67,6 +67,8 @@ void handle_draw_9patch(const uint8_t *payload, uint16_t len) {
     // do_tile: if non-zero, tile the source to fill the destination.
     #define BLIT_REGION(src_col0, src_row0, src_rw, src_rh, dcol0, drow0, drw, drh, do_tile) \
         do { \
+            /* corners may use up the whole sprite: nothing to tile then */ \
+            if ((src_rw) == 0 || (src_rh) == 0) break; \
             /* only the part on the screen */ \
             const int x0_ = (dcol0), y0_ = (drow0); \
             const int x1_ = x0_ + (drw) < g_fb_width ? (drw) : g_fb_width - x0_; \
