@@ -62,7 +62,7 @@ PicoGPU is a dedicated graphics coprocessor built on Raspberry Pi RP2350 (or RP2
 |---|---|---|---|
 | MOSI | Host → GPU | GP0 | SPI data in |
 | CS | Host → GPU | GP1 | Frames every packet and every response (one CS-low window each) |
-| SCK | Host → GPU | GP2 | SPI clock (24–30+ MHz) |
+| SCK | Host → GPU | GP2 | SPI clock, up to 24 MHz (see §2.3) |
 | MISO | GPU → Host | GP3 | Query responses; driven only while CS is LOW |
 | D/C | Host → GPU | GP4 | Reserved, ignored by the firmware |
 | BUSY | GPU → Host | GP5 | HIGH = do not start a transaction (see §8) |
@@ -93,11 +93,13 @@ D/C is wired but ignored. CS already gives the GPU hard packet boundaries: each 
 - MSB first.
 - CS must be HIGH between packets, and around each response read.
 - Commands are tested at 20 MHz. Read responses more slowly (the demo uses 8 MHz): MISO data has to travel from the GPU to the host within half a clock, while MOSI data has a full half clock of setup time.
-- DVI outputs require 220Ω series resistors on all 8 signal lines.
+- **Clock limit: 24 MHz.** After each SCK edge the GPU ignores SCK for about 18 ns, so that ringing on the wires is not counted as extra clocks. Short, clean wiring can trade that protection for speed: build the firmware with a higher `SPI_MAX_HZ`.
+- **Wiring:** keep the wires under 20 cm, run at least one ground wire next to SCK, and keep CS away from SCK and MOSI where you can. Use a moderate drive strength on the host (10 mA on an ESP32); strong drivers make the wires ring. 33–47Ω in series with SCK, MOSI and CS, at the host end, does the same job in hardware.
+- DVI outputs require 220–270Ω series resistors on all 8 signal lines.
 
 ### 2.4 RESET Pin
 
-- Active LOW; hold for at least 1 µs.
+- Active LOW; hold for at least 100 µs. Shorter pulses are treated as noise.
 - Immediately returns GPU to UNINITIALIZED regardless of current state.
 - BUSY goes HIGH on the falling edge and LOW once the GPU is UNINITIALIZED. Packets still queued are discarded.
 - Works even if the main loop is hung: a watchdog then reboots the chip after 1 s.
@@ -372,7 +374,7 @@ This is the canonical startup sequence. Follow it exactly.
 ```c
 // Step 1 — Hardware reset (pulse RESET LOW for ≥1 µs)
 gpio_put(RESET_PIN, 0);
-gpu_hal_delay_us(10);
+gpu_hal_delay_us(200);
 gpio_put(RESET_PIN, 1);
 
 // Step 2 — Wait until the GPU answers. A build with logging enabled waits up to

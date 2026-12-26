@@ -23,7 +23,7 @@ Your MCU  ──── SPI ────►  PicoGPU (RP2350)  ──── DVI/H
 
 - **Raspberry Pi Pico 2** (RP2350) — primary target
 - 16 MB flash variant recommended (large sprites, display lists)
-- DVI output requires 4× 220Ω resistors (one per differential pair)
+- DVI output requires 8× 220–270Ω resistors (one per signal line)
 - Any host MCU with an SPI master and a few GPIO pins
 
 ---
@@ -50,6 +50,15 @@ Your MCU  ──── SPI ────►  PicoGPU (RP2350)  ──── DVI/H
 | GP19 | DVI D2+ | GPU → Monitor | |
 
 **DVI wiring:** 220Ω series resistors on GP12–GP19 are required for correct signal levels. Direct connection without resistors may damage the monitor's HDMI port.
+
+Signal quality, from the [electrical model](sim/README.md#signal-integrity) (not measured):
+
+| Output | Bit rate | Tolerates |
+|---|---|---|
+| 640×480 | 252 Mb/s, within the RP2350's rated 300 Mb/s per HSTX pin | Loose wires of 30 cm, 10 m cables, poor clocks |
+| 1280×720 | 744 Mb/s, about 2.5× the rating | Short wiring only: under 10 cm between Pico and HDMI plug, good cable up to 5 m. Varies between chips |
+
+If 720p is unstable but 640×480 works, the cause is almost certainly electrical, not firmware.
 
 ---
 
@@ -88,6 +97,7 @@ All features are enabled or disabled at compile time via `-D` flags in `platform
 | Flag | Default | Description |
 |---|---|---|
 | `CPU_SPEED_FAST` | `0` | `1` = 432 MHz @ 1.40 V (overclock). `0` = 384 MHz @ 1.30 V |
+| `SPI_MAX_HZ` | `24000000` | Fastest SPI clock accepted. Higher values leave less protection against ringing |
 | `GPU_LOG_COMMANDS` | `0` | Log every received command over USB serial (slow) |
 | `FEATURE_TARGET_RP2350` | `1` | RP2350 build — enables HSTX, hardware FPU paths |
 | `FEATURE_RGB565` | `1` | 16bpp profiles available |
