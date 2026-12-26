@@ -13,7 +13,7 @@ static bool     s_crc_ready = false;
 
 static void crc16_init_table(void) {
     for (uint16_t i = 0; i < 256; i++) {
-        uint16_t crc = i << 8;
+        uint16_t crc = (uint16_t)(i << 8);
         for (int j = 0; j < 8; j++) {
             crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
         }
@@ -22,112 +22,146 @@ static void crc16_init_table(void) {
     s_crc_ready = true;
 }
 
-static uint16_t crc16(const uint8_t *data, uint32_t len) {
+static uint16_t crc16_add(uint16_t crc, const uint8_t *data, uint32_t len) {
     if (!s_crc_ready) crc16_init_table();
-    uint16_t crc = 0xFFFF;
-    for (uint32_t i = 0; i < len; i++) {
-        crc = (uint16_t)((crc << 8) ^ s_crc_table[(crc >> 8) ^ data[i]]);
-    }
+    while (len--) crc = (uint16_t)((crc << 8) ^ s_crc_table[(crc >> 8) ^ *data++]);
     return crc;
 }
 
 // =============================================================================
-// Internal: wait for BUSY to clear
+// BUSY
 // =============================================================================
 bool gpu_wait_not_busy(uint32_t timeout_ms) {
-    // timeout_ms == 0 used to mean "wait forever" but an infinite spin prevents
-    // the host from ever detecting or recovering from a GPU crash or deadlock.
-    // We now treat 0 as a 30-second safety timeout — long enough for any
-    // legitimate operation (even PLL retune) but still finite.
+    // 0 means "as long as any legitimate operation could take", not forever: an
+    // endless spin would keep the host from ever recovering a dead GPU.
     if (timeout_ms == 0) timeout_ms = 30000;
 
-    // Poll BUSY pin with 100 µs sleep steps.
+    // BUSY rises with every packet and usually clears within a few
+    // microseconds, so poll quickly at first, then back off.
     uint32_t us = 0;
     while (gpu_hal_busy()) {
-        gpu_hal_delay_us(100);
-        us += 100;
-        if (us >= timeout_ms * 1000) return false;
+        const uint32_t step = us < 200u ? 2u : 50u;
+        gpu_hal_delay_us(step);
+        us += step;
+        if (us / 1000u >= timeout_ms) return false;
     }
     return true;
 }
 
 // =============================================================================
-// Internal: build and send one packet
-// Layout: [0xAA][opcode][len_lo][len_hi][payload...][crc_lo][crc_hi]
-// CRC covers: opcode + len bytes + payload (not sync byte)
+// Packets
+// Command:  [0xAA][opcode][len LE16][payload][crc LE16]  crc: opcode..payload
+// Response: [0xA5][len][payload][crc LE16]               crc: len..payload
+//           [0x5A][1][error][crc LE16]                   command was rejected
+// Every packet and every response is exactly one CS-low window.
 // =============================================================================
-// Maximum pixel/data bytes in a single packet — must match firmware MAX_PAYLOAD_SIZE
-// (= RING_BUFFER_SIZE = 4096). The 9-byte UPLOAD_VRAM header is overhead on top.
-#define GPU_MAX_CHUNK_BYTES  4096u
+#define GPU_MAX_CHUNK_BYTES  4096u  // must match firmware SPI_MAX_PAYLOAD
 #define UPLOAD_VRAM_HDR_SIZE 9u
-#define UPLOAD_VRAM_DATA_MAX (GPU_MAX_CHUNK_BYTES - UPLOAD_VRAM_HDR_SIZE)  // 4087 bytes/chunk
+#define UPLOAD_VRAM_DATA_MAX (GPU_MAX_CHUNK_BYTES - UPLOAD_VRAM_HDR_SIZE)
+#define GPU_RESP_ACK 0xA5u
+#define GPU_RESP_NAK 0x5Au
 
-// =============================================================================
-// Internal: build and send one packet
-// Layout: [0xAA][opcode][len_lo][len_hi][payload...][crc_lo][crc_hi]
-// CRC covers: opcode + len bytes + payload (not sync byte)
-// payload must be <= GPU_MAX_CHUNK_BYTES bytes.
-// =============================================================================
-// Static scratch buffer — avoids stack pressure on embedded targets.
-// gpu_send_command is not re-entrant (always called from one Core 0 context).
-// Max packet: sync(1) + opcode(1) + len(2) + payload(4096) + crc(2) = 4102 bytes.
-static uint8_t s_pkt_buf[GPU_MAX_CHUNK_BYTES + 6u];
+// Send one packet whose payload is `head` followed by `body` (either may be
+// empty). Small packets go out in a single SPI call; large bodies are streamed
+// from the caller's memory without copying.
+static void send_packet(uint8_t opcode, const uint8_t *head, uint32_t head_len,
+                        const uint8_t *body, uint32_t body_len) {
+    uint8_t  buf[4 + 64 + 2];
+    uint32_t n   = 0;
+    uint32_t len = head_len + body_len;
+
+    buf[n++] = GPU_SYNC_BYTE;
+    buf[n++] = opcode;
+    buf[n++] = (uint8_t)len;
+    buf[n++] = (uint8_t)(len >> 8);
+    uint16_t crc = crc16_add(0xFFFF, &buf[1], 3);
+    crc = crc16_add(crc, head, head_len);
+    crc = crc16_add(crc, body, body_len);
+    const uint8_t tail[2] = { (uint8_t)crc, (uint8_t)(crc >> 8) };
+
+    gpu_wait_not_busy(0);
+    gpu_hal_cs_assert();
+    if (len <= 64u) {
+        if (head_len) memcpy(&buf[n], head, head_len);
+        n += head_len;
+        if (body_len) memcpy(&buf[n], body, body_len);
+        n += body_len;
+        buf[n++] = tail[0];
+        buf[n++] = tail[1];
+        gpu_hal_spi_write(buf, n);
+    } else {
+        gpu_hal_spi_write(buf, n);
+        if (head_len) gpu_hal_spi_write(head, head_len);
+        if (body_len) gpu_hal_spi_write(body, body_len);
+        gpu_hal_spi_write(tail, 2);
+    }
+    gpu_hal_cs_deassert();
+}
 
 void gpu_send_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
-    // Wait for GPU to be ready
-    gpu_wait_not_busy(0);
-
-    // Compute CRC over opcode + len_lo + len_hi + payload (spec §5.2)
-    if (!s_crc_ready) crc16_init_table();
-    uint16_t crc = 0xFFFF;
-    uint8_t  pre[3] = { opcode, (uint8_t)(len & 0xFF), (uint8_t)(len >> 8) };
-    for (int i = 0; i < 3; i++)
-        crc = (uint16_t)((crc << 8) ^ s_crc_table[(crc >> 8) ^ pre[i]]);
-    for (uint16_t i = 0; i < len && payload; i++)
-        crc = (uint16_t)((crc << 8) ^ s_crc_table[(crc >> 8) ^ payload[i]]);
-
-    // Assemble the complete packet into one contiguous buffer.
-    // Sending all bytes in a single spi_write call guarantees a continuous
-    // SCK stream with no inter-chunk gaps — the previous 3-call approach
-    // caused endTransaction/beginTransaction pauses between sync, header,
-    // and CRC bytes which could confuse tight PIO receive programs.
-    uint32_t pkt_len = 0;
-    s_pkt_buf[pkt_len++] = GPU_SYNC_BYTE;
-    s_pkt_buf[pkt_len++] = opcode;
-    s_pkt_buf[pkt_len++] = (uint8_t)(len & 0xFF);
-    s_pkt_buf[pkt_len++] = (uint8_t)(len >> 8);
-    if (len > 0 && payload) {
-        memcpy(&s_pkt_buf[pkt_len], payload, len);
-        pkt_len += len;
-    }
-    s_pkt_buf[pkt_len++] = (uint8_t)(crc & 0xFF);   // CRC low byte
-    s_pkt_buf[pkt_len++] = (uint8_t)(crc >> 8);      // CRC high byte
-
-    gpu_hal_cs_assert();
-    gpu_hal_spi_write(s_pkt_buf, pkt_len);  // one uninterrupted SPI transaction
-    gpu_hal_cs_deassert();
+    send_packet(opcode, payload, payload ? len : 0u, NULL, 0);
 }
 
+typedef enum { RESP_OK, RESP_REJECTED, RESP_BAD_FRAME, RESP_TIMEOUT } resp_t;
 
-// =============================================================================
-// Query: send command, wait, receive fixed-size response
-// =============================================================================
+// Read the response to the command just sent. The GPU keeps BUSY HIGH from the
+// end of the command until the response is loaded, so BUSY LOW means ready.
+static resp_t read_response(uint8_t *out, uint32_t max, uint32_t *got, uint8_t *error) {
+    if (!gpu_wait_not_busy(2000)) return RESP_TIMEOUT;
+
+    uint8_t hdr[2] = { 0, 0 };
+    uint8_t tail[2];
+    uint8_t err = 0;
+    resp_t  r   = RESP_BAD_FRAME;
+
+    gpu_hal_cs_assert();
+    gpu_hal_spi_read(hdr, 2);
+    uint8_t *dst = NULL;
+    if (hdr[0] == GPU_RESP_ACK && hdr[1] <= max) dst = out;
+    if (hdr[0] == GPU_RESP_NAK && hdr[1] == 1u)  dst = &err;
+    if (dst) {
+        gpu_hal_spi_read(dst, hdr[1]);
+        gpu_hal_spi_read(tail, 2);
+        const uint16_t crc = crc16_add(crc16_add(0xFFFF, &hdr[1], 1), dst, hdr[1]);
+        if (crc == (uint16_t)(tail[0] | (uint16_t)tail[1] << 8)) {
+            r = hdr[0] == GPU_RESP_ACK ? RESP_OK : RESP_REJECTED;
+        }
+    }
+    gpu_hal_cs_deassert();
+
+    if (got)   *got   = hdr[1];
+    if (error) *error = err;
+    return r;
+}
+
 bool gpu_query(uint8_t opcode, const uint8_t *payload, uint16_t plen,
                uint8_t *response, uint32_t rlen) {
-    // Send the query packet
-    gpu_send_command(opcode, payload, plen);
+    // Repeating is safe: every query is idempotent except GET_EVENTS, which
+    // drains the event ring and has its own function.
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uint32_t got = 0;
+        uint8_t  err = 0;
+        gpu_send_command(opcode, payload, plen);
+        switch (read_response(response, rlen, &got, &err)) {
+            case RESP_OK:       if (got == rlen) return true; break;
+            case RESP_REJECTED: if (err != GPU_ERR_CRC_MISMATCH) return false; break;
+            case RESP_TIMEOUT:  return false;
+            default: break;  // corrupted on the wire: ask again
+        }
+    }
+    return false;
+}
 
-    // Wait for GPU to process it (BUSY goes LOW)
-    if (!gpu_wait_not_busy(1000)) return false;
-
-    // Additional 50 µs guard (spec §5.5 open issue A placeholder)
-    gpu_hal_delay_us(50);
-
-    // Clock in the response
-    gpu_hal_cs_assert();
-    gpu_hal_spi_read(response, rlen);
-    gpu_hal_cs_deassert();
-    return true;
+bool gpu_wait_ready(uint32_t timeout_ms) {
+    for (uint32_t waited = 0;; waited += 20u) {
+        // Bound each step so a GPU stuck BUSY still honours timeout_ms.
+        if (gpu_wait_not_busy(20)) {
+            uint8_t v[4];
+            if (gpu_query(GPU_OP_GET_VERSION, NULL, 0, v, 4)) return true;
+            gpu_hal_delay_us(20000);
+        }
+        if (waited >= timeout_ms) return false;
+    }
 }
 
 // =============================================================================
@@ -136,7 +170,7 @@ bool gpu_query(uint8_t opcode, const uint8_t *payload, uint16_t plen,
 void gpu_system_config(uint8_t profile_id, uint8_t reserve_vm) {
     uint8_t p[2] = { profile_id, reserve_vm };
     gpu_send_command(GPU_OP_SYSTEM_CONFIG, p, 2);
-    // SYSTEM_CONFIG asserts BUSY internally — wait for it to complete
+    // BUSY stays HIGH until the new profile is up
     gpu_wait_not_busy(5000);
 }
 
@@ -339,29 +373,7 @@ void gpu_blit_sprite(int16_t x, int16_t y, uint8_t w, uint8_t h,
         hdr[2] = (uint8_t)((uint16_t)cur_y & 0xFF); hdr[3] = (uint8_t)((uint16_t)cur_y >> 8);
         hdr[4] = w; hdr[5] = chunk_h; hdr[6] = rle_flag;
 
-
-        // Build packet: header + pixel chunk
-        uint16_t plen = (uint16_t)(HDR + chunk_px);
-        if (!s_crc_ready) crc16_init_table();
-        uint16_t crc  = 0xFFFF;
-        uint8_t  pre[3] = { GPU_OP_BLIT_SPRITE, (uint8_t)(plen & 0xFF), (uint8_t)(plen >> 8) };
-        for (int i = 0; i < 3; i++)
-            crc = (uint16_t)((crc<<8)^s_crc_table[(crc>>8)^pre[i]]);
-        for (uint32_t i = 0; i < HDR; i++)
-            crc = (uint16_t)((crc<<8)^s_crc_table[(crc>>8)^hdr[i]]);
-        for (uint32_t i = 0; i < chunk_px; i++)
-            crc = (uint16_t)((crc<<8)^s_crc_table[(crc>>8)^pixels[sent+i]]);
-        uint8_t crc_b[2] = { (uint8_t)(crc&0xFF), (uint8_t)(crc>>8) };
-
-        gpu_wait_not_busy(0);
-        uint8_t sync = GPU_SYNC_BYTE;
-        gpu_hal_cs_assert();
-        gpu_hal_spi_write(&sync, 1);
-        gpu_hal_spi_write(pre, 3);
-        gpu_hal_spi_write(hdr, HDR);
-        gpu_hal_spi_write(pixels + sent, chunk_px);
-        gpu_hal_spi_write(crc_b, 2);
-        gpu_hal_cs_deassert();
+        send_packet(GPU_OP_BLIT_SPRITE, hdr, HDR, pixels + sent, chunk_px);
 
         sent  += chunk_px;
         cur_y += (int16_t)chunk_h;
@@ -377,8 +389,6 @@ void gpu_upload_vram(uint32_t byte_offset, uint8_t rle_flag,
     uint32_t remaining = byte_count;
     uint32_t offset    = byte_offset;
 
-    if (!s_crc_ready) crc16_init_table();
-
     while (remaining > 0) {
         uint32_t chunk = remaining < UPLOAD_VRAM_DATA_MAX ? remaining : UPLOAD_VRAM_DATA_MAX;
 
@@ -390,31 +400,7 @@ void gpu_upload_vram(uint32_t byte_offset, uint8_t rle_flag,
         hdr[6] = (uint8_t)(chunk >> 16);   hdr[7] = (uint8_t)(chunk >> 24);
         hdr[8] = rle_flag;
 
-
-        uint16_t plen = (uint16_t)(UPLOAD_VRAM_HDR_SIZE + chunk);
-        uint8_t  pre[3] = { GPU_OP_UPLOAD_VRAM,
-                            (uint8_t)(plen & 0xFF),
-                            (uint8_t)(plen >> 8) };
-
-        // Compute CRC incrementally
-        uint16_t crc = 0xFFFF;
-        for (int i = 0; i < 3; i++)
-            crc = (uint16_t)((crc<<8)^s_crc_table[(crc>>8)^pre[i]]);
-        for (uint32_t i = 0; i < UPLOAD_VRAM_HDR_SIZE; i++)
-            crc = (uint16_t)((crc<<8)^s_crc_table[(crc>>8)^hdr[i]]);
-        for (uint32_t i = 0; i < chunk; i++)
-            crc = (uint16_t)((crc<<8)^s_crc_table[(crc>>8)^data[i]]);
-        uint8_t crc_b[2] = { (uint8_t)(crc&0xFF), (uint8_t)(crc>>8) };
-
-        gpu_wait_not_busy(0);
-        uint8_t sync = GPU_SYNC_BYTE;
-        gpu_hal_cs_assert();
-        gpu_hal_spi_write(&sync, 1);
-        gpu_hal_spi_write(pre,   3);
-        gpu_hal_spi_write(hdr,   UPLOAD_VRAM_HDR_SIZE);
-        gpu_hal_spi_write(data,  chunk);
-        gpu_hal_spi_write(crc_b, 2);
-        gpu_hal_cs_deassert();
+        send_packet(GPU_OP_UPLOAD_VRAM, hdr, UPLOAD_VRAM_HDR_SIZE, data, chunk);
 
         data      += chunk;
         offset    += chunk;
@@ -463,46 +449,44 @@ void gpu_render_text(int16_t x, int16_t y, uint8_t font_id, uint16_t color,
 // Queries
 // =============================================================================
 uint8_t gpu_get_status(void) {
-    uint8_t r = 0xFF;
-    gpu_query(GPU_OP_GET_STATUS, NULL, 0, &r, 1);
-    return r;
+    uint8_t r;
+    return gpu_query(GPU_OP_GET_STATUS, NULL, 0, &r, 1) ? r : 0xFFu;
 }
 
 uint8_t gpu_get_profile(void) {
-    uint8_t r = 0xFF;
-    gpu_query(GPU_OP_GET_PROFILE, NULL, 0, &r, 1);
-    return r;
+    uint8_t r;
+    return gpu_query(GPU_OP_GET_PROFILE, NULL, 0, &r, 1) ? r : 0xFFu;
 }
 
 uint32_t gpu_get_vram_free(void) {
-    uint8_t r[4] = {0};
-    gpu_query(GPU_OP_GET_VRAM_FREE, NULL, 0, r, 4);
+    uint8_t r[4];
+    if (!gpu_query(GPU_OP_GET_VRAM_FREE, NULL, 0, r, 4)) return 0;
     return (uint32_t)r[0] | ((uint32_t)r[1]<<8) | ((uint32_t)r[2]<<16) | ((uint32_t)r[3]<<24);
 }
 
 uint32_t gpu_get_vram_used(void) {
-    uint8_t r[4] = {0};
-    gpu_query(GPU_OP_GET_VRAM_USED, NULL, 0, r, 4);
+    uint8_t r[4];
+    if (!gpu_query(GPU_OP_GET_VRAM_USED, NULL, 0, r, 4)) return 0;
     return (uint32_t)r[0] | ((uint32_t)r[1]<<8) | ((uint32_t)r[2]<<16) | ((uint32_t)r[3]<<24);
 }
 
 uint32_t gpu_get_sram_free(void) {
-    uint8_t r[4] = {0};
-    gpu_query(GPU_OP_GET_SRAM_FREE, NULL, 0, r, 4);
+    uint8_t r[4];
+    if (!gpu_query(GPU_OP_GET_SRAM_FREE, NULL, 0, r, 4)) return 0;
     return (uint32_t)r[0] | ((uint32_t)r[1]<<8) | ((uint32_t)r[2]<<16) | ((uint32_t)r[3]<<24);
 }
 
 void gpu_get_version(uint8_t *major, uint8_t *minor, uint16_t *patch) {
-    uint8_t r[4] = {0};
-    gpu_query(GPU_OP_GET_VERSION, NULL, 0, r, 4);
+    uint8_t r[4];
+    if (!gpu_query(GPU_OP_GET_VERSION, NULL, 0, r, 4)) memset(r, 0, sizeof(r));
     if (major) *major = r[0];
     if (minor) *minor = r[1];
     if (patch) *patch = (uint16_t)r[2] | ((uint16_t)r[3] << 8);
 }
 
 uint32_t gpu_get_capabilities(void) {
-    uint8_t r[4] = {0};
-    gpu_query(GPU_OP_GET_CAPABILITIES, NULL, 0, r, 4);
+    uint8_t r[4];
+    if (!gpu_query(GPU_OP_GET_CAPABILITIES, NULL, 0, r, 4)) return 0;
     return (uint32_t)r[0] | ((uint32_t)r[1]<<8) | ((uint32_t)r[2]<<16) | ((uint32_t)r[3]<<24);
 }
 
@@ -555,61 +539,21 @@ void gpu_end_frame(void) {
 // GET_EVENTS response is variable length:
 //   B0        = count N
 //   B1..BN*8  = N × 8-byte event records
-//
-// We implement this as a two-phase MISO read:
-//   1. Send the GET_EVENTS command via gpu_query() requesting 1 byte (count)
-//   2. While CS is still asserted (or after re-asserting per protocol), clock in N×8 more bytes
-//
-// Because our gpu_query() deasserts CS after reading, and the GPU holds the response
-// in s_response_buf until the next command, we handle this by reading the count first
-// then immediately reading the event records in the same CS window using gpu_hal_spi_read().
 uint8_t gpu_get_events(gpu_event_record_t *out, uint8_t max_count) {
     if (!out || max_count == 0) return 0;
 
-    // Send GET_EVENTS command; wait for BUSY to clear
-    gpu_wait_not_busy(0);
+    uint8_t  raw[1 + 16 * 8];  // the GPU's event ring holds 16 records
+    uint32_t got = 0;
+    gpu_send_command(GPU_OP_GET_EVENTS, NULL, 0);
+    if (read_response(raw, sizeof(raw), &got, NULL) != RESP_OK) return 0;
 
-    // Build and send the command packet manually so we can keep CS low for the full read
-    if (!s_crc_ready) crc16_init_table();
-    uint8_t opcode = GPU_OP_GET_EVENTS;
-    uint8_t pre[3] = { opcode, 0, 0 };  // payload len = 0
-    uint16_t crc = 0xFFFF;
-    for (int i = 0; i < 3; i++)
-        crc = (uint16_t)((crc<<8)^s_crc_table[(crc>>8)^pre[i]]);
-    uint8_t crc_b[2] = { (uint8_t)(crc&0xFF), (uint8_t)(crc>>8) };
-    uint8_t sync = GPU_SYNC_BYTE;
-
-    gpu_hal_cs_assert();
-    gpu_hal_spi_write(&sync, 1);
-    gpu_hal_spi_write(pre, 3);
-    gpu_hal_spi_write(crc_b, 2);
-    gpu_hal_cs_deassert();
-
-    // Wait for BUSY to clear again (GPU prepares response in s_response_buf)
-    gpu_wait_not_busy(0);
-    gpu_hal_delay_us(50);
-
-    // Read response: first byte is event count N
-    uint8_t count_byte = 0;
-    gpu_hal_cs_assert();
-    gpu_hal_spi_read(&count_byte, 1);
-
-    uint8_t n = count_byte;
+    uint8_t n = raw[0];
+    if (got != 1u + (uint32_t)n * 8u) return 0;
     if (n > max_count) n = max_count;
-    if (n == 0) {
-        gpu_hal_cs_deassert();
-        return 0;
-    }
-
-    // Read N × 8 bytes of event records
-    uint8_t raw[16 * 8];  // max 16 events × 8 bytes = 128 bytes
-    uint8_t read_n = (count_byte < 16u) ? count_byte : 16u;  // cap to ring size
-    gpu_hal_spi_read(raw, (uint32_t)read_n * 8u);
-    gpu_hal_cs_deassert();
 
     // Parse into out[]
     for (uint8_t i = 0; i < n; i++) {
-        const uint8_t *p = raw + i * 8;
+        const uint8_t *p = raw + 1 + i * 8;
         out[i].event_type   = p[0];
         out[i].reserved     = p[1];
         out[i].timestamp_ms = (uint16_t)p[2] | ((uint16_t)p[3] << 8);

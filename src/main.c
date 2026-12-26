@@ -18,8 +18,8 @@
 //   stdio_usb_init() is called before hw_init_all() at default clocks.
 //   clk_usb remains at 48 MHz after hw_init_all() (sourced from pll_sys,
 //   not pll_usb — pll_usb is repurposed for HSTX). USB CDC survives.
-//   A 6 s startup delay lets the serial monitor connect before boot begins.
-//   All GPU_LOG() calls are on Core 0 and outside the scanline ISR.
+//   Boot waits up to 6 s for a serial monitor and continues once one connects.
+//   All GPU_LOG() calls are on Core 0, outside interrupt context.
 
 #include "feature_flags.h"
 #include "error_codes.h"
@@ -28,7 +28,6 @@
 
 #include "state/coprocessor_state.h"
 #include "hal/rp2350/display_rp2350.h"
-#include "transport/ring_buffer.h"
 #include "transport/spi_slave.h"
 #include "protocol/packets.h"
 #include "protocol/dispatch.h"
@@ -42,15 +41,22 @@
 #include "hardware/gpio.h"
 #include "hardware/structs/busctrl.h"
 #include "hardware/structs/qmi.h"
+#include "hardware/sync.h"
+#include "hardware/watchdog.h"
 
 // =============================================================================
 // RESET pin interrupt handler (GP7, active-LOW)
 // =============================================================================
 static volatile bool g_reset_requested = false;
+#define RESET_WATCHDOG_MS 1000u
 
 static void gpio_irq_handler(uint gpio, uint32_t events) {
     if (gpio == PIN_RESET && (events & GPIO_IRQ_EDGE_FALL)) {
+        // BUSY rises here, before the host can look at it. If the main loop is
+        // stuck and does not get to the reset in time, reboot the chip.
+        spi_slave_force_busy();
         g_reset_requested = true;
+        watchdog_enable(RESET_WATCHDOG_MS, true);
     }
 }
 
@@ -153,39 +159,24 @@ static void hw_init_all(void) {
                            BUSCTRL_BUS_PRIORITY_DMA_R_BITS;
 
     // ── Step 8: GPU peripherals ──────────────────────────────────────────────
-    // 8a. Display HAL (init TE GPIO only; does NOT call video_output_init)
+    // 8a. Display HAL (TE pin and DMA channels; no output yet)
     GPU_LOG("[hw_init] Step 8a: display_rp2350_init");
     display_rp2350_init();
 
-    // 8b. Ring buffer (once — do NOT call again inside spi_slave_init)
-    GPU_LOG("[hw_init] Step 8b: rb_init");
-    rb_init();
-
-    // 8c. SPI slave PIO + DMA
-    GPU_LOG("[hw_init] Step 8c: spi_slave_init");
+    // 8b. SPI slave: PIO, DMA, BUSY (stays HIGH until spi_slave_ready())
+    GPU_LOG("[hw_init] Step 8b: spi_slave_init");
     spi_slave_init();
-    GPU_LOG("[hw_init] SPI slave PIO + DMA started");
 
-    // 8d. Control pins (BUSY and RESET are also set up inside spi_slave_init;
-    //     re-doing gpio_init here is harmless and matches original intent)
-    GPU_LOG("[hw_init] Step 8d: control pins (BUSY + RESET)");
-    gpio_init(PIN_BUSY);
-    gpio_set_dir(PIN_BUSY, GPIO_OUT);
-    gpio_put(PIN_BUSY, 0);
+    // 8c. RESET pin interrupt (pin itself configured by spi_slave_init)
+    gpio_set_irq_enabled_with_callback(PIN_RESET, GPIO_IRQ_EDGE_FALL, true, gpio_irq_handler);
 
-    gpio_init(PIN_RESET);
-    gpio_set_dir(PIN_RESET, GPIO_IN);
-    gpio_pull_up(PIN_RESET);
-    gpio_set_irq_enabled_with_callback(PIN_RESET, GPIO_IRQ_EDGE_FALL,
-                                       true, gpio_irq_handler);
-
-    // 8e. Protocol layers
-    GPU_LOG("[hw_init] Step 8e: packets_init + dispatch_init");
+    // 8d. Protocol layers
+    GPU_LOG("[hw_init] Step 8d: packets_init + dispatch_init");
     packets_init();
     dispatch_init();
 
-    // 8f. Coprocessor state to UNINITIALIZED defaults
-    GPU_LOG("[hw_init] Step 8f: coprocessor_state_init");
+    // 8e. Coprocessor state to UNINITIALIZED defaults
+    GPU_LOG("[hw_init] Step 8e: coprocessor_state_init");
     coprocessor_state_init();
 
     GPU_LOG("[hw_init] ALL STEPS COMPLETE — Core 0 entering main loop");
@@ -196,18 +187,27 @@ static void hw_init_all(void) {
 // main
 // =============================================================================
 int main(void) {
+    // BUSY goes HIGH before anything else, so a host that powers up at the same
+    // time waits instead of talking to a chip that is still booting.
+    gpio_init(PIN_BUSY);
+    gpio_put(PIN_BUSY, 1);
+    gpio_set_dir(PIN_BUSY, GPIO_OUT);
+
     // ── USB CDC serial init (at default ~150 MHz boot clocks) ───────────────
-    // Must be before hw_init_all() so that the 6s wait and all boot logs
+    // Must be before hw_init_all() so that the wait below and all boot logs
     // are visible. clk_usb will be kept at 48 MHz throughout hw_init_all()
     // (rerouted from pll_sys before pll_usb is repurposed for HSTX).
     stdio_usb_init();
 
 #ifdef GPU_LOGGING_ENABLED
-    // Give the host serial monitor time to connect before boot begins.
-    // Without this, the first few seconds of log output are lost.
-    for (int i = 6; i > 0; i--) {
-        printf("[GPU] Booting in %d s...\n", i);
-        sleep_ms(1000);
+    // Give a serial monitor up to 6 s to connect so the boot log is not lost.
+    // Continues as soon as one does; skipped after a watchdog reset.
+    if (!watchdog_enable_caused_reboot()) {
+        for (int i = 60; i > 0 && !stdio_usb_connected(); i--) {
+            if (i % 10 == 0) printf("[GPU] Booting in %d s...\n", i / 10);
+            sleep_ms(100);
+        }
+        sleep_ms(200);
     }
     printf("[GPU] ==============================\n");
     printf("[GPU]  PicoGPU RP2350 Firmware\n");
@@ -226,64 +226,28 @@ int main(void) {
 
     GPU_LOG("[main] Core 1 launched. GPU state = UNINITIALIZED. Waiting for SYSTEM_CONFIG.");
     GPU_LOG_FLUSH();
+    spi_slave_ready();
 
     // ── Core 0: Main GPU processing loop ────────────────────────────────────
     while (1) {
-        // Handle RESET pin assertion from host
-        // M4 NOTE: Hardware RESET is routed through the software dispatch path
-        // (OP_SOFT_RESET) rather than having a fully independent reset path.
-        // This is an acceptable approximation as long as the main loop is not
-        // the thing that has hung. A truly stuck Core 0 (e.g. infinite loop in
-        // a handler) would not benefit from this RESET path. The watchdog timer
-        // (not yet implemented) would be the correct backstop for that case.
+        // RESET pin: abandon everything received so far and return to
+        // UNINITIALIZED. BUSY is HIGH from the falling edge until this is done.
         if (g_reset_requested) {
-            GPU_LOG("[main] RESET pin asserted — dispatching SOFT_RESET");
+            GPU_LOG("[main] RESET pin asserted");
             g_reset_requested = false;
+            spi_slave_reset();
             dispatch_command(OP_SOFT_RESET, NULL, 0);
+            watchdog_disable();
+            spi_slave_ready();
         }
-
-        // Drain complete validated packets from the ring buffer
-        packets_process();
 
         // Track peak ring-buffer fill for GET_FRAME_STATS (spec §5.5)
-        {
-            uint32_t avail = rb_available();
-            uint8_t  pct   = (uint8_t)((avail * 100u) / RING_BUFFER_SIZE);
-            if (pct > g_state.ring_peak_pct) g_state.ring_peak_pct = pct;
-        }
+        const uint8_t pct = spi_slave_fill_pct();
+        if (pct > g_state.ring_peak_pct) g_state.ring_peak_pct = pct;
 
-        // Send any queued query response back to host over MISO.
-        //
-        // QUERY SYNCHRONIZATION:
-        //   After the host sends a query packet it calls gpu_wait_not_busy()
-        //   which polls BUSY. We assert BUSY here (after the response has been
-        //   prepared by packets_process/dispatch) to hold the host off, then
-        //   deassert it just before entering spi_slave_send_response() so the
-        //   host enters its CS+SPI-read window precisely when the GPU's bit-bang
-        //   loop is ready to clock bits out on SCK edges. Without this, the host
-        //   could start its SPI read before the GPU enters the bit-bang loop,
-        //   resulting in the host reading zeros (MISO idle-low) instead of the
-        //   real response.
-        uint32_t resp_len;
-        const uint8_t *resp = dispatch_get_response(&resp_len);
-        if (resp_len > 0) {
-            // Signal to host: "response pending, wait for me"
-            spi_set_busy(true);
-            // Deassert BUSY now — the bit-bang loop below synchronizes on SCK
-            // edges, so as long as we enter it before the host starts clocking,
-            // the data is correct. A tiny spin here is enough.
-            __dmb();
-            spi_set_busy(false);
-            spi_slave_send_response(resp, resp_len);
-            // Discard the dummy MOSI bytes the PIO captured while the host
-            // was clocking in the MISO response. Without this, those bytes
-            // pollute the packet stream and can confuse the parser.
-            // (C5 caveat: PIO has no CS gate, so dummy clocks land in ring.)
-            rb_advance(resp_len);
-        }
-
-        // Update BUSY pin based on ring buffer fill level
-        spi_set_busy(rb_is_busy());
+        // One transaction at a time. Sleep when idle: the CS interrupt sets the
+        // event flag, so one that arrives in between is not missed.
+        if (!packets_process() && !g_reset_requested) __wfe();
     }
 
     return 0;

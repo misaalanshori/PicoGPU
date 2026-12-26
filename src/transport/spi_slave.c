@@ -1,221 +1,303 @@
-#include "spi_slave.h"
-#include "ring_buffer.h"
-#include "feature_flags.h"
+// spi_slave.c — see spi_slave.h for the design.
 
-#include "hardware/pio.h"
+#include "spi_slave.h"
+#include "feature_flags.h"
+#include "opcodes.h"
+
+#include <string.h>
+
+#include "hardware/clocks.h"
 #include "hardware/dma.h"
 #include "hardware/gpio.h"
-#include "hardware/clocks.h"
 #include "hardware/irq.h"
+#include "hardware/pio.h"
+#include "hardware/pio_instructions.h"
+#include "hardware/sync.h"
 #include "pico/stdlib.h"
 
 // ---------------------------------------------------------------------------
-// PIO program — SPI Mode 0 receiver (MSB-first, 3 instructions, wrap 0->2)
+// PIO programs (assembled at init so they follow the pin defines)
 // ---------------------------------------------------------------------------
-// [0] wait 1 gpio <SCK>   wait SCK HIGH (rising edge)
-// [1] in   pins, 1        sample MOSI (in_base = PIN_MOSI)
-// [2] wait 0 gpio <SCK>   wait SCK LOW
-//
-// The <SCK> field (bits [4:0] of WAIT instructions) is patched at runtime
-// from PIN_SCK so this is safe even if feature_flags.h changes the pin.
-// WAIT 1 GPIO template: 0x2080 | (pin & 0x1F)
-// WAIT 0 GPIO template: 0x2000 | (pin & 0x1F)
-//
-// KNOWN LIMITATION (C5): This PIO program has no CS-gating logic.
-// A standard SPI slave implementation gates shifting on CS=LOW and resets
-// on CS=HIGH (deassert). This implementation runs the WAIT/IN loop
-// unconditionally, which means:
-//   a) Dummy clocks the host generates during MISO readback (query responses)
-//      are sampled as new command bytes — because MOSI still toggles during
-//      those clocks and SCK is pulsed.
-//   b) If CS is deasserted mid-byte, there is no way to flush the partial
-//      byte from the ISR or reset the bit-boundary for the next transaction.
-// Fixing this requires adding CS-based WAIT+JMP instructions (at least 2
-// more PIO words). The packet parser's CRC check + 0xAA sync scan partially
-// compensates for case (a) in practice, but it is not a full solution.
-// ---------------------------------------------------------------------------
-static uint16_t spi_slave_program_instructions[3];  // filled by _spi_slave_pio_init
+#define SM_RX    0u
+#define SM_TX    1u
+#define SM_FLOW  2u
+#define FLOW_IRQ 0u  // PIO IRQ flag raised when CS rises
 
-#define SPI_SLAVE_PROG_LEN  3u
-#define SPI_SLAVE_WRAP_BOT  0u
-#define SPI_SLAVE_WRAP_TOP  2u
+static uint s_rx_pc, s_tx_pc, s_flow_pc;
+#define FLOW_WAIT_RELEASE (s_flow_pc + 4u)  // the `pull block` instruction
 
-// DMA channel for SPI → ring-buffer transfers.
-// pico_hdmi hardcodes DMACH_PING=0 and DMACH_PONG=1 (video_output_rt.c line ~1376).
-// The SPI slave MUST use channel 2 or higher to avoid a panic in video_output_init.
-#define SPI_DMA_CHAN  2
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-static void _spi_slave_pio_init(void)
-{
-    // Patch the WAIT instructions with the actual PIN_SCK at runtime.
-    // This makes the program correct even if feature_flags.h changes PIN_SCK.
-    //   WAIT 1 GPIO <pin>: 0x2080 | (pin & 0x1F)
-    //   IN   pins, 1     : 0x4001  (no pin index in this instruction)
-    //   WAIT 0 GPIO <pin>: 0x2000 | (pin & 0x1F)
-    spi_slave_program_instructions[0] = (uint16_t)(0x2080u | (PIN_SCK & 0x1Fu));
-    spi_slave_program_instructions[1] = 0x4001u;
-    spi_slave_program_instructions[2] = (uint16_t)(0x2000u | (PIN_SCK & 0x1Fu));
-
-    // Load program into PIO1
-    uint offset = pio_add_program_at_offset(pio1, &(pio_program_t){
-        .instructions = spi_slave_program_instructions,
-        .length       = SPI_SLAVE_PROG_LEN,
-        .origin       = -1,
-    }, 0);
-
-    // Configure SM0 on PIO1
-    pio_sm_config cfg = pio_get_default_sm_config();
-
-    // in_base = GP0 (MOSI); only 1 pin needed for IN
-    sm_config_set_in_pins(&cfg, PIN_MOSI);
-
-    // Auto-push, 8-bit threshold, shift left (MSB first)
-    sm_config_set_in_shift(&cfg, /*shift_dir_right=*/false, /*autopush=*/true, /*threshold=*/8);
-
-    // Clock divider = 1.0 (full system clock)
-    sm_config_set_clkdiv(&cfg, 1.0f);
-
-    // Wrap
-    sm_config_set_wrap(&cfg, offset + SPI_SLAVE_WRAP_BOT, offset + SPI_SLAVE_WRAP_TOP);
-
-    // Claim + configure the state machine
-    pio_sm_init(pio1, 0, offset, &cfg);
-
-    // Configure MOSI pin as PIO1 input
-    pio_gpio_init(pio1, PIN_MOSI);
-    pio_sm_set_consecutive_pindirs(pio1, 0, PIN_MOSI, 1, /*is_out=*/false);
-
-    // Enable SM
-    pio_sm_set_enabled(pio1, 0, true);
+static uint load_program(const uint16_t *ins, uint8_t len) {
+    const pio_program_t p = { .instructions = ins, .length = len, .origin = -1 };
+    return (uint)pio_add_program(SPI_PIO, &p);
 }
 
-static int s_spi_dma_chan = -1;  // claimed at init; -1 = not yet claimed
+// ---------------------------------------------------------------------------
+// Ring buffer: written by DMA, read in place by the packet parser
+// ---------------------------------------------------------------------------
+#define RING_BITS 13u
+#define RING_SIZE (1u << RING_BITS)
+#define RING_MASK (RING_SIZE - 1u)
+_Static_assert(RING_SIZE >= SPI_MAX_PACKET + 2048u, "ring must hold a full packet on top of a backlog");
 
-static void _spi_slave_dma_init(void)
-{
-    // pico_hdmi hardcodes DMACH_PING=0 and DMACH_PONG=1 in video_output_rt.c.
-    // We MUST NOT claim those channels here; use channel SPI_DMA_CHAN (2) instead.
-    // dma_channel_claim() panics if the channel is already taken, which is the
-    // desired behaviour: a double-claim would cause silent corruption.
-    dma_channel_claim(SPI_DMA_CHAN);
-    s_spi_dma_chan = SPI_DMA_CHAN;
+static uint8_t s_ring[RING_SIZE] __attribute__((aligned(RING_SIZE)));
+static uint8_t s_unwrap[SPI_MAX_PAYLOAD];  // scratch for payloads that wrap
 
-    dma_channel_config cfg = dma_channel_get_default_config(s_spi_dma_chan);
+static uint s_dma_rx, s_dma_tx;
+static uint8_t s_tx_buf[264];
 
-    // Transfer 1 byte per trigger
-    channel_config_set_transfer_data_size(&cfg, DMA_SIZE_8);
+// Transaction queue: produced by the CS interrupt, consumed by the main loop.
+#define TXN_SLOTS 256u
+static spi_txn_t         s_txns[TXN_SLOTS];
+static volatile uint32_t s_txn_in, s_txn_out;
+static volatile uint32_t s_read;      // ring offset of the oldest unconsumed byte
+static uint32_t          s_boundary;  // ring offset where the next transaction starts
+static volatile bool     s_release_due;   // CS rose, BUSY not yet released
+static volatile bool     s_held;          // ... and must wait for spi_slave_finish()
+static volatile bool     s_response_armed;
+static volatile bool     s_reset_hold;    // RESET pin seen, not yet processed
 
-    // Source: PIO1 RX FIFO (fixed address, no increment)
-    channel_config_set_read_increment(&cfg, false);
-
-    // Destination: ring buffer with hardware ring-wrap
-    // ring_size = 12 → 2^12 = 4096-byte ring on write side
-    channel_config_set_write_increment(&cfg, true);
-    channel_config_set_ring(&cfg, /*write=*/true, /*size_bits=*/12);
-
-    // Trigger on PIO1 RX FIFO not-empty (one byte per dreq)
-    channel_config_set_dreq(&cfg, pio_get_dreq(pio1, 0, /*is_tx=*/false));
-
-    // Transfer count: UINT32_MAX = run forever.
-    // DREQ from PIO RX FIFO throttles actual byte rate; the ring wrap
-    // (set_ring, size_bits=12) handles the circular overwrite behaviour.
-    // Using RING_BUFFER_SIZE here would halt DMA after 4096 bytes — a
-    // silent data-loss bug for any transfer longer than the ring.
-    dma_channel_configure(
-        s_spi_dma_chan,
-        &cfg,
-        rb_get_buffer(),                          // write: ring buffer base
-        &pio1->rxf[0],                            // read:  PIO1 SM0 RX FIFO
-        UINT32_MAX,                               // run forever; dreq controls rate
-        /*trigger=*/true
-    );
-    // Inform ring_buffer.c which DMA channel to poll for the write address.
-    rb_set_dma_channel(s_spi_dma_chan);
+static inline uint32_t ring_write(void) {
+    return (dma_hw->ch[s_dma_rx].write_addr - (uint32_t)s_ring) & RING_MASK;
 }
 
-
-
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
-
-void spi_slave_init(void)
-{
-    // GPIO configuration
-    // MOSI (GP0): PIO-owned input — handled by pio_gpio_init inside PIO init
-    // CS   (GP1): input with pull-up (active-low)
-    gpio_init(PIN_CS);
-    gpio_set_dir(PIN_CS, GPIO_IN);
-    gpio_pull_up(PIN_CS);
-
-    // SCK  (GP2): input
-    gpio_init(PIN_SCK);
-    gpio_set_dir(PIN_SCK, GPIO_IN);
-
-    // MISO (GP3): output, idle LOW
-    gpio_init(PIN_MISO);
-    gpio_set_dir(PIN_MISO, GPIO_OUT);
-    gpio_put(PIN_MISO, 0);
-
-    // DC   (GP4): input
-    // KNOWN LIMITATION (C4): PIN_DC is configured as a GPIO input here but is
-    // never read by the firmware. The spec (§4.1, §5.1, NFR #5) specifies that
-    // D/C provides hardware packet-boundary context so the parser can recover
-    // from a single dropped/corrupted byte without permanent desynchronisation.
-    // Implementing this correctly requires: (1) routing PIN_DC as a PIO
-    // jmp-pin so the state machine resets on D/C edges, and (2) using D/C
-    // transitions in packets.c as a hard parser-reset signal rather than
-    // relying solely on the 0xAA sync-byte scan. Without this, NFR #5 is
-    // met only weakly (0xAA scan + CRC rejection, not hardware packet framing).
-    gpio_init(PIN_DC);
-    gpio_set_dir(PIN_DC, GPIO_IN);
-
-    // BUSY (GP5): output, initially de-asserted (LOW)
-    gpio_init(PIN_BUSY);
-    gpio_set_dir(PIN_BUSY, GPIO_OUT);
-    gpio_put(PIN_BUSY, 0);
-
-    // RESET (GP7): Host→Coprocessor input. Configure as input with pull-up.
-    // C6 fix: do NOT drive this as GPIO_OUT even momentarily — the host may
-    // already be holding the line, causing bus contention. main.c will attach
-    // the falling-edge IRQ after spi_slave_init() returns.
-    gpio_init(PIN_RESET);
-    gpio_set_dir(PIN_RESET, GPIO_IN);
-    gpio_pull_up(PIN_RESET);
-
-    // PIO and DMA
-    _spi_slave_pio_init();
-    _spi_slave_dma_init();
+// Commands after which the host waits for the firmware: anything that returns
+// data, and the two that reconfigure the chip.
+static inline bool needs_hold(uint8_t op) {
+    return op >= 0xE0u || op == OP_VRAM_ALLOC_NAMED || op == OP_VRAM_LOOKUP ||
+           op == OP_SYSTEM_CONFIG || op == OP_SOFT_RESET;
 }
 
-void spi_slave_send_response(const uint8_t *data, uint32_t len)
-{
-    // Software bit-bang on MISO, clocked by host SCK
-    gpio_set_dir(PIN_MISO, GPIO_OUT);
+// Interrupts off (or in the CS interrupt): drop BUSY once another maximum-size
+// packet is guaranteed to fit.
+static inline void try_release(void) {
+    if (!s_release_due || s_held || s_reset_hold) return;
+    const uint32_t used = (s_boundary - s_read) & RING_MASK;
+    if (RING_SIZE - used <= SPI_MAX_PACKET + 8u) return;
+    if (s_txn_in - s_txn_out >= TXN_SLOTS - 1u) return;
+    s_release_due = false;
+    SPI_PIO->txf[SM_FLOW] = 0;  // any word: unblocks the FLOW state machine
+}
 
-    for (uint32_t i = 0; i < len; i++) {
-        uint8_t byte = data[i];
-        for (int bit = 7; bit >= 0; bit--) {
-            gpio_put(PIN_MISO, (byte >> bit) & 1u);
-            // Wait for rising edge
-            while (!gpio_get(PIN_SCK)) { tight_loop_contents(); }
-            // Wait for falling edge (bit clocked in by host)
-            while ( gpio_get(PIN_SCK)) { tight_loop_contents(); }
-        }
+static inline void tx_teardown(void) {
+    // Not chained to anything, so erratum RP2350-E5 does not apply.
+    hw_clear_bits(&dma_hw->ch[s_dma_tx].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
+    dma_hw->abort = 1u << s_dma_tx;
+    while (dma_hw->ch[s_dma_tx].ctrl_trig & DMA_CH0_CTRL_TRIG_BUSY_BITS) tight_loop_contents();
+    hw_clear_bits(&SPI_PIO->ctrl, 1u << (PIO_CTRL_SM_ENABLE_LSB + SM_TX));
+    // Toggling FJOIN_RX empties both FIFOs.
+    hw_xor_bits(&SPI_PIO->sm[SM_TX].shiftctrl, PIO_SM0_SHIFTCTRL_FJOIN_RX_BITS);
+    hw_xor_bits(&SPI_PIO->sm[SM_TX].shiftctrl, PIO_SM0_SHIFTCTRL_FJOIN_RX_BITS);
+    hw_set_bits(&SPI_PIO->ctrl, 1u << (PIO_CTRL_SM_RESTART_LSB + SM_TX));
+    s_response_armed = false;
+}
+
+// ---------------------------------------------------------------------------
+// CS rising edge. BUSY is held by hardware, so SCK is guaranteed idle and
+// nothing here races the host; its latency only costs throughput.
+// ---------------------------------------------------------------------------
+static void __not_in_flash_func(on_cs_rise)(void) {
+    SPI_PIO->irq = 1u << FLOW_IRQ;
+    while (!(SPI_PIO->fstat & (1u << (PIO_FSTAT_RXEMPTY_LSB + SM_RX)))) tight_loop_contents();
+    __dmb();
+
+    // The last byte has left the FIFO; let its bus write land too.
+    const uint32_t start = s_boundary;
+    uint32_t end = ring_write();
+    for (uint32_t w; (w = ring_write()) != end; end = w) tight_loop_contents();
+    const uint32_t len   = (end - start) & RING_MASK;
+    s_boundary = end;
+
+    // Discard a partial byte left by a glitch or an aborted transfer, so the
+    // next transaction always starts byte-aligned.
+    hw_set_bits(&SPI_PIO->ctrl, 1u << (PIO_CTRL_SM_RESTART_LSB + SM_RX));
+    SPI_PIO->sm[SM_RX].instr = pio_encode_jmp(s_rx_pc);
+
+    if (s_response_armed) tx_teardown();
+
+    s_held = false;
+    if (len != 0) {
+        spi_txn_t *t = &s_txns[s_txn_in % TXN_SLOTS];
+        t->start = (uint16_t)start;
+        t->len   = (uint16_t)len;
+        t->held  = s_ring[start] == SPI_SYNC_BYTE && len >= 2u &&
+                   needs_hold(s_ring[(start + 1u) & RING_MASK]);
+        s_held = t->held;
+        __dmb();
+        s_txn_in++;
     }
-
-    gpio_put(PIN_MISO, 0);
-    // Tri-state MISO: release the line so it doesn't fight other devices
-    // if the bus is ever shared. Also guards against floating-input issues
-    // on the host side between query transactions.
-    gpio_set_dir(PIN_MISO, GPIO_IN);
+    s_release_due = true;
+    try_release();
 }
 
-void spi_set_busy(bool busy)
-{
-    gpio_put(PIN_BUSY, busy ? 1u : 0u);
+bool spi_slave_next(spi_txn_t *out) {
+    if (s_txn_out == s_txn_in) return false;
+    __dmb();
+    *out = s_txns[s_txn_out % TXN_SLOTS];
+    return true;
+}
+
+const uint8_t *spi_slave_data(const spi_txn_t *t, uint32_t offset, uint32_t len) {
+    const uint32_t at = (t->start + offset) & RING_MASK;
+    if (at + len <= RING_SIZE) return &s_ring[at];
+    const uint32_t first = RING_SIZE - at;
+    memcpy(s_unwrap, &s_ring[at], first);
+    memcpy(s_unwrap + first, s_ring, len - first);
+    return s_unwrap;
+}
+
+void spi_slave_respond(const uint8_t *data, uint32_t len) {
+    if (len > sizeof(s_tx_buf)) len = sizeof(s_tx_buf);
+    memcpy(s_tx_buf, data, len);
+
+    // CS is high and BUSY is held, so nothing is clocking. TX puts the first
+    // bit on MISO a few cycles after CS falls, long before the first SCK edge.
+    SPI_PIO->sm[SM_TX].instr = pio_encode_jmp(s_tx_pc);
+    dma_channel_config c = dma_channel_get_default_config(s_dma_tx);
+    channel_config_set_transfer_data_size(&c, DMA_SIZE_8);
+    channel_config_set_read_increment(&c, true);
+    channel_config_set_write_increment(&c, false);
+    channel_config_set_dreq(&c, pio_get_dreq(SPI_PIO, SM_TX, true));
+    dma_channel_configure(s_dma_tx, &c, &SPI_PIO->txf[SM_TX], s_tx_buf, len, true);
+    while (SPI_PIO->fstat & (1u << (PIO_FSTAT_TXEMPTY_LSB + SM_TX))) tight_loop_contents();
+    hw_set_bits(&SPI_PIO->ctrl, 1u << (PIO_CTRL_SM_ENABLE_LSB + SM_TX));
+    __dmb();
+    s_response_armed = true;
+}
+
+void spi_slave_finish(const spi_txn_t *t) {
+    const uint32_t irq = save_and_disable_interrupts();
+    s_read = (t->start + t->len) & RING_MASK;
+    s_txn_out++;
+    if (t->held) s_held = false;
+    try_release();
+    restore_interrupts(irq);
+}
+
+void __not_in_flash_func(spi_slave_force_busy)(void) {
+    s_reset_hold = true;
+    // Drive BUSY HIGH and park FLOW at `pull block`, as if CS had just risen.
+    SPI_PIO->sm[SM_FLOW].instr = pio_encode_set(pio_pins, 1) | pio_encode_sideset(1, 0);
+    busy_wait_at_least_cycles(4);
+    SPI_PIO->sm[SM_FLOW].instr = pio_encode_jmp(FLOW_WAIT_RELEASE) | pio_encode_sideset(1, 0);
+}
+
+void spi_slave_reset(void) {
+    const uint32_t irq = save_and_disable_interrupts();
+    spi_slave_force_busy();
+    busy_wait_at_least_cycles(8);
+    pio_sm_drain_tx_fifo(SPI_PIO, SM_FLOW);
+    SPI_PIO->irq = 1u << FLOW_IRQ;
+    if (s_response_armed) tx_teardown();
+    s_boundary = s_read = ring_write();
+    s_txn_out = s_txn_in;
+    s_held = false;
+    s_reset_hold = false;
+    s_release_due = true;
+    restore_interrupts(irq);
+}
+
+void spi_slave_ready(void) {
+    const uint32_t irq = save_and_disable_interrupts();
+    try_release();
+    restore_interrupts(irq);
+}
+
+uint8_t spi_slave_fill_pct(void) {
+    return (uint8_t)((((ring_write() - s_read) & RING_MASK) * 100u) / RING_SIZE);
+}
+
+static void input_pin(uint pin, bool pull_up) {
+    gpio_init(pin);
+    gpio_set_dir(pin, GPIO_IN);
+    if (pull_up) gpio_pull_up(pin); else gpio_disable_pulls(pin);
+}
+
+void spi_slave_init(void) {
+    // Host-driven pins. CS and RESET idle HIGH if the host is absent.
+    input_pin(PIN_MOSI, false);
+    input_pin(PIN_SCK, false);
+    input_pin(PIN_CS, true);
+    input_pin(PIN_RESET, true);
+    input_pin(PIN_DC, false);  // reserved: CS already frames packets
+
+    // --- RX: once CS is low: wait for SCK high, sample MOSI, wait for SCK low
+    // The CS interrupt restarts it at the first instruction, so SCK activity
+    // while deselected (a host booting, a floating wire) is never sampled.
+    const uint16_t rx[] = {
+        (uint16_t)pio_encode_wait_gpio(false, PIN_CS),
+        (uint16_t)pio_encode_wait_gpio(true, PIN_SCK),
+        (uint16_t)pio_encode_in(pio_pins, 1),
+        (uint16_t)pio_encode_wait_gpio(false, PIN_SCK),
+    };
+    s_rx_pc = load_program(rx, 4);
+    pio_sm_config c = pio_get_default_sm_config();
+    sm_config_set_in_pins(&c, PIN_MOSI);
+    sm_config_set_in_shift(&c, false, true, 8);  // MSB first, autopush bytes
+    sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_RX);
+    sm_config_set_wrap(&c, s_rx_pc + 1u, s_rx_pc + 3u);
+    pio_sm_init(SPI_PIO, SM_RX, s_rx_pc, &c);
+
+    // --- TX: once CS is low: present a bit, hold it across one SCK pulse ----
+    const uint16_t tx[] = {
+        (uint16_t)pio_encode_wait_gpio(false, PIN_CS),
+        (uint16_t)pio_encode_out(pio_pins, 1),
+        (uint16_t)pio_encode_wait_gpio(true, PIN_SCK),
+        (uint16_t)pio_encode_wait_gpio(false, PIN_SCK),
+    };
+    s_tx_pc = load_program(tx, 4);
+    c = pio_get_default_sm_config();
+    sm_config_set_out_pins(&c, PIN_MISO, 1);
+    sm_config_set_out_shift(&c, false, true, 8);  // MSB first, autopull bytes
+    sm_config_set_wrap(&c, s_tx_pc + 1u, s_tx_pc + 3u);
+    pio_sm_init(SPI_PIO, SM_TX, s_tx_pc, &c);
+
+    // --- FLOW: BUSY and the MISO output enable follow CS --------------------
+    // Side-set drives the MISO pin *direction*, so MISO floats between
+    // transactions and can never fight another device.
+    const uint16_t flow[] = {
+        (uint16_t)(pio_encode_wait_gpio(false, PIN_CS) | pio_encode_sideset(1, 0)),
+        (uint16_t)(pio_encode_set(pio_pins, 1) | pio_encode_sideset(1, 1)),
+        (uint16_t)(pio_encode_wait_gpio(true, PIN_CS) | pio_encode_sideset(1, 1)),
+        (uint16_t)(pio_encode_irq_set(false, FLOW_IRQ) | pio_encode_sideset(1, 0)),
+        (uint16_t)(pio_encode_pull(false, true) | pio_encode_sideset(1, 0)),
+        (uint16_t)(pio_encode_set(pio_pins, 0) | pio_encode_sideset(1, 0)),
+    };
+    s_flow_pc = load_program(flow, 6);
+    c = pio_get_default_sm_config();
+    sm_config_set_set_pins(&c, PIN_BUSY, 1);
+    sm_config_set_sideset(&c, 1, false, true);
+    sm_config_set_sideset_pins(&c, PIN_MISO);
+    sm_config_set_wrap(&c, s_flow_pc, s_flow_pc + 5u);
+
+    // Preset outputs before handing the pins to PIO: BUSY HIGH, MISO off.
+    pio_sm_set_pins_with_mask(SPI_PIO, SM_FLOW, 1u << PIN_BUSY, 1u << PIN_BUSY | 1u << PIN_MISO);
+    pio_sm_set_pindirs_with_mask(SPI_PIO, SM_FLOW, 1u << PIN_BUSY, 1u << PIN_BUSY | 1u << PIN_MISO);
+    pio_gpio_init(SPI_PIO, PIN_BUSY);
+    pio_gpio_init(SPI_PIO, PIN_MISO);
+    gpio_set_slew_rate(PIN_MISO, GPIO_SLEW_RATE_FAST);
+    gpio_set_drive_strength(PIN_MISO, GPIO_DRIVE_STRENGTH_8MA);
+    pio_sm_init(SPI_PIO, SM_FLOW, FLOW_WAIT_RELEASE, &c);
+
+    // --- DMA ----------------------------------------------------------------
+    s_dma_rx = (uint)dma_claim_unused_channel(true);
+    s_dma_tx = (uint)dma_claim_unused_channel(true);
+    dma_channel_config d = dma_channel_get_default_config(s_dma_rx);
+    channel_config_set_transfer_data_size(&d, DMA_SIZE_8);
+    channel_config_set_read_increment(&d, false);
+    channel_config_set_write_increment(&d, true);
+    channel_config_set_ring(&d, true, RING_BITS);
+    channel_config_set_dreq(&d, pio_get_dreq(SPI_PIO, SM_RX, false));
+    dma_channel_configure(s_dma_rx, &d, s_ring, &SPI_PIO->rxf[SM_RX],
+                          dma_encode_endless_transfer_count(), true);
+
+    s_read = s_boundary = 0;
+    s_release_due = true;
+
+    pio_interrupt_clear(SPI_PIO, FLOW_IRQ);
+    pio_set_irq0_source_enabled(SPI_PIO, pis_interrupt0, true);
+    irq_set_exclusive_handler(PIO1_IRQ_0, on_cs_rise);
+    irq_set_priority(PIO1_IRQ_0, PICO_HIGHEST_IRQ_PRIORITY);
+    irq_set_enabled(PIO1_IRQ_0, true);
+
+    pio_set_sm_mask_enabled(SPI_PIO, 1u << SM_RX | 1u << SM_FLOW, true);
 }

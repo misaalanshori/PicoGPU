@@ -37,15 +37,22 @@ extern void gpu_hal_delay_us(uint32_t us);
 // Waits for BUSY LOW before asserting CS.
 void gpu_send_command(uint8_t opcode, const uint8_t *payload, uint16_t len);
 
-// Send a query and receive the fixed-size response.
-// Query packet is sent, then after BUSY LOW + 50 µs, CS is reasserted to clock in response.
-// Returns true on success, false on timeout.
+// Send a query and receive its fixed-size response. The GPU holds BUSY HIGH
+// until the response is ready; it is framed and CRC-checked, and retried if it
+// was corrupted on the wire. Returns false if the GPU rejected the query, did
+// not answer, or answered with a different length — `response` is then
+// unspecified, so check the result before using it.
 bool gpu_query(uint8_t opcode, const uint8_t *payload, uint16_t plen,
                uint8_t *response, uint32_t rlen);
 
-// Wait for BUSY to go LOW (with timeout_ms; 0 = wait forever).
+// Wait for BUSY to go LOW (with timeout_ms; 0 = 30 s safety limit).
 // Returns true if BUSY cleared within timeout.
 bool gpu_wait_not_busy(uint32_t timeout_ms);
+
+// Wait until the GPU answers queries. Use at host start-up and after a RESET:
+// the GPU may still be booting, and for the first fraction of a second after
+// power-on it does not drive BUSY yet. Returns false if it never answered.
+bool gpu_wait_ready(uint32_t timeout_ms);
 
 // =============================================================================
 // System control commands

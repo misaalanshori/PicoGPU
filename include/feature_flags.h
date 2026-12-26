@@ -154,14 +154,13 @@
 // =============================================================================
 // SPI PIO Configuration
 // =============================================================================
-#define SPI_PIO     pio1
-#define SPI_PIO_SM  0
+#define SPI_PIO     pio1    // state machines: 0 = RX, 1 = TX, 2 = BUSY / flow
 
 // =============================================================================
 // GPU Version
 // =============================================================================
 #define GPU_VERSION_MAJOR 1
-#define GPU_VERSION_MINOR 0
+#define GPU_VERSION_MINOR 1
 #define GPU_VERSION_PATCH 0
 
 // =============================================================================
@@ -183,14 +182,4 @@
 // Number of VM instructions to execute per cooperative timeslice
 #ifndef VM_COOPERATIVE_QUANTUM_INSTRUCTIONS
   #define VM_COOPERATIVE_QUANTUM_INSTRUCTIONS 1000
-#endif
-
-// Ring buffer capacity (bytes); must be a power of two
-#ifndef RING_BUFFER_SIZE_BYTES
-  #define RING_BUFFER_SIZE_BYTES 4096
-#endif
-
-// BUSY pin asserted when ring buffer fill >= this percentage
-#ifndef RING_BUSY_THRESHOLD_PCT
-  #define RING_BUSY_THRESHOLD_PCT 80
 #endif

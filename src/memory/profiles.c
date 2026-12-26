@@ -8,7 +8,6 @@
 #include "../graphics/framebuffer.h"
 #include "../assets/vram.h"
 #include "../hal/rp2350/display_rp2350.h"
-#include "../transport/spi_slave.h"
 #include "error_codes.h"
 #include "opcodes.h"
 #include "feature_flags.h"
@@ -21,7 +20,6 @@
   #include "../assets/display_list.h"
 #endif
 #include "../graphics/scissor.h"
-#include "../protocol/packets.h"
 
 // =============================================================================
 // Deferred queue globals (exposed via profiles.h)
@@ -184,9 +182,9 @@ void handle_system_config(const uint8_t *payload, uint16_t len) {
         coprocessor_set_error(ERR_VM_UNAVAILABLE); GPU_LOG("[syscfg] ERR: VM unavailable for profile 0x%02X", profile_id); return;
     }
 
-    // Assert BUSY — blocks host during INITIALIZING
-    GPU_LOG("[syscfg] asserting BUSY, entering INITIALIZING state");
-    spi_set_busy(true);
+    // The SPI layer holds BUSY HIGH until this handler returns (see
+    // spi_slave.c), so the host cannot send anything while INITIALIZING.
+    GPU_LOG("[syscfg] entering INITIALIZING state");
     g_state.state = GPU_STATE_INITIALIZING;
 
     // 1. Stop video (on a frame boundary) before touching any FB pointers
@@ -206,7 +204,6 @@ void handle_system_config(const uint8_t *payload, uint16_t len) {
     GPU_LOG_FLUSH();
     if (!g_fb_back) {
         coprocessor_set_error(ERR_OUT_OF_MEMORY);
-        spi_set_busy(false);
         g_state.state = GPU_STATE_UNINITIALIZED;
         return;
     }
@@ -240,7 +237,6 @@ void handle_system_config(const uint8_t *payload, uint16_t len) {
     GPU_LOG_FLUSH();
     if (!vram_ptr && sprite_bytes > 0) {
         coprocessor_set_error(ERR_OUT_OF_MEMORY);
-        spi_set_busy(false);
         g_state.state = GPU_STATE_UNINITIALIZED;
         return;
     }
@@ -289,8 +285,6 @@ void handle_system_config(const uint8_t *payload, uint16_t len) {
     g_state.last_error          = ERR_OK;
     g_state.state               = GPU_STATE_ACTIVE;
 
-    spi_set_busy(false);
-
     GPU_LOG("[syscfg] SYSTEM_CONFIG complete — GPU state = ACTIVE, profile=0x%02X", profile_id);
     GPU_LOG_FLUSH();
 }
@@ -319,7 +313,5 @@ void handle_soft_reset(void) {
 #endif
     // H1 fix: reset scissor stack (spec §4.1 requires RESET to clear clip state)
     scissor_init();
-    // H6 fix: reset protocol parser (abandon any partially-received packet)
-    packets_init();
     coprocessor_state_init();
 }

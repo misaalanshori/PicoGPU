@@ -21,8 +21,6 @@
 #include "../assets/vram_named.h"
 #include "../assets/display_list.h"
 #include "../hal/rp2350/display_rp2350.h"
-#include "../transport/spi_slave.h"
-#include "../transport/ring_buffer.h"
 #include "error_codes.h"
 #include "opcodes.h"
 #include "feature_flags.h"

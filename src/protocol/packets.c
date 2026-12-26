@@ -1,10 +1,10 @@
 #include "packets.h"
-#include "../transport/ring_buffer.h"
+#include "../transport/spi_slave.h"
 #include "../state/coprocessor_state.h"
 #include "error_codes.h"
-#include "dispatch.h"    // dispatch_command()
+#include "opcodes.h"
+#include "dispatch.h"
 
-#include <stddef.h>
 #include <string.h>
 
 // ---------------------------------------------------------------------------
@@ -12,194 +12,94 @@
 // ---------------------------------------------------------------------------
 static uint16_t g_crc_table[256];
 
-static void _build_crc_table(void)
-{
+void packets_init(void) {
     for (uint32_t i = 0; i < 256u; i++) {
         uint16_t crc = (uint16_t)(i << 8u);
         for (int j = 0; j < 8; j++) {
-            if (crc & 0x8000u) {
-                crc = (uint16_t)((crc << 1u) ^ 0x1021u);
-            } else {
-                crc = (uint16_t)(crc << 1u);
-            }
+            crc = (crc & 0x8000u) ? (uint16_t)((crc << 1u) ^ 0x1021u) : (uint16_t)(crc << 1u);
         }
         g_crc_table[i] = crc;
     }
 }
 
-uint16_t crc16_update(uint16_t crc, uint8_t byte)
-{
-    uint8_t idx = (uint8_t)((crc >> 8u) ^ byte);
-    return (uint16_t)((crc << 8u) ^ g_crc_table[idx]);
+uint16_t crc16_update(uint16_t crc, uint8_t byte) {
+    return (uint16_t)((crc << 8u) ^ g_crc_table[(uint8_t)((crc >> 8u) ^ byte)]);
 }
 
-uint16_t crc16_compute(const uint8_t *data, uint32_t len)
-{
-    uint16_t crc = 0xFFFFu;
-    for (uint32_t i = 0; i < len; i++) {
-        crc = crc16_update(crc, data[i]);
-    }
+static uint16_t crc16_block(uint16_t crc, const uint8_t *data, uint32_t len) {
+    while (len--) crc = crc16_update(crc, *data++);
     return crc;
 }
 
-// ---------------------------------------------------------------------------
-// Packet constants
-// ---------------------------------------------------------------------------
-#define SYNC_BYTE          0xAAu
-
-// Maximum payload bytes accepted in a single packet.
-// Must be <= RING_BUFFER_SIZE so a chunk can always be fully received before
-// the ring wraps. Large data (UPLOAD_VRAM, LOAD_PROCEDURE) must be split
-// into multiple packets by the host, each with an explicit byte offset.
-#define MAX_PAYLOAD_SIZE   RING_BUFFER_SIZE
-
-// ---------------------------------------------------------------------------
-// Parser state machine
-// ---------------------------------------------------------------------------
-typedef enum {
-    PKT_WAIT_SYNC,     // searching for 0xAA
-    PKT_READ_OPCODE,   // next byte = opcode
-    PKT_READ_LEN_LO,   // payload length low byte
-    PKT_READ_LEN_HI,   // payload length high byte
-    PKT_ACCUMULATE,    // collecting payload bytes
-    PKT_CRC_LO,        // CRC low byte
-    PKT_CRC_HI,        // CRC high byte (then validate + dispatch)
-} pkt_state_t;
-
-// 4 KB scratch buffer — matches ring buffer size.
-// Hosts must chunk large uploads; see MAX_PAYLOAD_SIZE.
-static uint8_t g_pkt_payload_buf[MAX_PAYLOAD_SIZE];
-
-static struct {
-    pkt_state_t state;
-    uint8_t     opcode;
-    uint16_t    payload_len;
-    uint16_t    payload_idx;
-    uint16_t    running_crc;   // CRC computed over opcode+len+payload
-    uint8_t     rx_crc_lo;     // received CRC low byte
-} g_parser;
-
-// ---------------------------------------------------------------------------
-// Init
-// ---------------------------------------------------------------------------
-void packets_init(void)
-{
-    _build_crc_table();
-
-    g_parser.state       = PKT_WAIT_SYNC;
-    g_parser.opcode      = 0;
-    g_parser.payload_len = 0;
-    g_parser.payload_idx = 0;
-    g_parser.running_crc = 0xFFFFu;
-    g_parser.rx_crc_lo   = 0;
+uint16_t crc16_compute(const uint8_t *data, uint32_t len) {
+    return crc16_block(0xFFFFu, data, len);
 }
 
 // ---------------------------------------------------------------------------
-// Reset parser to WAIT_SYNC
+// Responses
 // ---------------------------------------------------------------------------
-static void _reset_parser(void)
-{
-    g_parser.state       = PKT_WAIT_SYNC;
-    g_parser.running_crc = 0xFFFFu;
-    g_parser.payload_idx = 0;
+static void send_response(uint8_t marker, const uint8_t *data, uint32_t len) {
+    uint8_t frame[2u + 255u + 2u];
+    if (len > 255u) len = 255u;
+    frame[0] = marker;
+    frame[1] = (uint8_t)len;
+    memcpy(&frame[2], data, len);
+    const uint16_t crc = crc16_compute(&frame[1], len + 1u);
+    frame[2u + len] = (uint8_t)crc;
+    frame[3u + len] = (uint8_t)(crc >> 8u);
+    spi_slave_respond(frame, len + 4u);
 }
 
 // ---------------------------------------------------------------------------
-// Main processing loop — called from Core 0 main loop
+// Commands
 // ---------------------------------------------------------------------------
-uint32_t packets_process(void)
-{
-    uint32_t dispatched = 0u;
-    uint8_t  byte;
+bool packets_process(void) {
+    spi_txn_t t;
+    if (!spi_slave_next(&t)) return false;
 
-    while (rb_read_byte(&byte)) {
+    uint32_t resp_len = 0;
+    (void)dispatch_get_response(&resp_len);  // drop anything stale
+    bool wants_reply = false;
 
-        switch (g_parser.state) {
-
-        // ----------------------------------------------------------------
-        case PKT_WAIT_SYNC:
-            if (byte == SYNC_BYTE) {
-                g_parser.running_crc = 0xFFFFu;
-                g_parser.state = PKT_READ_OPCODE;
-            }
-            // else: keep scanning
-            break;
-
-        // ----------------------------------------------------------------
-        case PKT_READ_OPCODE:
-            g_parser.opcode      = byte;
-            g_parser.running_crc = crc16_update(g_parser.running_crc, byte);
-            g_parser.state       = PKT_READ_LEN_LO;
-            break;
-
-        // ----------------------------------------------------------------
-        case PKT_READ_LEN_LO:
-            g_parser.payload_len = (uint16_t)byte;
-            g_parser.running_crc = crc16_update(g_parser.running_crc, byte);
-            g_parser.state       = PKT_READ_LEN_HI;
-            break;
-
-        // ----------------------------------------------------------------
-        case PKT_READ_LEN_HI:
-            g_parser.payload_len |= (uint16_t)(byte << 8u);
-            g_parser.running_crc  = crc16_update(g_parser.running_crc, byte);
-            g_parser.payload_idx  = 0;
-
-            // M3 fix: use ERR_PAYLOAD_TOO_LARGE (spec §5.4) for transport-level oversize
-            if (g_parser.payload_len > MAX_PAYLOAD_SIZE) {
-                coprocessor_set_error(ERR_PAYLOAD_TOO_LARGE);
-                _reset_parser();
-                break;
-            }
-
-            if (g_parser.payload_len == 0u) {
-                // No payload — go straight to CRC
-                g_parser.state = PKT_CRC_LO;
-            } else {
-                g_parser.state = PKT_ACCUMULATE;
-            }
-            break;
-
-        // ----------------------------------------------------------------
-        case PKT_ACCUMULATE:
-            g_pkt_payload_buf[g_parser.payload_idx] = byte;
-            g_parser.running_crc = crc16_update(g_parser.running_crc, byte);
-            g_parser.payload_idx++;
-
-            if (g_parser.payload_idx >= g_parser.payload_len) {
-                g_parser.state = PKT_CRC_LO;
-            }
-            break;
-
-        // ----------------------------------------------------------------
-        case PKT_CRC_LO:
-            g_parser.rx_crc_lo = byte;
-            g_parser.state     = PKT_CRC_HI;
-            break;
-
-        // ----------------------------------------------------------------
-        case PKT_CRC_HI: {
-            uint16_t rx_crc = (uint16_t)((byte << 8u) | g_parser.rx_crc_lo);
-
-            if (rx_crc == g_parser.running_crc) {
-                // Valid packet — dispatch
-                dispatch_command(g_parser.opcode,
-                                 g_pkt_payload_buf,
-                                 g_parser.payload_len);
-                dispatched++;
-            } else {
-                coprocessor_set_error(ERR_CRC_MISMATCH);
-            }
-
-            _reset_parser();
+    // The host sends one packet per CS window, but several back to back are
+    // accepted. A window that does not start with the sync byte is either the
+    // dummy traffic of a readback (all zero) or noise.
+    uint32_t pos = 0;
+    while (pos < t.len) {
+        const uint32_t left = t.len - pos;
+        uint8_t hdr[4] = { 0 };
+        memcpy(hdr, spi_slave_data(&t, pos, left < 4u ? left : 4u), left < 4u ? left : 4u);
+        if (hdr[0] != SPI_SYNC_BYTE) {
+            if (hdr[0] != 0u) coprocessor_set_error(ERR_CRC_MISMATCH);
             break;
         }
+        const uint8_t  op  = hdr[1];
+        const uint32_t len = (uint32_t)hdr[2] | (uint32_t)hdr[3] << 8u;
+        wants_reply = op >= 0xE0u || op == OP_VRAM_ALLOC_NAMED || op == OP_VRAM_LOOKUP;
+        if (left < 6u) { coprocessor_set_error(ERR_CRC_MISMATCH); break; }
+        if (len > SPI_MAX_PAYLOAD) { coprocessor_set_error(ERR_PAYLOAD_TOO_LARGE); break; }
+        if (left < len + 6u) { coprocessor_set_error(ERR_CRC_MISMATCH); break; }
 
-        default:
-            _reset_parser();
+        uint8_t tail[2];
+        memcpy(tail, spi_slave_data(&t, pos + 4u + len, 2u), 2u);
+        const uint8_t *payload = spi_slave_data(&t, pos + 4u, len);
+        const uint16_t crc = crc16_block(crc16_block(0xFFFFu, &hdr[1], 3u), payload, len);
+        if (crc != ((uint16_t)tail[0] | (uint16_t)tail[1] << 8u)) {
+            coprocessor_set_error(ERR_CRC_MISMATCH);
             break;
         }
+        dispatch_command(op, payload, (uint16_t)len);
+        pos += len + 6u;
     }
 
-    return dispatched;
+    if (t.held && wants_reply) {
+        const uint8_t *resp = dispatch_get_response(&resp_len);
+        if (resp_len > 0) {
+            send_response(RESPONSE_ACK, resp, resp_len);
+        } else {
+            send_response(RESPONSE_NAK, &g_state.last_error, 1u);
+        }
+    }
+    spi_slave_finish(&t);
+    return true;
 }
