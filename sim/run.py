@@ -34,22 +34,26 @@ def build_sim():
     return run(["cargo", "build", "--release"], cwd=SIM)
 
 
-def build_demo(demo):
-    """Compile the ESP32 demo and host SDK natively, as a DLL the simulator loads."""
-    zig, obj = tool("zig"), OUT / "obj"
+def build_demo(demo, dll="demo.dll", link_packets=6):
+    """Compile the ESP32 demo and host SDK natively, as a DLL the simulator loads.
+
+    The boot link test is shortened, since every demo test goes through it; one
+    test uses a build with the full number of packets."""
+    zig, obj = tool("zig"), OUT / (dll + ".obj")
     shutil.rmtree(obj, ignore_errors=True)
     obj.mkdir(parents=True)
     host, src, sdk = SIM / "host", demo / "src", demo / "lib/host_sdk"
-    flags = ["-target", "x86_64-windows-gnu", "-O2", "-w", f"-I{host}", f"-I{src}", f"-I{sdk}"]
+    flags = ["-target", "x86_64-windows-gnu", "-O2", "-w", f"-DLINK_TEST_PACKETS={link_packets}", f"-I{host}", f"-I{src}", f"-I{sdk}"]
     cpp = ["-x", "c++", "-nostdinc++", "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics"]
-    files = [host / "hooks.cpp", src / "gpu_hal.cpp", src / "debug_overlay.cpp", *sorted((src / "scenes").glob("*.cpp"))]
+    app = [f for f in sorted(src.glob("*.cpp")) if f.name != "main.cpp"]  # hooks.cpp includes main.cpp
+    files = [host / "hooks.cpp", *app, *sorted((src / "scenes").glob("*.cpp"))]
     jobs = [[zig, "cc", *flags, "-c", "-o", obj / "driver.o", sdk / "gpu_driver.c"]]
     jobs += [[zig, "cc", *flags, *cpp, "-c", "-o", obj / (f.stem + ".o"), f] for f in files]
     with cf.ThreadPoolExecutor(8) as ex:
         for code, text in ex.map(run, jobs):
             if code:
                 return code, text
-    r = run([zig, "cc", "-target", "x86_64-windows-gnu", "-shared", "-o", OUT / "demo.dll", *obj.glob("*.o")])
+    r = run([zig, "cc", "-target", "x86_64-windows-gnu", "-shared", "-o", OUT / dll, *obj.glob("*.o")])
     shutil.rmtree(obj, ignore_errors=True)
     return r
 
@@ -88,11 +92,19 @@ def tests(a):
     for s in (1, 2, 3):
         yield f"stress on 20 cm wires {s}", ["stress", "--seed", s, "--ms", 250, "--wires-cm", 20, "--wire-opt", bundle]
     yield "hdmi eye", ["eye"]
+    # The demo's boot link test must judge the wiring correctly; the simulator
+    # compares its verdict with what really arrives in the GPU's memory.
+    yield "link test GOOD: full length", ["linktest", "--dll", "out/demo_full.dll"]
+    yield "link test GOOD: 30 cm", ["linktest", "--wires-cm", 30, "--wire-opt", "spread=1"]
+    yield "link test SLOW: 400 pF load", ["linktest", "--wires-cm", 20, "--wire-opt", "c=400,spread=1.4"]
+    yield "link test BROKEN: 60 cm ribbon", ["linktest", "--wires-cm", 60, "--wire-opt", "couple=0.6,ground=0.3"]
 
 
 def judge(name, code, text):
     if code:
         return False
+    if name.startswith("link test"):
+        return f"reported {name.split()[2].rstrip(':')}" in text
     if name.startswith("wires"):
         return bool(re.search(r"lost +0/[1-9]\d+ .*failed +0/", text))
     if name == "hdmi eye":
@@ -119,8 +131,9 @@ def main():
     a = ap.parse_args()
     OUT.mkdir(exist_ok=True)
     t0 = time.time()
-    with cf.ThreadPoolExecutor(3) as ex:
-        for name, f in {"firmware": ex.submit(build_firmware), "simulator": ex.submit(build_sim), "demo": ex.submit(build_demo, a.demo)}.items():
+    with cf.ThreadPoolExecutor(4) as ex:
+        for name, f in {"firmware": ex.submit(build_firmware), "simulator": ex.submit(build_sim), "demo": ex.submit(build_demo, a.demo),
+                        "demo (full link test)": ex.submit(build_demo, a.demo, "demo_full.dll", 40)}.items():
             code, text = f.result()
             if code:
                 sys.exit(f"building the {name} failed:\n{text[-3000:]}")

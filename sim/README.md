@@ -4,7 +4,7 @@ Runs the **real `firmware.elf`** on an emulated RP2350, wired to the **real ESP3
 demo and host SDK**, and measures what a monitor would see. No hardware needed.
 
 ```powershell
-python sim/run.py             # build everything and run all tests (~30 s)
+python sim/run.py             # build everything and run all tests (about a minute)
 python sim/run.py --shots     # also save monitor captures to sim/out/shots
 python sim/run.py --seeds 100 # more random stress
 ```
@@ -70,6 +70,9 @@ solver is unit-tested against cases with exact answers.
 ./target/release/picogpu-sim eye
 ./target/release/picogpu-sim link --wires-cm 20 --wire-opt couple=0.3,spread=0.65
 ```
+
+- **Link test** (`linktest`): runs the demo's own boot-time wiring test, then
+  checks its verdict against what really arrives in the GPU's memory.
 
 Known inputs: ESP32-S3 drive currents (datasheet), DVI receiver limits, resistor
 values, bit patterns and timing. **Assumed:** RP2350 output resistance and edge

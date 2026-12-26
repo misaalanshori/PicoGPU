@@ -22,6 +22,26 @@ pub struct HostApi {
     drive_cap: extern "C" fn(*mut c_void, i32, i32),
 }
 
+/// SCK (low, high) phase in fs for a requested clock, as Arduino-ESP32 sets it
+/// up: 80 MHz / ((pre + 1) * (n + 1)), rounded down, with the edge placed at
+/// (n + 1) / 2 so that odd dividers are lopsided. Which phase is the short one
+/// is not documented; it is taken to be the high phase, the harder case here.
+pub fn esp32_clock(hz: u32) -> (u64, u64) {
+    const APB: u64 = 80_000_000;
+    const FS: u64 = 1_000_000_000_000_000;
+    if hz as u64 >= APB { return (FS / APB / 2, FS / APB / 2) }
+    let mut best = (0u64, 1u64, 1u64); // freq, pre + 1, n + 1
+    for n in 2..=64u64 {
+        for pre in 1..=16u64 {
+            let f = APB / (pre * n);
+            if f <= hz as u64 && f > best.0 { best = (f, pre, n) }
+        }
+    }
+    let tick = FS / APB * best.1;
+    let high = best.2 / 2 * tick;
+    (best.2 * tick - high, high)
+}
+
 pub struct Host {
     pub sim: Sim,
     pub t: u64,
@@ -129,8 +149,8 @@ impl Host {
             // writing the level a pin already has is not an edge
             if self.si.as_ref().unwrap().level(p as usize) == v { return }
             let e = (self.t as f64 / NS as f64, p as usize, v);
-            self.drive_analog(&[e], 60.0);
-            self.t += 60 * NS; // GPIO writes are at least this far apart
+            self.drive_analog(&[e], 250.0);
+            self.t += 250 * NS; // GPIO writes are at least this far apart
             return;
         }
         let at = self.t + self.sim.soc.p.wire_delay;
@@ -152,8 +172,10 @@ impl Host {
     /// Mode-0, MSB-first transfer the way Arduino-ESP32 does it: a transaction
     /// preamble, then the 64-byte hardware FIFO refilled by software.
     pub fn spi(&mut self, tx: Option<&[u8]>, mut rx: Option<&mut [u8]>, len: usize, hz: u32, per_byte: bool) {
-        let hz = match if rx.is_some() { self.hz.1 } else { self.hz.0 } { 0 => hz, f => f };
-        let half = 1_000_000_000_000_000 / hz as u64 / 2;
+        let (low, high) = match if rx.is_some() { self.hz.1 } else { self.hz.0 } {
+            0 => esp32_clock(hz),
+            f => { let h = 1_000_000_000_000_000 / f as u64 / 2; (h, h) }
+        };
         let w = self.sim.soc.p.wire_delay;
         self.spend(900);
         let chunk = if per_byte { 1 } else { 64 };
@@ -165,7 +187,7 @@ impl Host {
             self.sim.soc.miso_driven.clear();
             let mut t = self.t;
             if self.si.is_some() {
-                self.spi_analog(&tx, &mut rx, i, n, half);
+                self.spi_analog(&tx, &mut rx, i, n, (low, high));
                 i += n;
                 continue;
             }
@@ -176,13 +198,13 @@ impl Host {
                     self.bitno += 1;
                     if let Some(g) = &mut self.glitch { if g(self.bitno) { bit = !bit } }
                     self.sim.soc.push_host(t + w, HostEv::Pin(PIN_MOSI, bit));
-                    let rise = t + half;
+                    let rise = t + low;
                     if rx.is_some() {
                         self.sim.soc.push_host((rise as i64 - w as i64 + self.miso_sample_delay) as u64, HostEv::SampleMiso);
                     }
                     self.sim.soc.push_host(rise + w, HostEv::Pin(PIN_SCK, true));
-                    self.sim.soc.push_host(rise + half + w, HostEv::Pin(PIN_SCK, false));
-                    t = rise + half;
+                    self.sim.soc.push_host(rise + high + w, HostEv::Pin(PIN_SCK, false));
+                    t = rise + high;
                 }
             }
             self.t = t;
@@ -214,7 +236,7 @@ impl Host {
 
     /// One FIFO chunk with analog wires: MOSI and SCK as waveforms, MISO sampled
     /// from the waveform produced by the GPU's actual output edges.
-    fn spi_analog(&mut self, tx: &Option<&[u8]>, rx: &mut Option<&mut [u8]>, i: usize, n: usize, half: u64) {
+    fn spi_analog(&mut self, tx: &Option<&[u8]>, rx: &mut Option<&mut [u8]>, i: usize, n: usize, (low, high): (u64, u64)) {
         let ns = |fs: u64| fs as f64 / NS as f64;
         let mut e: Vec<Edge> = vec![];
         let mut last = self.mosi;
@@ -225,16 +247,17 @@ impl Host {
             for k in (0..8).rev() {
                 let bit = v >> k & 1 != 0;
                 if bit != last { e.push((ns(t), 0, bit)); last = bit }
-                e.push((ns(t + half), 2, true));
-                e.push((ns(t + 2 * half), 2, false));
-                rises.push(t + half);
-                t += 2 * half;
+                e.push((ns(t + low), 2, true));
+                e.push((ns(t + low + high), 2, false));
+                rises.push(t + low);
+                t += low + high;
             }
         }
         self.mosi = last;
         self.collect_gpu_edges();
-        self.drive_analog(&e, 70.0);
-        self.t = t + 70 * NS;
+        // CPU work between chunks leaves the last edge time to arrive
+        self.drive_analog(&e, 250.0);
+        self.t = t + 250 * NS;
         self.sim.run_until(self.t);
         self.collect_gpu_edges();
         if let Some(r) = rx.as_deref_mut() {
@@ -315,5 +338,21 @@ impl Demo {
         let p = unsafe { GetProcAddress(self.h, n.as_ptr()) };
         assert!(!p.is_null(), "demo DLL has no {}", name);
         unsafe { std::mem::transmute_copy(&p) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::esp32_clock;
+
+    #[test]
+    fn esp32_divider_steps() {
+        let f = |hz| { let (l, h) = esp32_clock(hz); (1_000_000_000_000_000 / (l + h), 100 * h / (l + h)) };
+        assert_eq!(f(20_000_000), (20_000_000, 50));
+        assert_eq!(f(24_000_000), (20_000_000, 50)); // rounds down
+        assert_eq!(f(8_000_000), (8_000_000, 50));
+        assert_eq!(f(16_000_000).1, 40); // divide by 5
+        assert_eq!(f(26_666_666).1, 33); // divide by 3
+        assert_eq!(f(40_000_000), (40_000_000, 50));
     }
 }

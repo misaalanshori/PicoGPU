@@ -286,7 +286,7 @@ impl SpiCfg {
 }
 
 const DT: f64 = 0.1; // ns
-const TAIL: usize = 900; // response length: 90 ns
+const TAIL: usize = 4000; // longest response kept: 400 ns
 
 /// Response at the far end to a unit step at the driver, sampled every DT ns.
 /// `clamp`: the input's ground diode catches overshoot beyond 0.6 V. RP2350
@@ -328,6 +328,7 @@ pub struct SpiSi {
     /// Recent edges in time order, each with all wire levels after it.
     hist: Vec<(Edge, u8)>,
     base: u8, // levels before the first entry
+    tail: usize, // responses are flat from here on
     seen: u8,
     rng: Rng,
     pub extra_edges: u64,
@@ -344,7 +345,7 @@ impl SpiSi {
     /// Wires are indexed by RP2350 GPIO (0 MOSI, 1 CS, 2 SCK, 3 MISO, 4 DC,
     /// 5 BUSY, 6 TE, 7 RESET), assumed to run side by side in that order.
     pub fn new(c: SpiCfg, seed: u64) -> SpiSi {
-        let mut s = SpiSi { der: Default::default(), own: Default::default(), hist: vec![], base: IDLE, seen: IDLE, rng: Rng(seed | 1), extra_edges: 0, glitches: [0; 8], c };
+        let mut s = SpiSi { der: Default::default(), own: Default::default(), hist: vec![], base: IDLE, tail: 0, seen: IDLE, rng: Rng(seed | 1), extra_edges: 0, glitches: [0; 8], c };
         s.rebuild();
         s
     }
@@ -357,6 +358,7 @@ impl SpiSi {
         let own = [h(false), h(true), g(false), g(true)];
         let d = |r: &Vec<f64>| -> Vec<f64> { (0..r.len()).map(|i| (r[i] - if i == 0 { 0.0 } else { r[i - 1] }) / DT).collect() };
         self.der = [d(&own[0]), d(&own[1]), d(&own[2]), d(&own[3])];
+        self.tail = own.iter().map(|r| r.iter().rposition(|v| (1.0 - v).abs() > 2e-3).map_or(1, |i| i + 2)).max().unwrap().min(TAIL);
         self.own = own;
     }
 
@@ -387,7 +389,7 @@ impl SpiSi {
         let mut v = if lv >> wire & 1 != 0 { VDD } else { 0.0 };
         for &((te, w, up), _) in self.hist[..hi].iter().rev() {
             let k = ((t - te) / DT) as usize;
-            if k >= TAIL { break }
+            if k >= self.tail { break }
             let s = if up { VDD } else { -VDD };
             let g = gpu_driven(w) * 2 + !up as usize;
             if w == wire { v -= s * (1.0 - self.own[g][k]) } else { v += s * self.der[g][k] * self.couple(w, wire) }
@@ -412,18 +414,22 @@ impl SpiSi {
         }
     }
 
-    /// How long after its own edge a wire can still cross the threshold, and
-    /// whether neighbours alone could push it across.
-    fn window(&self, wire: usize) -> f64 {
-        let mut worst = [0.0f64; 8];
-        for (w, x) in worst.iter_mut().enumerate() {
-            if w != wire { *x = self.der[gpu_driven(w) * 2].iter().fold(0.0, |a: f64, b| a.max(b.abs())) * VDD * self.couple(w, wire) }
+    /// How long after an edge on this wire, and after an edge on any other, its
+    /// input could still cross a threshold. Outside both windows its own
+    /// residual ringing is under half the margin and the crosstalk of two
+    /// simultaneous edges under a quarter each, so nothing can happen.
+    fn windows(&self, wire: usize) -> (f64, f64) {
+        let margin = (VDD - self.c.vt_lo).min(self.c.vt_hi) - 5.0 * self.c.noise_mv / 1000.0;
+        if margin <= 0.0 { return (f64::MAX, f64::MAX) }
+        let last = |r: &[f64], f: &dyn Fn(f64) -> bool| r.iter().rposition(|v| f(*v)).map_or(0.0, |i| (i + 1) as f64 * DT);
+        let g = gpu_driven(wire) * 2;
+        let own = (0..2).map(|k| last(&self.own[g + k], &|v| (1.0 - v).abs() * VDD > margin / 2.0)).fold(0.0, f64::max);
+        let mut any = 0.0f64;
+        for w in (0..8).filter(|w| *w != wire) {
+            let k = self.couple(w, wire) * VDD;
+            for d in 0..2 { any = any.max(last(&self.der[gpu_driven(w) * 2 + d], &|v| v.abs() * k > margin / 4.0)) }
         }
-        worst.sort_by(|a, b| b.total_cmp(a));
-        let margin = (VDD - self.c.vt_lo).min(self.c.vt_hi) - worst[0] - worst[1] - 5.0 * self.c.noise_mv / 1000.0;
-        if margin <= 0.0 { return f64::MAX }
-        let r = &self.own[gpu_driven(wire) * 2];
-        (r.iter().rposition(|v| (1.0 - v).abs() * VDD > margin).map_or(0, |i| i + 1)) as f64 * DT + 2.0
+        (own + 1.0, if any > 0.0 { any + 1.0 } else { 0.0 })
     }
 
     /// Edges the GPU's Schmitt inputs see on `wires` between two times.
@@ -431,7 +437,7 @@ impl SpiSi {
         const STEP: f64 = 0.25;
         let mut out = vec![];
         for &w in wires {
-            let win = self.window(w);
+            let (own_win, any_win) = self.windows(w);
             let own: Vec<f64> = self.hist.iter().filter(|h| h.0 .1 == w).map(|h| h.0 .0).collect();
             let mut o = own.partition_point(|x| *x <= t0);
             let mut hi = self.hist.partition_point(|x| x.0 .0 <= t0);
@@ -439,14 +445,14 @@ impl SpiSi {
             let mut t = t0;
             while t < t1 {
                 while o < own.len() && own[o] <= t { o += 1 }
-                let since = if o == 0 { f64::MAX } else { t - own[o - 1] };
-                if since > win {
-                    // nothing can happen before this wire is driven again
-                    match own.get(o) { Some(n) => t = *n, None => break }
+                while hi < self.hist.len() && self.hist[hi].0 .0 <= t { hi += 1 }
+                let quiet = |last: Option<f64>, win: f64| last.map_or(true, |x| t - x > win);
+                if quiet(o.checked_sub(1).map(|i| own[i]), own_win) && quiet(hi.checked_sub(1).map(|i| self.hist[i].0 .0), any_win) && own_win != f64::MAX {
+                    // Nothing can happen before the next edge that matters.
+                    let next = if any_win > 0.0 { self.hist.get(hi).map(|h| h.0 .0) } else { own.get(o).copied() };
+                    match next { Some(n) => { t = n.max(t + 1e-3) } None => break }
                     continue;
                 }
-                while hi < self.hist.len() && self.hist[hi].0 .0 <= t { hi += 1 }
-                while hi > 0 && self.hist[hi - 1].0 .0 > t { hi -= 1 }
                 if left == 0 { na = nb; nb = self.rng.gauss(); left = 4 }
                 let f = left as f64 / 4.0;
                 left -= 1;
@@ -528,8 +534,8 @@ mod tests {
         let a = 2.0 * z / (z + r0);
         assert!((r[(7.0 / DT) as usize] - a).abs() < 0.01);
         assert!((r[(16.0 / DT) as usize] - (a + a * g)).abs() < 0.01);
-        // ten round trips later the ringing is down to |g|^10
-        assert!((r[TAIL - 1] - 1.0).abs() < 1.8 * g.abs().powi(10) + 0.01);
+        // 400 ns is over 40 round trips: the ringing is gone
+        assert!((r[TAIL - 1] - 1.0).abs() < 1.8 * g.abs().powi(40) + 0.01);
     }
 
     /// Every encoded byte decodes back and the running disparity stays bounded.

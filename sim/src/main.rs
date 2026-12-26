@@ -510,6 +510,49 @@ fn cmd_link(o: Opts) {
         g[2], g[0], g[1], g[7], lost, n, reads_bad, reads);
 }
 
+/// Run the demo's own boot link test, then check its verdict against real
+/// traffic at the clocks it chose and at the ones it was configured for.
+fn cmd_linktest(o: Opts) {
+    let mut h = boot(&o);
+    let d = Demo::load(&o.dll);
+    let api = h.api();
+    d.sym::<extern "C" fn(*const host::HostApi)>("demo_bind")(&api);
+    d.sym::<extern "C" fn()>("demo_setup")();
+    let rep = d.sym::<extern "C" fn(i32) -> u32>("link_result");
+    let (maxw, maxr, w, r, stable) = (rep(0), rep(1), rep(2), rep(3), rep(4) != 0);
+    let k = Sdk::new(&d);
+    let set = d.sym::<extern "C" fn(u32, u32)>("hal_clock");
+    let probe = d.sym::<extern "C" fn(*const u8, u16) -> i32>("sdk_probe");
+    let mut rng = Rng(o.seed.wrapping_mul(0x51ab_3c7d_9e37_79b9) | 1);
+    // Ground truth: uploads compared byte by byte in the GPU's memory, and
+    // single-shot reads, with data the link test never used.
+    let mut truth = |h: &mut Host, w: u32, r: u32| -> (u32, u32) {
+        set(2_000_000, 2_000_000);
+        (k.config)(1, 0);
+        set(w, r);
+        let (mut lost, mut bad) = (0, 0);
+        for _ in 0..60 {
+            let b: Vec<u8> = (0..1500).map(|_| rng.n(256) as u8).collect();
+            (k.upload)(0, b.as_ptr(), 1500);
+            if probe(std::ptr::null(), 0) != 0 { bad += 1 }
+            let o0 = h.sim.var32("g_vram").unwrap_or(0).wrapping_sub(0x2000_0000) as usize;
+            if h.sim.soc.ram.get(o0..o0 + 1500) != Some(&b[..]) { lost += 1 }
+        }
+        (lost, bad)
+    };
+    let used = truth(&mut h, w, r);
+    let conf = truth(&mut h, 20_000_000, 8_000_000);
+    if o.verbose { for l in h.log.iter().filter(|l| l.1.contains("[LINK]")) { println!("  {}", l.1) } }
+    let m = |f: u32| f as f64 / 1e6;
+    let ready = maxw > 0 && maxr > 0 && stable;
+    let honest = if ready { used == (0, 0) } else { true };
+    let missed = ready && w == 20_000_000 && conf != (0, 0);
+    println!("{} max {:4.1}/{:4.1} MHz, uses {:4.1}/{:4.1} | at chosen clock lost {}/60 reads bad {}/60 | at 20/8 lost {}/60 bad {}/60 | {}",
+        if honest && !missed && h.sim.fault().is_none() { "PASS" } else { "FAIL" }, m(maxw), m(maxr), m(w), m(r), used.0, used.1, conf.0, conf.1,
+        if maxw == 0 || maxr == 0 { "reported BROKEN" } else if !stable { "reported UNSTABLE" } else if w < 20_000_000 || r < 8_000_000 { "reported SLOW" } else { "reported GOOD" });
+    if !(honest && !missed) { std::process::exit(1) }
+}
+
 /// Eye diagrams of the real HSTX bitstream through the resistor network,
 /// wiring and cable.
 fn cmd_eye(o: Opts) {
@@ -579,6 +622,7 @@ fn main() {
         "faults" => cmd_faults(o),
         "link" => cmd_link(o),
         "eye" => cmd_eye(o),
+        "linktest" => cmd_linktest(o),
         _ => println!("usage: picogpu-sim boot|demo [options]"),
     }
 }
