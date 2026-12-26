@@ -58,6 +58,8 @@ pub struct Params {
     pub chain_latency: u64,
     /// One-way pad + wire delay between host and GPU, fs.
     pub wire_delay: u64,
+    /// Alternative reading of SM_RESTART: output shift counter = "full".
+    pub osr_full_on_restart: bool,
     /// Flash clock divider the bootrom leaves behind.
     pub boot_clkdiv: u32,
 }
@@ -71,6 +73,7 @@ impl Default for Params {
             dreq_latency: 5,
             chain_latency: 4,
             wire_delay: 6_000_000, // 6 ns
+            osr_full_on_restart: false,
             boot_clkdiv: 3,
         }
     }
@@ -810,6 +813,7 @@ impl Soc {
                 let k = ((a >> 20) - 0x502) as usize;
                 let raw = if alias == 0 { 0 } else { self.pio[k].peek(off) };
                 let n = match alias { 0 => v, 1 => raw ^ v, 2 => raw | v, _ => raw & !v };
+                self.pio[k].osr_full_on_restart = self.p.osr_full_on_restart;
                 self.pio[k].write(off, n);
                 self.poke(E_PIO, t + 1);
                 self.poke(E_DMA, t + 1);

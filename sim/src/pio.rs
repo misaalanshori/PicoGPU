@@ -38,6 +38,7 @@ pub struct Pio {
     intf: [u32; 2],
     fdebug: u32,
     bypass: u32,
+    pub osr_full_on_restart: bool,
 }
 
 enum R { Done, Stall }
@@ -52,7 +53,7 @@ impl Pio {
             s.pinc = 0x1400_0000;
             s.osr_n = 32;
         }
-        Pio { id, mem: [0; 32], sm, irq: 0, out: 0, oe: 0, inte: [0; 2], intf: [0; 2], fdebug: 0, bypass: 0 }
+        Pio { id, mem: [0; 32], sm, irq: 0, out: 0, oe: 0, inte: [0; 2], intf: [0; 2], fdebug: 0, bypass: 0, osr_full_on_restart: false }
     }
 
     fn depth(s: &Sm) -> (usize, usize) {
@@ -125,8 +126,9 @@ impl Pio {
         match off {
             0x000 => for i in 0..4 {
                 if v >> (4 + i) & 1 != 0 {
+                    let full = self.osr_full_on_restart;
                     let s = &mut self.sm[i];
-                    s.isr = 0; s.isr_n = 0; s.osr_n = 32; s.delay = 0; s.forced = None; s.irq_wait = false; s.stalled = false;
+                    s.isr = 0; s.isr_n = 0; s.osr_n = if full { 0 } else { 32 }; s.delay = 0; s.forced = None; s.irq_wait = false; s.stalled = false;
                 }
                 self.sm[i].en = v >> i & 1 != 0;
             },

@@ -62,6 +62,7 @@ fn parse() -> (String, Opts) {
             "--read-mhz" => { o.hz.1 = (v().parse::<f64>().unwrap() * 1e6) as u32; i += 1 }
             "--miso-ns" => { o.miso_ns = v().parse().unwrap(); i += 1 }
             "--toggle-serial" => o.toggle = true,
+            "--osr-full" => o.p.osr_full_on_restart = true,
             "--no-e5" => o.p.erratum_e5 = false,
             "--fifo-flush" => o.p.hstx_en0_flushes_fifo = true,
             "--no-serial" => o.serial = false,

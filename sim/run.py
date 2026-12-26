@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Build everything and run the PicoGPU timing tests. No hardware needed.
+
+    python sim/run.py            # about a minute
+    python sim/run.py --seeds 60 # longer random stress
+    python sim/run.py --shots    # also save monitor captures to sim/out/shots
+
+Needs: PlatformIO, Rust (cargo) and Zig, plus the PicoGPU_Demo repo next to
+PicoGPU (override with --demo).
+"""
+import argparse, concurrent.futures as cf, os, pathlib, re, shutil, subprocess, sys, time
+
+SIM = pathlib.Path(__file__).resolve().parent
+FW = SIM.parent
+OUT = SIM / "out"
+EXE = SIM / "target" / "release" / ("picogpu-sim.exe" if os.name == "nt" else "picogpu-sim")
+
+
+def run(cmd, cwd=None):
+    r = subprocess.run([str(c) for c in cmd], cwd=cwd, capture_output=True, text=True, encoding="utf8", errors="replace")
+    return r.returncode, r.stdout + r.stderr
+
+
+def tool(name, *fallback):
+    return shutil.which(name) or next((str(p) for p in fallback if p.exists()), name)
+
+
+def build_firmware():
+    pio = tool("pio", pathlib.Path.home() / ".platformio/penv/Scripts/pio.exe", pathlib.Path.home() / ".platformio/penv/bin/pio")
+    return run([pio, "run", "-d", FW, "-e", "rp2350_fast"])
+
+
+def build_sim():
+    return run(["cargo", "build", "--release"], cwd=SIM)
+
+
+def build_demo(demo):
+    """Compile the ESP32 demo and host SDK natively, as a DLL the simulator loads."""
+    zig, obj = tool("zig"), OUT / "obj"
+    shutil.rmtree(obj, ignore_errors=True)
+    obj.mkdir(parents=True)
+    host, src, sdk = SIM / "host", demo / "src", demo / "lib/host_sdk"
+    flags = ["-target", "x86_64-windows-gnu", "-O2", "-w", f"-I{host}", f"-I{src}", f"-I{sdk}"]
+    cpp = ["-x", "c++", "-nostdinc++", "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics"]
+    files = [host / "hooks.cpp", src / "gpu_hal.cpp", src / "debug_overlay.cpp", *sorted((src / "scenes").glob("*.cpp"))]
+    jobs = [[zig, "cc", *flags, "-c", "-o", obj / "driver.o", sdk / "gpu_driver.c"]]
+    jobs += [[zig, "cc", *flags, *cpp, "-c", "-o", obj / (f.stem + ".o"), f] for f in files]
+    with cf.ThreadPoolExecutor(8) as ex:
+        for code, text in ex.map(run, jobs):
+            if code:
+                return code, text
+    r = run([zig, "cc", "-target", "x86_64-windows-gnu", "-shared", "-o", OUT / "demo.dll", *obj.glob("*.o")])
+    shutil.rmtree(obj, ignore_errors=True)
+    return r
+
+
+def tests(a):
+    shots = ["--shots", "--out", OUT / "shots"] if a.shots else []
+    for p in (1, 2, 3, 4, 17, 18):
+        yield f"profile {p:#04x}", ["profiles", "--scenes", p, "--ms", 400, *shots]
+    for s in range(17):
+        yield f"scene {s}", ["demo", "--scenes", s, "--ms", 700, *shots]
+    for f in range(6):
+        yield f"fault {f}", ["faults", "--scenes", f]
+    for s in range(1, a.seeds + 1):
+        serial = (["--no-serial"], ["--toggle-serial"], [])[s % 3]
+        yield f"stress {s}", ["stress", "--seed", s, "--ms", 1200, *serial]
+    # The parts of the chip whose timing is estimated, pushed far past plausible.
+    margins = {
+        "cpu 2x slower": ["--slow", 100], "cpu 4x slower": ["--slow", 300], "flash +500 cycles": ["--flash-extra", 500],
+        "dreq 8x slower": ["--dreq", 40], "chain 8x slower": ["--chain", 30], "fifo flush on EN=0": ["--fifo-flush"],
+        "host 5x faster": ["--overhead", 20], "host 4x slower": ["--overhead", 400], "wire 20 ns": ["--wire", 20],
+        "SM_RESTART leaves OSR full": ["--osr-full"], "spi 40 MHz": ["--spi-mhz", 40], "read 20 MHz": ["--read-mhz", 20],
+    }
+    for i, (n, o) in enumerate(margins.items()):
+        yield f"margin: {n}", ["stress", "--seed", 7 + i, "--ms", 900, *o]
+
+
+def judge(name, code, text):
+    if code:
+        return False
+    if name.startswith(("profile", "scene")):
+        rows = re.findall(r"frames ok (\d+) bad (\d+) underruns (\d+) (LOCKED|NO SIGNAL)", text)
+        good = bool(rows) and all(int(ok) > 10 and bad == under == "0" and lock == "LOCKED" for ok, bad, under, lock in rows)
+        return good and "FAIL" not in text and "FAULT" not in text and "warn:" not in text
+    return "PASS" in text
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--demo", type=pathlib.Path, default=FW.parent / "PicoGPU_Demo")
+    ap.add_argument("--seeds", type=int, default=20)
+    ap.add_argument("--shots", action="store_true")
+    ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) - 4))
+    a = ap.parse_args()
+    OUT.mkdir(exist_ok=True)
+    t0 = time.time()
+    with cf.ThreadPoolExecutor(3) as ex:
+        for name, f in {"firmware": ex.submit(build_firmware), "simulator": ex.submit(build_sim), "demo": ex.submit(build_demo, a.demo)}.items():
+            code, text = f.result()
+            if code:
+                sys.exit(f"building the {name} failed:\n{text[-3000:]}")
+    print(f"built in {time.time() - t0:.0f} s")
+    failed = n = 0
+    slack = []
+    with cf.ThreadPoolExecutor(a.jobs) as ex:
+        jobs = {ex.submit(run, [EXE, *args], SIM): (name, args) for name, args in tests(a)}
+        for f in cf.as_completed(jobs):
+            (name, args), (code, text) = jobs[f], f.result()
+            n += 1
+            m = re.search(r"slack (\d+) ns", text)
+            if m and not name.startswith("margin"):
+                slack.append(int(m[1]))
+            if not judge(name, code, text):
+                failed += 1
+                print(f"FAIL {name}: {EXE.name} {' '.join(map(str, args))}\n{text[-900:]}")
+    print(f"{n - failed}/{n} passed in {time.time() - t0:.0f} s; smallest HSTX underrun slack {min(slack, default=0)} ns")
+    sys.exit(bool(failed))
+
+
+if __name__ == "__main__":
+    main()
