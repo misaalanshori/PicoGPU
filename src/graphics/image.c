@@ -193,13 +193,14 @@ typedef struct {
     bool     soft_edges;
 } image_t;
 
-// Working memory: rows of at most TARGET_MAX_WIDTH pixels
+// Working memory: rows of at most this many pixels. Wider ones are drawn in parts.
+#define ROW_PIXELS 640u
 #define MAX_COLUMNS 512  // of the image, for the fast way of smoothing
 typedef struct {
-    uint16_t color[TARGET_MAX_WIDTH];
-    uint8_t  alpha[TARGET_MAX_WIDTH];
-    uint16_t column[TARGET_MAX_WIDTH];
-    uint32_t across[TARGET_MAX_WIDTH];
+    uint16_t color[ROW_PIXELS];
+    uint8_t  alpha[ROW_PIXELS];
+    uint16_t column[ROW_PIXELS];
+    uint32_t across[ROW_PIXELS];
     uint32_t down[MAX_COLUMNS];
 } rows_t;
 _Static_assert(sizeof(rows_t) <= sizeof(g_draw_scratch), "g_draw_scratch is too small");
@@ -322,9 +323,8 @@ void handle_draw_image(const uint8_t *p, uint16_t len) {
     box_t b;
     if (opa == 0 || !clip_box(x, y, w, h, &b)) return;
     if (flags & IMAGE_NO_TEAR) display_rp2350_wait_beam(b.y0, b.y1);
-    // The working memory holds a part of a row on very wide screens
     for (const int end = b.x1; b.x0 < end; b.x0 = b.x1) {
-        b.x1 = end - b.x0 > (int)TARGET_MAX_WIDTH ? b.x0 + (int)TARGET_MAX_WIDTH : end;
+        b.x1 = end - b.x0 > (int)ROW_PIXELS ? b.x0 + (int)ROW_PIXELS : end;
         draw_columns(p, &m, b);
     }
 }

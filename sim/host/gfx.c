@@ -523,7 +523,7 @@ static void t_images(void) {
         gpu_upload_vram(150000 + parts[0], GPU_BLIT_RAW, data + parts[0], parts[1]);
         gpu_upload_vram(150000 + parts[0] + parts[1], GPU_BLIT_RAW, data + parts[0] + parts[1], parts[2]);
         // Onto the screen, or into VRAM
-        const int screen = rnd(0, 1), tw = screen ? W : rnd(1, 200), th = screen ? H : rnd(1, 100), tbpp = screen ? g_fb_bpp : rnd(1, 2) * 8;
+        const int screen = rnd(0, 1), tw = screen ? W : rnd(0, 3) ? rnd(1, 200) : rnd(600, 2048), th = screen ? H : rnd(1, tw > 200 ? 19 : 100), tbpp = screen ? g_fb_bpp : rnd(1, 2) * 8;
         const uint32_t target = 120000;
         noise();
         static uint8_t before[sizeof fb > 200000 ? sizeof fb : 200000];

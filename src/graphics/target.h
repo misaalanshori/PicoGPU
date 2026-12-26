@@ -8,8 +8,8 @@
 #include <stdint.h>
 #include "framebuffer.h"
 
-// Drawing code keeps one row in g_draw_scratch
-#define TARGET_MAX_WIDTH 640u
+// As wide as the widest screen
+#define TARGET_MAX_WIDTH 2560u
 
 typedef struct {
     uint32_t offset;  // in VRAM
