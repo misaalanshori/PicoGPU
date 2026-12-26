@@ -76,6 +76,8 @@ void hagl_hal_init(hagl_backend_t *backend)
     // Initialize HDMI output — rt variant
     hstx_di_queue_init();
     video_output_set_mode(&video_mode_480_p);
+    // main.c runs clk_hstx from pll_usb at 126 MHz: leave it there
+    video_output_set_hstx_source(VIDEO_OUTPUT_HSTX_SOURCE_PLL_USB, 126000000);
     video_output_init(640, 480);
 
     // Register scanline callback
