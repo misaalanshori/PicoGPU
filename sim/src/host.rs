@@ -20,6 +20,7 @@ pub struct HostApi {
     log: extern "C" fn(*mut c_void, *const u8, u32),
     attach_te: extern "C" fn(*mut c_void, Option<extern "C" fn()>),
     drive_cap: extern "C" fn(*mut c_void, i32, i32),
+    spend_ns: extern "C" fn(*mut c_void, u32),
 }
 
 /// SCK (low, high) phase in fs for a requested clock, as Arduino-ESP32 sets it
@@ -102,10 +103,12 @@ impl Host {
         self.rng % n.max(1)
     }
 
-    /// Spend ESP32 CPU time (ns nominal, scaled and jittered).
+    /// Spend ESP32 CPU time (ns on average, scaled and jittered). The figures in
+    /// this file were measured on an ESP32-S3 at 240 MHz with Arduino 2.0.17
+    /// (the demo's benchmark, [HOST] lines).
     pub fn spend(&mut self, ns: u64) {
         let mut d = ns * self.overhead_pct / 100;
-        if self.jitter { let j = self.rand(d / 4 + 1); d += j }
+        if self.jitter { let j = self.rand(d / 4 + 1); d = d - d / 8 + j }
         self.t += d * NS;
     }
 
@@ -186,13 +189,13 @@ impl Host {
     }
 
     pub fn dwrite(&mut self, pin: i32, v: bool) {
-        self.spend(120);
+        self.spend(260);
         if let Some(p) = map(pin) { self.pin(p, v) }
         self.catch_up();
     }
 
     pub fn dread(&mut self, pin: i32) -> bool {
-        self.spend(120);
+        self.spend(230);
         self.catch_up();
         if self.hang.is_some() { return false } // BUSY LOW: nothing to wait for any more
         let Some(p) = map(pin) else { return false };
@@ -212,12 +215,12 @@ impl Host {
             f => { let h = 1_000_000_000_000_000 / f as u64 / 2; (h, h) }
         };
         let w = self.sim.soc.p.wire_delay;
-        self.spend(900);
+        self.spend(if per_byte { 500 } else { 300 });
         let chunk = if per_byte { 1 } else { 64 };
         let mut i = 0;
         while i < len {
-            self.spend(if per_byte { 700 } else { 1100 });
             let n = chunk.min(len - i);
+            self.spend(if per_byte { 500 } else { 1140 + 17 * n as u64 });
             self.sim.soc.miso_bits.clear();
             self.sim.soc.miso_driven.clear();
             let mut t = self.t;
@@ -257,7 +260,7 @@ impl Host {
         }
         self.t = self.t.max(self.sim.now_fs);
         self.spi_bytes += len as u64;
-        self.spend(400);
+        self.spend(if per_byte { 400 } else { 180 });
         self.catch_up();
     }
 
@@ -317,7 +320,8 @@ impl Host {
     pub fn api(&mut self) -> HostApi {
         extern "C" fn dw(c: *mut c_void, p: i32, v: i32) { unsafe { (*(c as *mut Host)).dwrite(p, v != 0) } }
         extern "C" fn dr(c: *mut c_void, p: i32) -> i32 { unsafe { (*(c as *mut Host)).dread(p) as i32 } }
-        extern "C" fn du(c: *mut c_void, u: u32) { unsafe { (*(c as *mut Host)).delay_us(u as u64) } }
+        extern "C" fn du(c: *mut c_void, u: u32) { unsafe { let h = &mut *(c as *mut Host); h.spend(840); h.delay_us(u as u64) } }
+        extern "C" fn ns(c: *mut c_void, n: u32) { unsafe { (*(c as *mut Host)).spend(n as u64) } }
         extern "C" fn mi(c: *mut c_void) -> u64 { unsafe { let h = &mut *(c as *mut Host); h.spend(60); (h.t - h.t0) / FS_PER_US } }
         extern "C" fn sp(c: *mut c_void, tx: *const u8, rx: *mut u8, n: u32, hz: u32, pb: i32) {
             unsafe {
@@ -349,7 +353,7 @@ impl Host {
             // 16.5 ohm; the weaker ones are 20, 10 and 5 mA.
             unsafe { if let Some(s) = &mut (*(c as *mut Host)).si { s.set_host_drive([132.0, 66.0, 33.0, 16.5][cap as usize & 3]) } }
         }
-        HostApi { drive_cap: dc, ctx: self as *mut Host as *mut c_void, digital_write: dw, digital_read: dr, delay_us: du, micros: mi, spi: sp, log: lg, attach_te: at }
+        HostApi { drive_cap: dc, ctx: self as *mut Host as *mut c_void, digital_write: dw, digital_read: dr, delay_us: du, micros: mi, spi: sp, log: lg, attach_te: at, spend_ns: ns }
     }
 }
 

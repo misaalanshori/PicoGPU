@@ -21,6 +21,7 @@ struct HostApi {
     void (*log)(void *, const char *, uint32_t);
     void (*attach_te)(void *, void (*)(void));
     void (*drive_cap)(void *, int, int);
+    void (*spend_ns)(void *, uint32_t);
 };
 extern HostApi g_host;
 

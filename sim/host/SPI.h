@@ -11,8 +11,9 @@ struct SPIClass {
     uint32_t hz = 1000000;
     explicit SPIClass(int) {}
     void begin(int, int, int, int) {}
-    void beginTransaction(const SPISettings &s) { hz = s.hz; }
-    void endTransaction() {}
+    // The library locks, and programs the SPI unit anew each time
+    void beginTransaction(const SPISettings &s) { g_host.spend_ns(g_host.ctx, 9300 + (hz != s.hz) * 900); hz = s.hz; }
+    void endTransaction() { g_host.spend_ns(g_host.ctx, 500); }
     void transferBytes(const uint8_t *tx, uint8_t *rx, uint32_t n) { g_host.spi(g_host.ctx, tx, rx, n, hz, 0); }
     uint8_t transfer(uint8_t v) {
         uint8_t r = 0;
