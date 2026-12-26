@@ -34,7 +34,9 @@ void event_buffer_init(void) {
 
 void event_buffer_push(uint8_t type, uint32_t payload) {
     if (s_count >= EVENT_BUFFER_CAPACITY) {
-        // Buffer full: drop oldest entry, write OVERFLOW sentinel in its slot
+        // Buffer full (s_head == s_tail): the oldest entry is dropped and the
+        // sentinel takes its slot, becoming the newest entry. Both indices move
+        // so that they stay equal, which is what "full" means.
         gpu_event_t overflow = {
             .event_type   = EVT_BUFFER_OVERFLOW,
             .reserved     = 0,
@@ -42,9 +44,8 @@ void event_buffer_push(uint8_t type, uint32_t payload) {
             .payload      = 0,
         };
         s_buf[s_head] = overflow;
-        // Advance head (oldest is now the overflow sentinel we just wrote)
         s_head = (s_head + 1u) & (EVENT_BUFFER_CAPACITY - 1u);
-        // tail stays where it is (we consumed one slot and overwrote it)
+        s_tail = s_head;
         // count stays at capacity
         return;
     }
