@@ -13,6 +13,7 @@
 #include "feature_flags.h"
 
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -56,30 +57,77 @@ static inline void clip_rows(int *from, int *to) {
 static inline bool row_visible(int y)    { return y >= 0 && y < g_fb_height; }
 static inline bool column_visible(int x) { return x >= 0 && x < g_fb_width; }
 
-// A filled shape without dents is one run of pixels per row. The algorithms
-// below reach many rows several times, so they only widen the row's run here;
-// draw_shape() then writes every pixel once. (XOR would undo itself otherwise.)
+// A shape without dents is one run of pixels per row. The algorithms below reach
+// many rows several times, so they only widen the row's run here; drawing comes
+// afterwards and writes every pixel once. (XOR would undo itself otherwise.)
+// Runs are not cut down to the screen, and the rows just above and below it are
+// kept too: an outline must know where a shape really ends.
 #define MAX_ROWS 480  // tallest profile
-static struct { int16_t from, to; } *const s_run = (void *)g_draw_scratch;
-_Static_assert(MAX_ROWS * sizeof(*s_run) <= sizeof(g_draw_scratch), "a run for every row");
-static int s_shape_top, s_shape_bottom;
+typedef struct { int from, to; } run_t;
+typedef enum { OUTER, INNER } shape_t;  // a border is the outer shape without the inner one
+static run_t (*const s_run)[MAX_ROWS + 2] = (void *)g_draw_scratch;
+_Static_assert(2 * sizeof(*s_run) <= sizeof(g_draw_scratch), "a run for every row of both shapes");
+static struct { int top, bottom; } s_rows[2];
+static const run_t k_empty = { INT_MAX, INT_MIN };
 
-static void begin_shape(void) { s_shape_top = MAX_ROWS; s_shape_bottom = -1; }
+static void begin_shape(shape_t s) { s_rows[s].top = INT_MAX; s_rows[s].bottom = INT_MIN; }
 
-static void add_run(int x0, int x1, int y) {
-    if (!row_visible(y) || y >= MAX_ROWS || x0 > x1 || x1 < 0 || x0 >= g_fb_width) return;
-    x0 = imax(x0, 0);
-    x1 = imin(x1, g_fb_width - 1);
-    if (s_shape_bottom < s_shape_top) { s_shape_top = y; s_shape_bottom = y - 1; }
+static void add_run(shape_t s, int x0, int x1, int y) {
+    if (y < -1 || y > g_fb_height || g_fb_height > MAX_ROWS || x0 > x1) return;
+    int *top = &s_rows[s].top, *bottom = &s_rows[s].bottom;
+    if (*top > *bottom) { *top = y; *bottom = y - 1; }
     // Rows between the shape so far and this one start out empty
-    while (s_shape_top > y)    { s_shape_top--;    s_run[s_shape_top].from = INT16_MAX;    s_run[s_shape_top].to = -1; }
-    while (s_shape_bottom < y) { s_shape_bottom++; s_run[s_shape_bottom].from = INT16_MAX; s_run[s_shape_bottom].to = -1; }
-    s_run[y].from = (int16_t)imin(s_run[y].from, x0);
-    s_run[y].to   = (int16_t)imax(s_run[y].to, x1);
+    while (*top > y)    s_run[s][--*top + 1] = k_empty;
+    while (*bottom < y) s_run[s][++*bottom + 1] = k_empty;
+    run_t *r = &s_run[s][y + 1];
+    r->from = imin(r->from, x0);
+    r->to   = imax(r->to, x1);
 }
 
-static void draw_shape(uint16_t c) {
-    for (int y = s_shape_top; y <= s_shape_bottom; y++) effect_fill_hspan(s_run[y].from, s_run[y].to, (int16_t)y, c);
+static run_t run_of(shape_t s, int y) {
+    return y >= s_rows[s].top && y <= s_rows[s].bottom ? s_run[s][y + 1] : k_empty;
+}
+
+static void fill_shape(uint16_t c) {
+    for (int y = imax(s_rows[OUTER].top, 0); y <= imin(s_rows[OUTER].bottom, g_fb_height - 1); y++) {
+        const run_t r = run_of(OUTER, y);
+        effect_fill_hspan((int16_t)imax(r.from, 0), (int16_t)imin(r.to, g_fb_width - 1), (int16_t)y, c);
+    }
+}
+
+// Part of a circle around (cx, cy): from direction (x0, y0) counter-clockwise to
+// (x1, y1). y points up.
+typedef struct { int cx, cy, x0, y0, x1, y1; bool more_than_half; } sector_t;
+
+static bool in_sector(const sector_t *s, int x, int y) {
+    const int dx = x - s->cx, dy = s->cy - y;
+    const bool after_start = (int64_t)s->x0 * dy >= (int64_t)s->y0 * dx;
+    const bool before_end  = (int64_t)dx * s->y1 >= (int64_t)dy * s->x1;
+    return s->more_than_half ? after_start || before_end : after_start && before_end;
+}
+
+static void border_run(int x0, int x1, int y, const sector_t *sector, uint16_t c) {
+    x0 = imax(x0, 0);
+    x1 = imin(x1, g_fb_width - 1);
+    if (!sector) { effect_fill_hspan((int16_t)x0, (int16_t)x1, (int16_t)y, c); return; }
+    for (int x = x0; x <= x1; x++) if (in_sector(sector, x, y)) effect_write_pixel((int16_t)x, (int16_t)y, c);
+}
+
+// thin: the outer shape's pixels with a neighbour outside of it, no INNER needed
+static void draw_border(bool thin, const sector_t *sector, uint16_t c) {
+    for (int y = imax(s_rows[OUTER].top, 0); y <= imin(s_rows[OUTER].bottom, g_fb_height - 1); y++) {
+        const run_t out = run_of(OUTER, y);
+        run_t in = run_of(INNER, y);
+        if (thin) {
+            const run_t up = run_of(OUTER, y - 1), down = run_of(OUTER, y + 1);
+            in.from = imax(out.from + 1, imax(up.from, down.from));
+            in.to   = imin(out.to - 1, imin(up.to, down.to));
+        }
+        if (out.from > out.to) continue;
+        if (in.from > in.to) { border_run(out.from, out.to, y, sector, c); continue; }
+        border_run(out.from, in.from - 1, y, sector, c);
+        border_run(in.to + 1, out.to, y, sector, c);
+    }
 }
 
 static bool line_visible(int x0, int y0, int x1, int y1) {
@@ -209,33 +257,64 @@ static void prim_rect_filled(const uint8_t *p, uint16_t len) {
 }
 
 // =============================================================================
-// Midpoint circle helper (octant symmetry, used by circle, arc, rounded rect)
+// Round shapes, by the midpoint algorithm
 // =============================================================================
-// Runs of pixels between two ends in any order, cut down to the screen
-static void row_run(int x0, int x1, int y, uint16_t c) {
-    if (!row_visible(y)) return;
-    const int to = imin(imax(x0, x1), g_fb_width - 1);
-    for (int x = imax(imin(x0, x1), 0); x <= to; x++) effect_write_pixel((int16_t)x, (int16_t)y, c);
+static void circle_shape(shape_t s, int cx, int cy, int r) {
+    begin_shape(s);
+    if (r < 0) return;
+    int x = 0, y = r, f = 1 - r, ddFx = 0, ddFy = -2 * r;
+    add_run(s, cx, cx, cy + r);
+    add_run(s, cx, cx, cy - r);
+    add_run(s, cx - r, cx + r, cy);
+    while (x < y) {
+        if (f >= 0) { y--; ddFy += 2; f += ddFy; }
+        x++; ddFx += 2; f += ddFx + 1;
+        add_run(s, cx - x, cx + x, cy + y);
+        add_run(s, cx - x, cx + x, cy - y);
+        add_run(s, cx - y, cx + y, cy + x);
+        add_run(s, cx - y, cx + y, cy - x);
+    }
 }
 
-static void column_run(int x, int y0, int y1, uint16_t c) {
-    if (!column_visible(x)) return;
-    const int to = imin(imax(y0, y1), g_fb_height - 1);
-    for (int y = imax(imin(y0, y1), 0); y <= to; y++) effect_write_pixel((int16_t)x, (int16_t)y, c);
+// The terms grow with the third power of the radius, too much for 32 bits from
+// about 1000 pixels on.
+static void ellipse_shape(shape_t s, int cx, int cy, int rx, int ry) {
+    begin_shape(s);
+    if (rx <= 0 || ry <= 0) return;
+    int64_t rx2 = (int64_t)rx * rx, ry2 = (int64_t)ry * ry;
+    int64_t fx = 0, fy = rx2 * 2 * ry;
+    int32_t x = 0, y = ry;
+    int64_t p1 = ry2 - rx2*ry + (rx2+2)/4;
+    while (fx < fy) {
+        add_run(s, cx - x, cx + x, cy + y);
+        add_run(s, cx - x, cx + x, cy - y);
+        if (p1 < 0) { x++; fx += 2*ry2; p1 += fx + ry2; }
+        else        { x++; y--; fx += 2*ry2; fy -= 2*rx2; p1 += fx - fy + ry2; }
+    }
+    int64_t p2 = ry2*(2*x+1)*(2*x+1)/4 + rx2*(y-1)*(y-1) - rx2*ry2;
+    while (y >= 0) {
+        add_run(s, cx - x, cx + x, cy + y);
+        add_run(s, cx - x, cx + x, cy - y);
+        if (p2 > 0) { y--; fy -= 2*rx2; p2 += rx2 - fy; }
+        else        { y--; x++; fx += 2*ry2; fy -= 2*rx2; p2 += fx - fy + rx2; }
+    }
 }
 
-// x and y: position on the circle; the border extends bw pixels towards the
-// vertical (first four runs) or horizontal axis.
-static void circle_plot8(int cx, int cy, int x, int y, uint16_t c, uint8_t bw) {
-    const int in = x - bw + 1;  // inner end of the run
-    row_run(cx + x, cx + in, cy + y, c);
-    row_run(cx - x, cx - in, cy + y, c);
-    row_run(cx + x, cx + in, cy - y, c);
-    row_run(cx - x, cx - in, cy - y, c);
-    column_run(cx + y, cy + x, cy + in, c);
-    column_run(cx - y, cy + x, cy + in, c);
-    column_run(cx + y, cy - x, cy - in, c);
-    column_run(cx - y, cy - x, cy - in, c);
+static void rounded_rect_shape(shape_t s, int x, int y, int w, int h, int r) {
+    begin_shape(s);
+    if (w <= 0 || h <= 0) return;
+    r = imax(imin(r, imin(w, h) / 2), 0);
+    for (int row = imax(y + r, -1); row < imin(y + h - r, g_fb_height + 1); row++) add_run(s, x, x + w - 1, row);
+    int px = r, py = 0, err = 1 - r;
+    while (px >= py) {
+        add_run(s, x + r - px, x + w - 1 - r + px, y + r - py);
+        add_run(s, x + r - py, x + w - 1 - r + py, y + r - px);
+        add_run(s, x + r - px, x + w - 1 - r + px, y + h - 1 - r + py);
+        add_run(s, x + r - py, x + w - 1 - r + py, y + h - 1 - r + px);
+        py++;
+        if (err < 0) { err += 2 * py + 1; }
+        else { px--; err += 2 * (py - px) + 1; }
+    }
 }
 
 // =============================================================================
@@ -243,78 +322,15 @@ static void circle_plot8(int cx, int cy, int x, int y, uint16_t c, uint8_t bw) {
 // Payload 0x06: sub_op(1), x(2), y(2), w(2), h(2), radius(1), border_width(1), color(2)
 // Payload 0x07: sub_op(1), x(2), y(2), w(2), h(2), radius(1), color(2)
 // =============================================================================
-static void draw_rounded_rect(int16_t x, int16_t y, int16_t w, int16_t h,
-                               int16_t r, uint8_t bw, bool filled, uint16_t c) {
-    if (r < 0) r = 0;
-    if (r > w / 2) r = w / 2;
-    if (r > h / 2) r = h / 2;
-
-    if (filled) {
-        begin_shape();
-        int from = y + r, to = y + h - r;
-        clip_rows(&from, &to);
-        for (int row = from; row < to; row++) add_run(x, x + w - 1, row);
-        // Rounded corners
-        int16_t px = r, py = 0;
-        int16_t err2 = 1 - r;
-        while (px >= py) {
-            add_run(x + r - px, x + w - 1 - r + px, y + r - py);
-            add_run(x + r - py, x + w - 1 - r + py, y + r - px);
-            add_run(x + r - px, x + w - 1 - r + px, y + h - 1 - r + py);
-            add_run(x + r - py, x + w - 1 - r + py, y + h - 1 - r + px);
-            py++;
-            if (err2 < 0) { err2 += 2 * py + 1; }
-            else { px--; err2 += 2 * (py - px) + 1; }
-        }
-        draw_shape(c);
-    } else {
-        // Top and bottom straight edges
-        for (uint8_t i = 0; i < bw; i++) {
-            effect_fill_hspan(x + r, x + w - 1 - r, y + i, c);
-            effect_fill_hspan(x + r, x + w - 1 - r, y + h - 1 - i, c);
-        }
-        // Left and right straight edges
-        int from = y + r, to = y + h - r;
-        clip_rows(&from, &to);
-        for (int row = from; row < to; row++) {
-            for (uint8_t i = 0; i < bw; i++) {
-                effect_write_pixel(x + i,             row, c);
-                effect_write_pixel(x + w - 1 - i, row, c);
-            }
-        }
-        // Corners via midpoint circle arc
-        int16_t cx_tl = x + r,         cy_tl = y + r;
-        int16_t cx_tr = x + w - 1 - r, cy_tr = y + r;
-        int16_t cx_bl = x + r,         cy_bl = y + h - 1 - r;
-        int16_t cx_br = x + w - 1 - r, cy_br = y + h - 1 - r;
-        int16_t f = 1 - r, ddFx = 0, ddFy = -2 * r, px2 = 0, py2 = r;
-        effect_write_pixel(cx_tl, cy_tl - r, c); effect_write_pixel(cx_tr, cy_tr - r, c);
-        effect_write_pixel(cx_bl, cy_bl + r, c); effect_write_pixel(cx_br, cy_br + r, c);
-        effect_write_pixel(cx_tl - r, cy_tl, c); effect_write_pixel(cx_tr + r, cy_tr, c);
-        effect_write_pixel(cx_bl - r, cy_bl, c); effect_write_pixel(cx_br + r, cy_br, c);
-        while (px2 < py2) {
-            if (f >= 0) { py2--; ddFy += 2; f += ddFy; }
-            px2++; ddFx += 2; f += ddFx + 1;
-            for (uint8_t i = 0; i < bw; i++) {
-                effect_write_pixel(cx_tr + px2 - i, cy_tr - py2, c);
-                effect_write_pixel(cx_tr + py2 - i, cy_tr - px2, c);
-                effect_write_pixel(cx_tl - px2 + i, cy_tl - py2, c);
-                effect_write_pixel(cx_tl - py2 + i, cy_tl - px2, c);
-                effect_write_pixel(cx_br + px2 - i, cy_br + py2, c);
-                effect_write_pixel(cx_br + py2 - i, cy_br + px2, c);
-                effect_write_pixel(cx_bl - px2 + i, cy_bl + py2, c);
-                effect_write_pixel(cx_bl - py2 + i, cy_bl + px2, c);
-            }
-        }
-    }
-}
-
 static void prim_rect_rounded(const uint8_t *p, uint16_t len) {
     if (len < 13) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
     int16_t x = rd16s(p+1), y = rd16s(p+3), w = rd16s(p+5), h = rd16s(p+7);
     uint8_t  r = p[9], bw = p[10];
     uint16_t c = read_color(p + 11);
-    draw_rounded_rect(x, y, w, h, r, bw, false, c);
+    if (bw == 0) bw = 1;
+    rounded_rect_shape(OUTER, x, y, w, h, r);
+    rounded_rect_shape(INNER, x + bw, y + bw, w - 2 * bw, h - 2 * bw, r - bw);
+    draw_border(bw == 1, NULL, c);
 }
 
 static void prim_rect_rounded_filled(const uint8_t *p, uint16_t len) {
@@ -322,7 +338,8 @@ static void prim_rect_rounded_filled(const uint8_t *p, uint16_t len) {
     int16_t x = rd16s(p+1), y = rd16s(p+3), w = rd16s(p+5), h = rd16s(p+7);
     uint8_t  r = p[9];
     uint16_t c = read_color(p + 10);
-    draw_rounded_rect(x, y, w, h, r, 1, true, c);
+    rounded_rect_shape(OUTER, x, y, w, h, r);
+    fill_shape(c);
 }
 
 // =============================================================================
@@ -336,15 +353,9 @@ static void prim_circle(const uint8_t *p, uint16_t len) {
     uint16_t c  = read_color(p + 8);
     if (bw == 0) bw = 1;
 
-    int16_t x = 0, y = r, f = 1 - r, ddFx = 0, ddFy = -2 * r;
-    circle_plot8(cx, cy, x, y, c, bw);
-    effect_write_pixel(cx, cy + r, c); effect_write_pixel(cx, cy - r, c);
-    effect_write_pixel(cx + r, cy, c); effect_write_pixel(cx - r, cy, c);
-    while (x < y) {
-        if (f >= 0) { y--; ddFy += 2; f += ddFy; }
-        x++; ddFx += 2; f += ddFx + 1;
-        circle_plot8(cx, cy, x, y, c, bw);
-    }
+    circle_shape(OUTER, cx, cy, r);
+    circle_shape(INNER, cx, cy, r - bw);
+    draw_border(bw == 1, NULL, c);
 }
 
 // =============================================================================
@@ -356,18 +367,8 @@ static void prim_circle_filled(const uint8_t *p, uint16_t len) {
     int16_t  cx = rd16s(p+1), cy = rd16s(p+3), r = rd16s(p+5);
     uint16_t c  = read_color(p + 7);
 
-    int16_t x = 0, y = r, f = 1 - r, ddFx = 0, ddFy = -2 * r;
-    begin_shape();
-    add_run(cx - r, cx + r, cy);
-    while (x < y) {
-        if (f >= 0) { y--; ddFy += 2; f += ddFy; }
-        x++; ddFx += 2; f += ddFx + 1;
-        add_run(cx - x, cx + x, cy + y);
-        add_run(cx - x, cx + x, cy - y);
-        add_run(cx - y, cx + y, cy + x);
-        add_run(cx - y, cx + y, cy - x);
-    }
-    draw_shape(c);
+    circle_shape(OUTER, cx, cy, r);
+    fill_shape(c);
 }
 
 // =============================================================================
@@ -381,33 +382,9 @@ static void prim_ellipse(const uint8_t *p, uint16_t len) {
     uint8_t  bw = p[9];
     uint16_t c  = read_color(p + 10);
     if (bw == 0) bw = 1;
-    if (rx <= 0 || ry <= 0) return;
-
-    // Midpoint ellipse algorithm. The terms grow with the third power of the
-    // radius, too much for 32 bits from about 1000 pixels on.
-    int64_t rx2 = (int64_t)rx * rx, ry2 = (int64_t)ry * ry;
-    int64_t fx = 0, fy = rx2 * 2 * ry;
-    int32_t x = 0, y = ry;
-    int64_t p1 = ry2 - rx2 * ry + (rx2 + 2) / 4;
-    while (fx < fy) {
-        const int in = x - bw + 1;
-        row_run(cx + x, cx + in, cy + y, c);
-        row_run(cx - x, cx - in, cy + y, c);
-        row_run(cx + x, cx + in, cy - y, c);
-        row_run(cx - x, cx - in, cy - y, c);
-        if (p1 < 0) { x++; fx += 2 * ry2; p1 += fx + ry2; }
-        else        { x++; y--; fx += 2*ry2; fy -= 2*rx2; p1 += fx - fy + ry2; }
-    }
-    int64_t p2 = ry2 * (2*x+1)*(2*x+1)/4 + rx2*(y-1)*(y-1) - rx2*ry2;
-    while (y >= 0) {
-        const int in = y - bw + 1;
-        column_run(cx + x, cy + y, cy + in, c);
-        column_run(cx - x, cy + y, cy + in, c);
-        column_run(cx + x, cy - y, cy - in, c);
-        column_run(cx - x, cy - y, cy - in, c);
-        if (p2 > 0) { y--; fy -= 2*rx2; p2 += rx2 - fy; }
-        else        { y--; x++; fx += 2*ry2; fy -= 2*rx2; p2 += fx - fy + rx2; }
-    }
+    ellipse_shape(OUTER, cx, cy, rx, ry);
+    ellipse_shape(INNER, cx, cy, rx - bw, ry - bw);
+    draw_border(bw == 1, NULL, c);
 }
 
 // =============================================================================
@@ -419,27 +396,8 @@ static void prim_ellipse_filled(const uint8_t *p, uint16_t len) {
     int16_t  cx = rd16s(p+1), cy = rd16s(p+3);
     int16_t  rx = rd16s(p+5), ry = rd16s(p+7);
     uint16_t c  = read_color(p + 9);
-    if (rx <= 0 || ry <= 0) return;
-
-    begin_shape();
-    int64_t rx2 = (int64_t)rx * rx, ry2 = (int64_t)ry * ry;
-    int64_t fx = 0, fy = rx2 * 2 * ry;
-    int32_t x = 0, y = ry;
-    int64_t p1 = ry2 - rx2*ry + (rx2+2)/4;
-    while (fx < fy) {
-        add_run(cx - x, cx + x, cy + y);
-        add_run(cx - x, cx + x, cy - y);
-        if (p1 < 0) { x++; fx += 2*ry2; p1 += fx + ry2; }
-        else        { x++; y--; fx += 2*ry2; fy -= 2*rx2; p1 += fx - fy + ry2; }
-    }
-    int64_t p2 = ry2*(2*x+1)*(2*x+1)/4 + rx2*(y-1)*(y-1) - rx2*ry2;
-    while (y >= 0) {
-        add_run(cx - x, cx + x, cy + y);
-        add_run(cx - x, cx + x, cy - y);
-        if (p2 > 0) { y--; fy -= 2*rx2; p2 += rx2 - fy; }
-        else        { y--; x++; fx += 2*ry2; fy -= 2*rx2; p2 += fx - fy + rx2; }
-    }
-    draw_shape(c);
+    ellipse_shape(OUTER, cx, cy, rx, ry);
+    fill_shape(c);
 }
 
 // =============================================================================
@@ -472,19 +430,13 @@ static void prim_arc(const uint8_t *p, uint16_t len) {
     uint16_t c     = read_color(p + 12);
     if (bw == 0) bw = 1;
 
-    // Walk degrees around the arc
     int span = end - start;
     if (span < 0) span += 360;
     if (span == 0 || span > 360) span = 360;
-    for (int deg = 0; deg <= span; deg++) {
-        int16_t a = (int16_t)(start % 360 + deg);
-        for (uint8_t i = 0; i < bw; i++) {
-            int16_t ri = r - i;
-            int16_t px = cx + (int16_t)((int32_t)ri * icos(a) / 1000);
-            int16_t py = cy - (int16_t)((int32_t)ri * isin(a) / 1000);
-            effect_write_pixel(px, py, c);
-        }
-    }
+    const sector_t sector = { cx, cy, icos(start), isin(start), icos(start + span), isin(start + span), span > 180 };
+    circle_shape(OUTER, cx, cy, r);
+    circle_shape(INNER, cx, cy, r - bw);
+    draw_border(bw == 1, span == 360 ? NULL : &sector, c);
 }
 
 // =============================================================================
@@ -533,13 +485,13 @@ static void prim_triangle_filled(const uint8_t *p, uint16_t len) {
     int64_t dx12 = (y2 - y1 != 0) ? (int64_t)(x2 - x1) * 0x10000 / (y2 - y1) : 0;
     const int64_t left0 = (int64_t)x0 * 0x10000, left1 = (int64_t)x1 * 0x10000;
 
-    begin_shape();
+    begin_shape(OUTER);
     // Upper half: y0 -> y1
     int from = y0, to = y1 + 1;
     clip_rows(&from, &to);
     for (int y = from; y < to; y++) {
         const int lx = (int)((left0 + dx01 * (y - y0)) >> 16), rx = (int)((left0 + dx02 * (y - y0)) >> 16);
-        add_run(imin(lx, rx), imax(lx, rx), y);
+        add_run(OUTER, imin(lx, rx), imax(lx, rx), y);
     }
     // Lower half: y1 -> y2. Row y1 belongs to both, so the long edge is one
     // step further here.
@@ -548,9 +500,9 @@ static void prim_triangle_filled(const uint8_t *p, uint16_t len) {
     clip_rows(&from, &to);
     for (int y = from; y < to; y++) {
         const int lx = (int)((left1 + dx12 * (y - y1)) >> 16), rx = (int)((left0 + dx02 * (y - y0 + 1)) >> 16);
-        add_run(imin(lx, rx), imax(lx, rx), y);
+        add_run(OUTER, imin(lx, rx), imax(lx, rx), y);
     }
-    draw_shape(c);
+    fill_shape(c);
 }
 
 // =============================================================================
