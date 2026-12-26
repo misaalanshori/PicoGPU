@@ -74,7 +74,8 @@ static uint            s_ch_ctrl;
 static uint            s_ch_data;
 static dvi_vblank_cb_t s_vblank_cb;
 static dvi_config_t    s_cfg;
-static uint32_t        s_blank_blocks;
+static uint32_t        s_first_active;  // index of the first active line's blocks
+static uint32_t        s_block_count;
 static volatile bool   s_running;
 
 static uint32_t ctrl_word(enum dma_channel_transfer_size size, uint dreq, uint chain_to, bool irq) {
@@ -90,7 +91,7 @@ static uint32_t ctrl_word(enum dma_channel_transfer_size size, uint dreq, uint c
 }
 
 void __not_in_flash_func(dvi_scanout_set_framebuffer)(const uint8_t *fb) {
-    dma_block_t   *b      = &s_blocks[s_blank_blocks + 1u];  // first pixel block
+    dma_block_t   *b      = &s_blocks[s_first_active + 1u];  // first pixel block
     const uint32_t stride = s_cfg.fb_stride;
     const uint32_t repeat = s_cfg.scale_y;
     for (uint32_t row = s_cfg.fb_height; row != 0; --row) {
@@ -136,24 +137,33 @@ static void build_frame(const dvi_config_t *cfg, const uint8_t *fb) {
     volatile void *fifo = &hstx_fifo_hw->fifo;
     dma_block_t   *b    = s_blocks;
 
+    // The list starts with the second blanking line and ends with the first, so
+    // that it wraps behind a blanking line. Wrapping takes four channel starts
+    // in a row. Behind a line of pixels the FIFO holds barely 200 ns of picture
+    // at that point; six words of blanking last a whole line.
+
     const uint32_t blank      = (uint32_t)m->v_total_lines - m->v_active_lines;
     const uint32_t vsync_from = m->v_front_porch;
     const uint32_t vsync_to   = vsync_from + m->v_sync_width;
+    dma_block_t first_blank = { 0 };
     for (uint32_t l = 0; l < blank; ++l) {
         const uint32_t *line = l == vsync_from ? s_line_vsync_on
                              : l == vsync_to   ? s_line_vsync_off
                              : l > vsync_from && l < vsync_to ? s_line_vsync : s_line_blank;
-        *b++ = (dma_block_t){
+        const dma_block_t block = {
             .read_addr  = line,
             .write_addr = fifo,
             .count      = BLANK_WORDS,
             .ctrl       = (l == 0 || l == blank - 1u) ? cmd_irq : cmd,
         };
+        if (l == 0) first_blank = block; else *b++ = block;
     }
+    s_first_active = (uint32_t)(b - s_blocks);
     for (uint32_t l = 0; l < m->v_active_lines; ++l) {
         *b++ = (dma_block_t){ s_line_active, fifo, ACTIVE_WORDS, cmd };
         *b++ = (dma_block_t){ fb, fifo, px_count, px };
     }
+    *b++ = first_blank;
     // Loop: restart the control channel. Chaining to itself means "no chain".
     *b++ = (dma_block_t){
         .read_addr  = &s_next_frame,
@@ -162,7 +172,7 @@ static void build_frame(const dvi_config_t *cfg, const uint8_t *fb) {
         .ctrl       = ctrl_word(DMA_SIZE_32, DREQ_FORCE, s_ch_data, false),
     };
 
-    s_blank_blocks = blank;
+    s_block_count = (uint32_t)(b - s_blocks);
     dvi_scanout_set_framebuffer(fb);
 }
 
@@ -172,7 +182,9 @@ static void build_frame(const dvi_config_t *cfg, const uint8_t *fb) {
 static void __not_in_flash_func(dvi_irq_handler)(void) {
     dma_hw->ints0 = 1u << s_ch_data;
     const uint32_t next = (dma_hw->ch[s_ch_ctrl].read_addr - (uint32_t)s_blocks) / sizeof(dma_block_t);
-    if (s_vblank_cb) s_vblank_cb(next < s_blank_blocks / 2u);
+    // First blanking line: at the end of the list, or already around it.
+    // Last blanking line: shortly before the first active line.
+    if (s_vblank_cb) s_vblank_cb(next < s_first_active / 2u || next > s_block_count / 2u);
 }
 
 void dvi_scanout_install_irq(dvi_vblank_cb_t cb) {
