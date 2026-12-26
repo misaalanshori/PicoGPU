@@ -72,7 +72,29 @@ pub struct Cpu {
     pub tpos: usize,
     pub idle_cycles: u64,
     pub sleep_from: u64,
-    pub sp_min: u32,
+    pub sp_min: u32, // main stack
+    /// Process stack, used by scripts: limit register and least room left.
+    pub psplim: u32,
+    pub psp_room: u32,
+    /// PendSV and SysTick.
+    pend_sv: bool,
+    pend_st: bool,
+    shpr3: u32,
+    syst_csr: u32,
+    syst_rvr: u32,
+    syst_next: u64,
+    pub sys_count: [u64; 2],
+    /// CONTROL.nPRIV and the MPU (Armv8-M, 8 regions).
+    npriv: bool,
+    mpu_ctrl: u32,
+    mpu_rnr: u32,
+    mpu: [(u32, u32); 8], // RBAR, RLAR
+    /// Synchronous exception raised by the current instruction (number, address).
+    trap: Option<(u32, u32)>,
+    pub faults: u64, // handled script faults
+    pub fault_log: Vec<String>,
+    /// Cycles and flash wait cycles per 16 bytes of code, when profiling.
+    pub prof: Option<std::collections::HashMap<u32, (u64, u64)>>,
 }
 
 #[inline(always)]
@@ -115,6 +137,8 @@ impl Cpu {
             sleeping: false, halted: true, t: NEVER, tm: Timing::default(), frac: 0, last_line: !0,
             sysregs: Default::default(), instrs: 0, irq_count: [0; 64], isr_cyc: [0; 64], isr_max: [0; 64], isr_t0: vec![], fault: None, cyccnt_base: 0,
             trace: [0; 64], tpos: 0, idle_cycles: 0, sleep_from: 0, sp_min: !0,
+            psplim: 0, psp_room: !0, pend_sv: false, pend_st: false, shpr3: 0, syst_csr: 0, syst_rvr: 0, syst_next: NEVER, sys_count: [0; 2],
+            npriv: false, mpu_ctrl: 0, mpu_rnr: 0, mpu: [(0, 0); 8], trap: None, faults: 0, fault_log: vec![], prof: None,
         }
     }
 
@@ -178,22 +202,28 @@ impl Cpu {
         ((lines | self.nvic_pend) & self.nvic_en & !self.nvic_active) != 0
     }
 
-    fn pick_irq(&self, lines: u64) -> Option<u32> {
+    /// Exception number to take now, if any. Lowest priority value first, then
+    /// lowest number.
+    fn pick(&self, lines: u64) -> Option<u32> {
         let mut p = (lines | self.nvic_pend) & self.nvic_en & !self.nvic_active;
         let cur = self.cur_prio();
         let mut best: Option<(u8, u32)> = None;
+        for (pend, exc, shift) in [(self.pend_sv, 14, 16), (self.pend_st, 15, 24)] {
+            let pr = (self.shpr3 >> shift) as u8;
+            if pend && (pr as i32) < cur && best.map_or(true, |b| pr < b.0) { best = Some((pr, exc)) }
+        }
         while p != 0 {
             let i = p.trailing_zeros();
             p &= p - 1;
             let pr = self.prio[i as usize];
             if (pr as i32) < cur && best.map_or(true, |b| pr < b.0) {
-                best = Some((pr, i));
+                best = Some((pr, 16 + i));
             }
         }
         best.map(|b| b.1)
     }
 
-    fn enter_irq(&mut self, soc: &mut Soc, irq: u32) {
+    fn enter(&mut self, soc: &mut Soc, exc: u32) {
         let fp = self.fpca;
         let frame = if fp { 26 } else { 8 };
         let mut sp = self.r[13] - frame * 4;
@@ -213,6 +243,7 @@ impl Cpu {
             soc.ram_poke32(sp + 96, self.fpscr);
         }
         let thread = self.active_stack.is_empty();
+        if self.control_spsel && thread { self.check_psp(soc, sp) }
         let mut lr = 0xffff_ffe1u32 | (!fp as u32) << 4 | (thread as u32) << 3;
         if self.control_spsel && thread {
             lr |= 4;
@@ -223,14 +254,24 @@ impl Cpu {
         self.r[14] = lr;
         self.fpca = false;
         self.it = 0;
-        self.ipsr = 16 + irq;
-        self.nvic_pend &= !(1u64 << irq);
-        self.nvic_active |= 1u64 << irq;
-        self.active_stack.push((16 + irq, self.prio[irq as usize]));
-        let (vec, lat) = soc.read(self.id, self.vtor + (16 + irq) * 4, SZ_W, self.t);
+        self.ipsr = exc;
+        let prio = match exc {
+            4..=7 => { self.faults += 1; 0 }
+            11 => 0,
+            14 => { self.pend_sv = false; self.sys_count[0] += 1; (self.shpr3 >> 16) as u8 }
+            15 => { self.pend_st = false; self.sys_count[1] += 1; (self.shpr3 >> 24) as u8 }
+            _ => {
+                let irq = (exc - 16) as usize;
+                self.nvic_pend &= !(1u64 << irq);
+                self.nvic_active |= 1u64 << irq;
+                self.irq_count[irq] += 1;
+                self.prio[irq]
+            }
+        };
+        self.active_stack.push((exc, prio));
+        let (vec, lat) = soc.read(self.id, self.vtor + exc * 4, SZ_W, self.t);
         self.r[15] = vec & !1;
         self.last_line = !0;
-        self.irq_count[irq as usize] += 1;
         self.isr_t0.push(self.t);
         self.t += (self.tm.irq_entry + lat) as u64;
         self.event = true;
@@ -239,10 +280,10 @@ impl Cpu {
 
     fn exc_return(&mut self, soc: &mut Soc, lr: u32) {
         let (exc, _) = self.active_stack.pop().expect("exception return with no active exception");
+        let d = self.t - self.isr_t0.pop().unwrap_or(self.t);
         if exc >= 16 {
             let i = (exc - 16) as usize;
             self.nvic_active &= !(1u64 << i);
-            let d = self.t - self.isr_t0.pop().unwrap_or(self.t);
             self.isr_cyc[i] += d;
             self.isr_max[i] = self.isr_max[i].max(d);
         }
@@ -278,18 +319,69 @@ impl Cpu {
         soc.excl[self.id] = None;
     }
 
+    /// Permission check. what: 0 = read, 1 = write, 2 = execute.
+    #[inline(always)]
+    fn allowed(&mut self, soc: &Soc, a: u32, what: u8) -> bool {
+        let user = self.npriv && self.ipsr == 0;
+        if self.mpu_ctrl & 1 == 0 {
+            if user { self.die(soc, format!("unprivileged code runs without memory protection (access to {:#010x})", a)) }
+            return true;
+        }
+        self.check_mpu(soc, a, what, user)
+    }
+
+    fn check_mpu(&mut self, soc: &Soc, a: u32, what: u8, user: bool) -> bool {
+        let mut hit = None;
+        for (rbar, rlar) in self.mpu {
+            if rlar & 1 != 0 && a >= rbar & !31 && a <= rlar | 31 {
+                if hit.is_some() { self.die(soc, format!("overlapping MPU regions at {:#010x}", a)); return true }
+                hit = Some(rbar);
+            }
+        }
+        let ok = match hit {
+            None => !user && self.mpu_ctrl & 4 != 0,
+            Some(b) => match (b >> 1 & 3, what) {
+                (_, 2) => b & 1 == 0 && (!user || b >> 1 & 1 != 0),
+                (0, _) => !user,
+                (1, _) => true,
+                (2, 0) => !user,
+                (3, 0) => true,
+                _ => false,
+            },
+        };
+        if !ok && self.trap.is_none() { self.trap = Some((4, a)) }
+        ok
+    }
+
+    /// Scripts have a stack limit; crossing it is a fault on the real chip.
+    #[inline(always)]
+    fn check_psp(&mut self, soc: &Soc, sp: u32) {
+        let room = sp.wrapping_sub(self.psplim);
+        if sp < self.psplim { self.die(soc, format!("script stack overflow: sp {:#x}, limit {:#x}", sp, self.psplim)) }
+        else if self.psplim != 0 && room < self.psp_room { self.psp_room = room }
+    }
+
     fn ppb_read(&mut self, a: u32, lines: u64) -> u32 {
         let half = |v: u64, i: u32| (v >> ((i & 1) * 32)) as u32;
         match a & 0xffff {
             0x1004 => (self.t - self.cyccnt_base) as u32,
             0xe004 => 1,
+            0xe010 => self.syst_csr,
+            0xe014 => self.syst_rvr,
+            0xe018 => if self.syst_next == NEVER { 0 } else { self.syst_next.saturating_sub(self.t) as u32 },
             0xe100..=0xe104 | 0xe180..=0xe184 => half(self.nvic_en, (a & 7) >> 2),
             0xe200..=0xe204 | 0xe280..=0xe284 => half(self.nvic_pend | lines, (a & 7) >> 2),
             0xe300..=0xe304 => half(self.nvic_active, (a & 7) >> 2),
             0xe400..=0xe43c => { let i = (a & 0x3f) as usize; u32::from_le_bytes(self.prio[i..i + 4].try_into().unwrap()) }
             0xed00 => 0x411f_d210,
-            0xed04 => self.ipsr,
+            0xed04 => self.ipsr | (self.pend_sv as u32) << 28 | (self.pend_st as u32) << 26,
             0xed08 => self.vtor,
+            0xed20 => self.shpr3,
+            0xed90 => 8 << 8,
+            0xed94 => self.mpu_ctrl,
+            0xed98 => self.mpu_rnr,
+            0xed9c => self.mpu[self.mpu_rnr as usize].0,
+            0xeda0 => self.mpu[self.mpu_rnr as usize].1,
             _ => *self.sysregs.get(&a).unwrap_or(&0),
         }
     }
@@ -309,7 +401,29 @@ impl Cpu {
                 if sz == SZ_W { self.prio[k & !3..(k & !3) + 4].copy_from_slice(&(v & 0xf0f0_f0f0).to_le_bytes()) }
                 else { self.prio[k] = v as u8 & 0xf0 }
             }
+            0xe010 => {
+                if v & 1 != 0 && self.syst_csr & 1 == 0 { self.syst_next = self.t + self.syst_rvr as u64 + 1 }
+                if v & 1 == 0 { self.syst_next = NEVER }
+                self.syst_csr = v & 7;
+            }
+            0xe014 => self.syst_rvr = v & 0xff_ffff,
+            0xe018 => if self.syst_next != NEVER { self.syst_next = self.t + self.syst_rvr as u64 + 1 },
+            0xed04 => {
+                if v >> 28 & 1 != 0 { self.pend_sv = true }
+                if v >> 27 & 1 != 0 { self.pend_sv = false }
+                if v >> 26 & 1 != 0 { self.pend_st = true }
+                if v >> 25 & 1 != 0 { self.pend_st = false }
+            }
             0xed08 => self.vtor = v,
+            0xed94 => self.mpu_ctrl = v & 7,
+            0xed98 => self.mpu_rnr = v & 7,
+            0xed9c => self.mpu[self.mpu_rnr as usize].0 = v,
+            0xeda0 => self.mpu[self.mpu_rnr as usize].1 = v & !16,
+            0xed20..=0xed23 => {
+                let sh = (a & 3) * 8;
+                let m = if sz == SZ_W { !0 } else { 0xffu32 << sh };
+                self.shpr3 = (self.shpr3 & !m | v << sh & m) & 0xf0f0_00f0;
+            }
             _ => { self.sysregs.insert(a & !3, v); }
         }
     }
@@ -355,9 +469,13 @@ impl Cpu {
     #[inline]
     pub fn step(&mut self, soc: &mut Soc) {
         let lines = soc.irq_lines[self.id];
-        if self.irq_candidate(lines) {
-            if let Some(i) = self.pick_irq(lines) {
-                self.enter_irq(soc, i);
+        if self.t >= self.syst_next {
+            self.syst_next += self.syst_rvr as u64 + 1;
+            if self.syst_csr & 2 != 0 { self.pend_st = true }
+        }
+        if self.irq_candidate(lines) || self.pend_sv || self.pend_st {
+            if let Some(e) = self.pick(lines) {
+                self.enter(soc, e);
                 return;
             }
         }
@@ -367,6 +485,7 @@ impl Cpu {
             return;
         }
         let mut cy = 1u32;
+        if self.npriv && self.ipsr == 0 && !self.allowed(soc, pc, 2) { return self.take_trap(soc, pc) }
         // Instruction fetch. Flash is fetched through the XIP cache in 8-byte lines.
         let line = pc >> 3;
         if line != self.last_line {
@@ -391,7 +510,8 @@ impl Cpu {
         self.tpos = (self.tpos + 1) & 63;
         self.instrs += 1;
         self.r[15] = pc + o.len as u32;
-        if self.r[13] < self.sp_min { self.sp_min = self.r[13] }
+        if self.control_spsel { self.check_psp(soc, self.r[13]) }
+        else if self.r[13] < self.sp_min { self.sp_min = self.r[13] }
         let in_it = self.it & 15 != 0;
         if in_it {
             let c = self.it >> 4;
@@ -401,8 +521,31 @@ impl Cpu {
                 return;
             }
         }
+        let fetch = cy - 1;
+        let fp = self.fpca;
         self.exec(soc, &o, pc, in_it, &mut cy);
+        if self.fpca && !fp && self.sysregs.get(&0xe000_ed88).copied().unwrap_or(0) >> 20 & 3 != 3 {
+            self.die(soc, "FPU used but not enabled on this core".into());
+        }
+        if let Some(p) = &mut self.prof { let e = p.entry(pc & !15).or_default(); e.0 += cy as u64; e.1 += fetch as u64 }
         self.finish(cy);
+        if self.trap.is_some() { self.take_trap(soc, pc) }
+    }
+
+    /// Enter the handler for a fault or SVC raised by the instruction at pc.
+    #[cold]
+    fn take_trap(&mut self, soc: &mut Soc, pc: u32) {
+        let (exc, addr) = self.trap.take().unwrap();
+        if exc != 11 {
+            let enabled = self.sysregs.get(&0xe000_ed24).copied().unwrap_or(0) >> 16 & 7 == 7;
+            if !self.npriv || self.ipsr != 0 || !enabled {
+                self.r[15] = pc;
+                return self.die(soc, format!("memory protection fault at {:#010x} in firmware code", addr));
+            }
+            self.r[15] = pc;
+            if self.fault_log.len() < 20 { self.fault_log.push(format!("core{} {} accessed {:#010x}", self.id, soc.sym(pc), addr)) }
+        }
+        self.enter(soc, exc);
     }
 
     #[inline(always)]
@@ -420,6 +563,7 @@ impl Cpu {
 
     #[inline(always)]
     fn ld(&mut self, soc: &mut Soc, addr: u32, sz: u8, cy: &mut u32) -> u32 {
+        if (self.npriv || self.mpu_ctrl != 0) && !self.allowed(soc, addr, 0) { return 0 }
         if addr >= 0xe000_0000 {
             *cy += 1;
             let v = self.ppb_read(addr & !3, soc.irq_lines[self.id]);
@@ -432,6 +576,7 @@ impl Cpu {
 
     #[inline(always)]
     fn st(&mut self, soc: &mut Soc, addr: u32, sz: u8, v: u32, cy: &mut u32) {
+        if (self.npriv || self.mpu_ctrl != 0) && !self.allowed(soc, addr, 1) { return }
         if addr >= 0xe000_0000 {
             self.ppb_write(addr, sz, v);
             return;
@@ -634,6 +779,7 @@ impl Cpu {
                 while l != 0 {
                     let i = l.trailing_zeros() as usize;
                     l &= l - 1;
+                    if (self.npriv || self.mpu_ctrl != 0) && !self.allowed(soc, a, 0) { return }
                     let (v, w) = soc.read(self.id, a, SZ_W, self.t + *cy as u64);
                     *cy += 1 + w;
                     a = a.wrapping_add(4);
@@ -651,6 +797,7 @@ impl Cpu {
                     let i = l.trailing_zeros() as usize;
                     l &= l - 1;
                     let v = self.r[i];
+                    if (self.npriv || self.mpu_ctrl != 0) && !self.allowed(soc, a, 1) { return }
                     *cy += 1 + soc.write(self.id, a, SZ_W, v, self.t + *cy as u64);
                     a = a.wrapping_add(4);
                 }
@@ -694,7 +841,7 @@ impl Cpu {
             K::It => self.it = o.imm as u8,
             K::Nop => {}
             K::Wfe => {
-                if self.event { self.event = false }
+                if self.event || self.syst_next != NEVER { self.event = false }
                 else { self.sleeping = true; self.sleep_from = self.t + 1; self.t = NEVER; }
             }
             K::Wfi => {
@@ -714,10 +861,11 @@ impl Cpu {
                     0..=7 => self.xpsr() & 0xf80f_01ff,
                     8 => if self.control_spsel { self.other_sp } else { self.r[13] },
                     9 => if self.control_spsel { self.r[13] } else { self.other_sp },
+                    11 => self.psplim,
                     16 => self.primask as u32,
                     17 | 18 => self.basepri as u32,
                     19 => self.faultmask as u32,
-                    20 => (self.control_spsel as u32) << 1 | (self.fpca as u32) << 2,
+                    20 => self.npriv as u32 | (self.control_spsel as u32) << 1 | (self.fpca as u32) << 2,
                     _ => 0,
                 };
                 *cy += 1;
@@ -728,13 +876,16 @@ impl Cpu {
                     0..=3 => { self.n = v >> 31 & 1 != 0; self.z = v >> 30 & 1 != 0; self.c = v >> 29 & 1 != 0; self.v = v >> 28 & 1 != 0; }
                     8 => if self.control_spsel { self.other_sp = v & !3 } else { self.r[13] = v & !3 },
                     9 => if self.control_spsel { self.r[13] = v & !3 } else { self.other_sp = v & !3 },
+                    11 => self.psplim = v & !7,
                     16 => self.primask = v & 1 != 0,
                     17 => self.basepri = v as u8,
                     18 => if v != 0 && (self.basepri == 0 || (v as u8) < self.basepri) { self.basepri = v as u8 },
                     19 => self.faultmask = v & 1 != 0,
+                    20 if self.npriv && self.ipsr == 0 => {} // ignored
                     20 => {
+                        self.npriv = v & 1 != 0;
                         let s = v & 2 != 0;
-                        if s != self.control_spsel { self.control_spsel = s; std::mem::swap(&mut self.r[13], &mut self.other_sp) }
+                        if self.ipsr == 0 && s != self.control_spsel { self.control_spsel = s; std::mem::swap(&mut self.r[13], &mut self.other_sp) }
                     }
                     _ => {}
                 }
@@ -883,10 +1034,12 @@ impl Cpu {
                 if o.sf & 1 != 0 { self.r[rn] = if db { a } else { b.wrapping_add(o.imm * 4) } }
                 for i in 0..o.imm as usize {
                     if o.k == K::VLdm {
+                        if (self.npriv || self.mpu_ctrl != 0) && !self.allowed(soc, a, 0) { return }
                         let (v, w) = soc.read(self.id, a, SZ_W, self.t + *cy as u64);
                         self.s[rd + i] = v;
                         *cy += 1 + w;
                     } else {
+                        if (self.npriv || self.mpu_ctrl != 0) && !self.allowed(soc, a, 1) { return }
                         *cy += 1 + soc.write(self.id, a, SZ_W, self.s[rd + i], self.t + *cy as u64);
                     }
                     a = a.wrapping_add(4);
@@ -964,6 +1117,7 @@ impl Cpu {
                 soc.gpioc(o.x, o.imm, a, if o.sf == 1 { Some(b) } else { None }, self.t);
             }
             K::CopNop => if o.x == 1 && rd != 15 { self.r[rd] = 0 },
+            K::Svc => self.trap = Some((11, 0)),
             K::Bkpt => self.die(soc, format!("bkpt #{}", o.imm)),
             _ => {
                 let h = (soc.fetch16(pc), soc.fetch16(pc + 2));

@@ -5,8 +5,9 @@
     python sim/run.py --seeds 60 # longer random stress
     python sim/run.py --shots    # also save monitor captures to sim/out/shots
 
-Needs: PlatformIO, Rust (cargo) and Zig, plus the PicoGPU_Demo repo next to
-PicoGPU (override with --demo).
+Needs: PlatformIO, Rust (cargo) and Zig, plus two folders next to PicoGPU:
+the PicoGPU_Demo repo (override with --demo) and the Pawn sources, for compiling
+test scripts (git clone https://codeberg.org/compuphase/pawn).
 """
 import argparse, concurrent.futures as cf, os, pathlib, re, shutil, subprocess, sys, time
 
@@ -14,6 +15,10 @@ SIM = pathlib.Path(__file__).resolve().parent
 FW = SIM.parent
 OUT = SIM / "out"
 EXE = SIM / "target" / "release" / ("picogpu-sim.exe" if os.name == "nt" else "picogpu-sim")
+
+
+sys.path.insert(0, str(FW / "tools"))
+import pawnc  # noqa: E402
 
 
 def run(cmd, cwd=None):
@@ -58,12 +63,27 @@ def build_demo(demo, dll="demo.dll", link_packets=6):
     return r
 
 
+def build_scripts(demo):
+    """Compile the test script; check that the demo's compiled script is current."""
+    data, text = pawnc.compile_script(SIM / "scripts/vmtest.p")
+    if data is None:
+        return 1, text
+    (OUT / "vmtest.amx").write_bytes(data)
+    show = demo / "src/scripts/show.p"
+    data, text = pawnc.compile_script(show)
+    if data is None:
+        return 1, text
+    if pawnc.header("show_amx", show.name, data) != show.with_suffix(".h").read_text(encoding="utf8"):
+        return 1, "show.h does not match show.p: compile it again with tools/pawnc.py"
+    return 0, ""
+
+
 def tests(a):
     shots = ["--shots", "--out", OUT / "shots"] if a.shots else []
     for p in (1, 2, 3, 4, 17, 18):
         yield f"profile {p:#04x}", ["profiles", "--scenes", p, "--ms", 400, *shots]
-    for s in range(17):
-        yield f"scene {s}", ["demo", "--scenes", s, "--ms", 700, *shots]
+    for s in range(18):
+        yield f"scene {s}", ["demo", "--scenes", s, "--ms", 3500 if s == 17 else 700, *shots]
     for f in range(6):
         yield f"fault {f}", ["faults", "--scenes", f]
     for s in range(1, a.seeds + 1):
@@ -79,6 +99,19 @@ def tests(a):
     for i, (n, o) in enumerate(margins.items()):
         yield f"margin: {n}", ["stress", "--seed", 7 + i, "--ms", 900, *o]
 
+
+    # Pawn scripts (sim/src/vmtest.rs). 10 is a random mix, 11 runs damaged bytecode.
+    for n in range(10):
+        yield f"script {n}", ["vm", "--scenes", n]
+    for s in range(1, 3 + a.seeds // 5):
+        yield f"script stress {s}", ["vm", "--scenes", 10, "--seed", s, "--ms", 3000]
+    for s in range(1, 2 + a.seeds // 10):
+        yield f"script fuzzing {s}", ["vm", "--scenes", 11, "--seed", s]
+    for i, (n, o) in enumerate(list(margins.items())[:6]):
+        yield f"script margin: {n}", ["vm", "--scenes", 10, "--seed", 40 + i, "--ms", 2000, *o]
+    # Extreme arguments to every drawing command, once per profile.
+    for s in range(6):
+        yield f"extreme shapes {s}", ["shapes", "--toggle-serial", "--seed", s, "--ms", 4000]
 
     # Analog wires: ringing, crosstalk and part-to-part spread (see si.rs).
     strong, bundle = "spread=0.65", "couple=0.3,ground=0.15"
@@ -131,9 +164,10 @@ def main():
     a = ap.parse_args()
     OUT.mkdir(exist_ok=True)
     t0 = time.time()
-    with cf.ThreadPoolExecutor(4) as ex:
+    with cf.ThreadPoolExecutor(5) as ex:
         for name, f in {"firmware": ex.submit(build_firmware), "simulator": ex.submit(build_sim), "demo": ex.submit(build_demo, a.demo),
-                        "demo (full link test)": ex.submit(build_demo, a.demo, "demo_full.dll", 40)}.items():
+                        "demo (full link test)": ex.submit(build_demo, a.demo, "demo_full.dll", 40),
+                        "test scripts": ex.submit(build_scripts, a.demo)}.items():
             code, text = f.result()
             if code:
                 sys.exit(f"building the {name} failed:\n{text[-3000:]}")

@@ -13,6 +13,7 @@ mod si;
 mod sim;
 mod soc;
 mod usb;
+mod vmtest;
 
 use cpu::Timing;
 use host::{Demo, Host};
@@ -35,6 +36,12 @@ pub struct Opts {
     pub hz: (u32, u32),
     pub miso_ns: i64,
     pub toggle: bool,
+    /// `script`: compiled file, calls to make, procedure to schedule at VBLANK.
+    pub amx: String,
+    pub calls: Vec<String>,
+    pub schedule: Vec<String>,
+    pub profile: u8,
+    pub mode: u8,
     /// Analog wires: None = ideal.
     pub wires: Option<si::SpiCfg>,
 }
@@ -43,7 +50,7 @@ fn parse() -> (String, Opts) {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut o = Opts {
         elf: "../.pio/build/rp2350_fast/firmware.elf".into(), dll: "out/demo.dll".into(), out: "out".into(), p: Params::default(),
-        tm: Timing::default(), serial: true, overhead: 100, seed: 1, ms: 1000.0, verbose: false, shots: false, list: vec![], hz: (0, 0), miso_ns: 0, toggle: false, wires: None,
+        tm: Timing::default(), serial: true, overhead: 100, seed: 1, ms: 1000.0, verbose: false, shots: false, list: vec![], hz: (0, 0), miso_ns: 0, toggle: false, amx: "out/vmtest.amx".into(), calls: vec![], schedule: vec![], profile: 1, mode: 0, wires: None,
     };
     let mut i = 1;
     while i < a.len() {
@@ -52,6 +59,11 @@ fn parse() -> (String, Opts) {
             "--elf" => { o.elf = v(); i += 1 }
             "--dll" => { o.dll = v(); i += 1 }
             "--out" => { o.out = v(); i += 1 }
+            "--amx" => { o.amx = v(); i += 1 }
+            "--call" => { o.calls.push(v()); i += 1 }
+            "--schedule" => { o.schedule.push(v()); i += 1 }
+            "--profile" => { let x = v(); o.profile = u8::from_str_radix(x.trim_start_matches("0x"), 16).unwrap(); i += 1 }
+            "--mode" => { o.mode = v().parse().unwrap(); i += 1 }
             "--ms" => { o.ms = v().parse().unwrap(); i += 1 }
             "--seed" => { o.seed = v().parse().unwrap(); i += 1 }
             "--overhead" => { o.overhead = v().parse().unwrap(); i += 1 }
@@ -174,7 +186,7 @@ fn cmd_demo(o: Opts) {
     let nm = |i: usize| unsafe { std::ffi::CStr::from_ptr(name(i as i32)).to_string_lossy().to_string() };
     h.t0 = h.t;
     setup();
-    let list = if o.list.is_empty() { (0..17).collect() } else { o.list.clone() };
+    let list = if o.list.is_empty() { (0..18).collect() } else { o.list.clone() };
     for (k, i) in list.iter().enumerate() {
         let c0 = counters(&h);
         if k > 0 || *i != 0 { goto(*i as i32) }
@@ -267,6 +279,9 @@ impl Sdk {
     fn cmd(&self, op: u8, p: &[u8]) { (self.send)(op, p.as_ptr(), p.len() as u16) }
 }
 
+/// What GET_CAPABILITIES must answer.
+const CAPS: u32 = 0xdf867;
+
 struct Rng(u64);
 impl Rng {
     fn n(&mut self, m: u64) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 % m }
@@ -342,7 +357,7 @@ fn cmd_stress(o: Opts) {
                     4 => { p.push(0x05); put(&mut p, &[x, y, x2, y2]); p.extend(c.to_le_bytes()); k.cmd(0x30, &p) }
                     5 => { let n = 1 + r.n(9000) as usize; let b: Vec<u8> = (0..n).map(|i| (i as u64 ^ c as u64) as u8).collect(); (k.upload)(r.n(50_000) as u32, b.as_ptr(), n as u32) }
                     6 => { queries += 1; if k.q::<1>(0xE1) != Some([id]) { errs.push(format!("GET_PROFILE wrong on {:#x}", id)) } }
-                    7 => { queries += 1; let v = k.q::<4>(0xE7).map(u32::from_le_bytes); if v != Some(0x1f807) { errs.push(format!("GET_CAPABILITIES -> {:x?}", v)) } }
+                    7 => { queries += 1; let v = k.q::<4>(0xE7).map(u32::from_le_bytes); if v != Some(CAPS) { errs.push(format!("GET_CAPABILITIES -> {:x?}", v)) } }
                     _ => { queries += 1; k.cmd(0xFE, &[]); if k.q::<1>(0xE0) != Some([1]) { errs.push("status after bad opcode wrong".into()) } }
                 }
             }
@@ -406,7 +421,7 @@ fn cmd_faults(o: Opts) {
     if which < 2 {
         d.sym::<extern "C" fn()>("demo_setup")();
         for _ in 0..20 { d.sym::<extern "C" fn()>("demo_loop")() }
-        for want in ["Firmware version: 1.", "Capabilities: 0x0001F807", "Active profile: 0x01"] {
+        for want in ["Firmware version: 1.", "Capabilities: 0x000DF867", "Active profile: 0x01"] {
             if !h.log.iter().any(|l| l.1.contains(want)) { errs.push(format!("log lacks '{}'", want)) }
         }
         info = format!("up after {:.0} ms", h.log.iter().find(|l| l.1.contains("ready")).map_or(0.0, |l| l.0 as f64 / FS_PER_MS as f64));
@@ -428,7 +443,7 @@ fn cmd_faults(o: Opts) {
                 k.cmd(0x60, text);
                 if i % 20 == 0 { let b = vec![i as u8; 3000]; (k.upload)(0, b.as_ptr(), 3000) }
                 n += 1;
-                if k.q::<4>(0xE7).map(u32::from_le_bytes) == Some(0x1f807) { good += 1 }
+                if k.q::<4>(0xE7).map(u32::from_le_bytes) == Some(CAPS) { good += 1 }
                 if h.hang.is_some() { break }
             }
             h.glitch = None;
@@ -443,7 +458,7 @@ fn cmd_faults(o: Opts) {
             if sel { h.dwrite(10, true) }
             h.delay_us(30);
             k.cmd(0x31, &[i as u8, 0]);
-            if k.q::<4>(0xE7).map(u32::from_le_bytes) != Some(0x1f807) { errs.push(format!("query {} wrong after glitch (selected: {})", i, sel)) }
+            if k.q::<4>(0xE7).map(u32::from_le_bytes) != Some(CAPS) { errs.push(format!("query {} wrong after glitch (selected: {})", i, sel)) }
             if errs.len() > 4 { break }
         },
         4 => {
@@ -467,7 +482,7 @@ fn cmd_faults(o: Opts) {
         },
         _ => {}
     }
-    for _ in 0..50 { if k.q::<4>(0xE7).map(u32::from_le_bytes) != Some(0x1f807) { errs.push("link not clean afterwards".into()); break } }
+    for _ in 0..50 { if k.q::<4>(0xE7).map(u32::from_le_bytes) != Some(CAPS) { errs.push("link not clean afterwards".into()); break } }
     h.delay_us(60_000);
     let c1 = counters(&h);
     if which != 4 && which > 1 && (c1.1 != c0.1 || c1.2 != c0.2) { errs.push(format!("{} bad frames, {} underruns", c1.1 - c0.1, c1.2 - c0.2)) }
@@ -623,6 +638,9 @@ fn main() {
         "link" => cmd_link(o),
         "eye" => cmd_eye(o),
         "linktest" => cmd_linktest(o),
-        _ => println!("usage: picogpu-sim boot|demo [options]"),
+        "vm" => vmtest::cmd_vm(o),
+        "script" => vmtest::cmd_script(o),
+        "shapes" => vmtest::cmd_shapes(o),
+        _ => println!("usage: picogpu-sim boot|demo|profiles|stress|faults|link|eye|linktest|vm [options]"),
     }
 }

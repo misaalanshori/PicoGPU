@@ -113,9 +113,19 @@ impl Host {
     }
 
     pub fn catch_up(&mut self) {
+        if self.hang.is_some() { return } // the run is over; let the host code finish quickly
         let w = self.sim.soc.p.wire_delay;
         if self.t > w { let t = self.t - w; if t > self.sim.now_fs { self.sim.run_until(t) } }
         if self.sim.fault().is_some() && self.hang.is_none() { self.hang = Some("GPU fault".into()) }
+        if self.t > self.deadline && self.hang.is_none() {
+            let at: Vec<String> = self.sim.cpu.iter().map(|c| {
+                let mut v: Vec<String> = c.trace.iter().map(|p| self.sim.soc.sym(*p).split('+').next().unwrap().to_string()).collect();
+                v.sort();
+                v.dedup();
+                v.join(" ")
+            }).collect();
+            self.hang = Some(format!("no progress; core 0 in {}; core 1 in {}", at[0], at[1]));
+        }
         // TE interrupts: the ESP32 input synchroniser needs a pulse of >= 2 APB clocks.
         while self.te_seen < self.sim.soc.te_log.len() {
             let (t, up) = self.sim.soc.te_log[self.te_seen];
@@ -166,6 +176,7 @@ impl Host {
     pub fn dread(&mut self, pin: i32) -> bool {
         self.spend(120);
         self.catch_up();
+        if self.hang.is_some() { return false } // BUSY LOW: nothing to wait for any more
         map(pin).map_or(false, |p| self.sim.soc.pins >> p & 1 != 0)
     }
 

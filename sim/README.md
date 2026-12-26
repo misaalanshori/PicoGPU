@@ -4,13 +4,27 @@ Runs the **real `firmware.elf`** on an emulated RP2350, wired to the **real ESP3
 demo and host SDK**, and measures what a monitor would see. No hardware needed.
 
 ```powershell
-python sim/run.py             # build everything and run all tests (about a minute)
+python sim/run.py             # build everything and run all tests (about two minutes)
 python sim/run.py --shots     # also save monitor captures to sim/out/shots
 python sim/run.py --seeds 100 # more random stress
 ```
 
-Needs PlatformIO, Rust and Zig on Windows, and `PicoGPU_Demo` checked out next
-to `PicoGPU`.
+Needs PlatformIO, Rust and Zig on Windows, and next to `PicoGPU`: `PicoGPU_Demo`
+and the Pawn sources (`git clone https://codeberg.org/compuphase/pawn`).
+
+## Trying a script
+
+```powershell
+python tools/pawnc.py ball.p
+cd sim
+./target/release/picogpu-sim script --amx ../ball.amx --schedule on_vblank --ms 500
+```
+
+runs the script on the emulated GPU, prints its `Log()` messages and errors, and
+saves what the monitor shows to `out/script.png`. `--call name,1,2` calls a
+function and shows its result and duration, `--profile 12` selects the display
+profile, `--mode 0|1|2` blocking, cooperative or parallel. With `-v` it also
+lists where the time went.
 
 ## What it checks
 
@@ -19,6 +33,8 @@ to `PicoGPU`.
 | `profiles`, `demo` | Every frame has exact line, frame, sync and active timing; the TMDS clock never pauses; pins are mapped and driven correctly |
 | `stress` | Random profile switches, drawing, uploads, queries and resets: every reply is right and the monitor image equals the framebuffer, pixel for pixel |
 | `faults` | Both boards powered up together, bit errors, stray clock edges, a frozen core, ignored responses: the link recovers and video is never disturbed |
+| `vm` | Scripts: results in all modes, pictures identical to the host's, 60 fps without the host, SPI latency, endless loops, faults, damaged and random bytecode, RESET at any time |
+| `shapes` | Extreme arguments: every drawing command ends within a second and stays inside its memory |
 | margins | All of the above with CPU, flash, DMA, wiring and host timing pushed far past plausible values |
 
 Run one case directly to see more, for example:
@@ -32,7 +48,7 @@ cd sim
 ## What is modelled
 
 - Two Cortex-M33 cores executing the compiled instructions, with interrupts,
-  FPU and per-instruction cycle costs
+  FPU, memory protection, system timer and per-instruction cycle costs
 - XIP cache (16 KB, 2-way, 8-byte lines) with QMI transfer timing and
   contention between the cores; SRAM bank conflicts
 - DMA with pacing, chaining, ring wrap, narrow-write replication and erratum
@@ -93,7 +109,8 @@ chip to chip. Stability at 384 MHz and monitor quirks are not modelled at all.
 | `src/dma.rs`, `pio.rs`, `hstx.rs`, `usb.rs` | Peripherals |
 | `src/monitor.rs` | Virtual DVI sink |
 | `src/host.rs`, `host/` | ESP32 side: SPI waveforms and the Arduino shim |
-| `src/main.rs`, `run.py` | Test scenarios and runner |
+| `src/main.rs`, `vmtest.rs`, `run.py` | Test scenarios and runner |
+| `scripts/` | Pawn scripts used by the tests |
 
 An instruction or peripheral that is not modelled stops the run with an error
 instead of guessing.
