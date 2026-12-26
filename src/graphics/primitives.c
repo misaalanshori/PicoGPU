@@ -56,11 +56,30 @@ static inline void clip_rows(int *from, int *to) {
 static inline bool row_visible(int y)    { return y >= 0 && y < g_fb_height; }
 static inline bool column_visible(int x) { return x >= 0 && x < g_fb_width; }
 
-// effect_fill_hspan() for coordinates that may not fit 16 bits
-static inline void fill_row(int x0, int x1, int y, uint16_t c) {
-    if (row_visible(y) && x1 >= 0 && x0 < g_fb_width) {
-        effect_fill_hspan((int16_t)imax(x0, 0), (int16_t)imin(x1, g_fb_width - 1), (int16_t)y, c);
-    }
+// A filled shape without dents is one run of pixels per row. The algorithms
+// below reach many rows several times, so they only widen the row's run here;
+// draw_shape() then writes every pixel once. (XOR would undo itself otherwise.)
+#define MAX_ROWS 480  // tallest profile
+static struct { int16_t from, to; } *const s_run = (void *)g_draw_scratch;
+_Static_assert(MAX_ROWS * sizeof(*s_run) <= sizeof(g_draw_scratch), "a run for every row");
+static int s_shape_top, s_shape_bottom;
+
+static void begin_shape(void) { s_shape_top = MAX_ROWS; s_shape_bottom = -1; }
+
+static void add_run(int x0, int x1, int y) {
+    if (!row_visible(y) || y >= MAX_ROWS || x0 > x1 || x1 < 0 || x0 >= g_fb_width) return;
+    x0 = imax(x0, 0);
+    x1 = imin(x1, g_fb_width - 1);
+    if (s_shape_bottom < s_shape_top) { s_shape_top = y; s_shape_bottom = y - 1; }
+    // Rows between the shape so far and this one start out empty
+    while (s_shape_top > y)    { s_shape_top--;    s_run[s_shape_top].from = INT16_MAX;    s_run[s_shape_top].to = -1; }
+    while (s_shape_bottom < y) { s_shape_bottom++; s_run[s_shape_bottom].from = INT16_MAX; s_run[s_shape_bottom].to = -1; }
+    s_run[y].from = (int16_t)imin(s_run[y].from, x0);
+    s_run[y].to   = (int16_t)imax(s_run[y].to, x1);
+}
+
+static void draw_shape(uint16_t c) {
+    for (int y = s_shape_top; y <= s_shape_bottom; y++) effect_fill_hspan(s_run[y].from, s_run[y].to, (int16_t)y, c);
 }
 
 static bool line_visible(int x0, int y0, int x1, int y1) {
@@ -69,28 +88,30 @@ static bool line_visible(int x0, int y0, int x1, int y1) {
 
 // Bresenham line with `extra` more pixels on both sides, above and below a flat
 // line or left and right of a steep one.
-static void thick_line(int x0, int y0, int x1, int y1, int extra, uint16_t color) {
+static void thick_line(int x0, int y0, int x1, int y1, int extra, bool last, uint16_t color) {
     if (!line_visible(imin(x0, x1) - extra, imin(y0, y1) - extra, imax(x0, x1) + extra, imax(y0, y1) + extra)) return;
     const bool flat = abs(x1 - x0) > abs(y1 - y0);
     int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
     int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
     int err = dx + dy;
     while (1) {
+        const bool end = x0 == x1 && y0 == y1;
+        if (end && !last) break;
         if (flat ? column_visible(x0) : row_visible(y0)) {
             for (int i = -extra; i <= extra; i++) {
                 const int x = flat ? x0 : x0 + i, y = flat ? y0 + i : y0;
                 if (column_visible(x) && row_visible(y)) effect_write_pixel((int16_t)x, (int16_t)y, color);
             }
         }
-        if (x0 == x1 && y0 == y1) break;
+        if (end) break;
         int e2 = 2 * err;
         if (e2 >= dy) { err += dy; x0 += sx; }
         if (e2 <= dx) { err += dx; y0 += sy; }
     }
 }
 
-static void bresenham_line(int x0, int y0, int x1, int y1, uint16_t color) {
-    thick_line(x0, y0, x1, y1, 0, color);
+void draw_line(int x0, int y0, int x1, int y1, bool last, uint16_t color) {
+    thick_line(x0, y0, x1, y1, 0, last, color);
 }
 
 // =============================================================================
@@ -106,7 +127,7 @@ static void prim_line(const uint8_t *p, uint16_t len) {
     uint8_t  thickness = p[9];
     uint16_t color     = read_color(p + 10);
 
-    thick_line(x0, y0, x1, y1, thickness <= 1 ? 0 : thickness / 2, color);
+    thick_line(x0, y0, x1, y1, thickness <= 1 ? 0 : thickness / 2, true, color);
 }
 
 // =============================================================================
@@ -157,15 +178,15 @@ static void prim_rect(const uint8_t *p, uint16_t len) {
     uint8_t  bw = p[9];
     uint16_t c  = read_color(p + 10);
     if (bw == 0) bw = 1;
-    for (uint8_t i = 0; i < bw; i++) {
-        effect_fill_hspan(x + i, x + w - 1 - i, y + i, c);          // top
-        effect_fill_hspan(x + i, x + w - 1 - i, y + h - 1 - i, c); // bottom
-        int from = y + i, to = y + h - i;
-        clip_rows(&from, &to);
-        for (int row = from; row < to; row++) {
-            effect_write_pixel(x + i,         row, c); // left
-            effect_write_pixel(x + w - 1 - i, row, c); // right
-        }
+    if (w <= 0 || h <= 0) return;
+    const int right = imin(x + w - 1, INT16_MAX);
+    int from = y, to = y + h;
+    clip_rows(&from, &to);
+    for (int row = from; row < to; row++) {
+        const bool edge = row < y + bw || row >= y + h - bw || w <= 2 * bw;
+        if (edge) { effect_fill_hspan(x, (int16_t)right, (int16_t)row, c); continue; }
+        effect_fill_hspan(x, (int16_t)imin(x + bw - 1, INT16_MAX), (int16_t)row, c);
+        if (x + w - bw < g_fb_width) effect_fill_hspan((int16_t)(x + w - bw), (int16_t)right, (int16_t)row, c);
     }
 }
 
@@ -229,25 +250,23 @@ static void draw_rounded_rect(int16_t x, int16_t y, int16_t w, int16_t h,
     if (r > h / 2) r = h / 2;
 
     if (filled) {
-        // Fill horizontal strips
+        begin_shape();
         int from = y + r, to = y + h - r;
         clip_rows(&from, &to);
-        for (int row = from; row < to; row++) {
-            effect_fill_hspan(x, (int16_t)imin(x + w - 1, INT16_MAX), row, c);
-        }
-        // Fill rounded corners using circle spans
+        for (int row = from; row < to; row++) add_run(x, x + w - 1, row);
+        // Rounded corners
         int16_t px = r, py = 0;
         int16_t err2 = 1 - r;
         while (px >= py) {
-            // top-left / top-right / bottom-left / bottom-right caps
-            effect_fill_hspan(x + r - px, x + w - 1 - r + px, y + r - py, c);
-            effect_fill_hspan(x + r - py, x + w - 1 - r + py, y + r - px, c);
-            effect_fill_hspan(x + r - px, x + w - 1 - r + px, y + h - 1 - r + py, c);
-            effect_fill_hspan(x + r - py, x + w - 1 - r + py, y + h - 1 - r + px, c);
+            add_run(x + r - px, x + w - 1 - r + px, y + r - py);
+            add_run(x + r - py, x + w - 1 - r + py, y + r - px);
+            add_run(x + r - px, x + w - 1 - r + px, y + h - 1 - r + py);
+            add_run(x + r - py, x + w - 1 - r + py, y + h - 1 - r + px);
             py++;
             if (err2 < 0) { err2 += 2 * py + 1; }
             else { px--; err2 += 2 * (py - px) + 1; }
         }
+        draw_shape(c);
     } else {
         // Top and bottom straight edges
         for (uint8_t i = 0; i < bw; i++) {
@@ -338,15 +357,17 @@ static void prim_circle_filled(const uint8_t *p, uint16_t len) {
     uint16_t c  = read_color(p + 7);
 
     int16_t x = 0, y = r, f = 1 - r, ddFx = 0, ddFy = -2 * r;
-    effect_fill_hspan(cx - r, cx + r, cy, c);
+    begin_shape();
+    add_run(cx - r, cx + r, cy);
     while (x < y) {
         if (f >= 0) { y--; ddFy += 2; f += ddFy; }
         x++; ddFx += 2; f += ddFx + 1;
-        effect_fill_hspan(cx - x, cx + x, cy + y, c);
-        effect_fill_hspan(cx - x, cx + x, cy - y, c);
-        effect_fill_hspan(cx - y, cx + y, cy + x, c);
-        effect_fill_hspan(cx - y, cx + y, cy - x, c);
+        add_run(cx - x, cx + x, cy + y);
+        add_run(cx - x, cx + x, cy - y);
+        add_run(cx - y, cx + y, cy + x);
+        add_run(cx - y, cx + y, cy - x);
     }
+    draw_shape(c);
 }
 
 // =============================================================================
@@ -400,23 +421,25 @@ static void prim_ellipse_filled(const uint8_t *p, uint16_t len) {
     uint16_t c  = read_color(p + 9);
     if (rx <= 0 || ry <= 0) return;
 
+    begin_shape();
     int64_t rx2 = (int64_t)rx * rx, ry2 = (int64_t)ry * ry;
     int64_t fx = 0, fy = rx2 * 2 * ry;
     int32_t x = 0, y = ry;
     int64_t p1 = ry2 - rx2*ry + (rx2+2)/4;
     while (fx < fy) {
-        fill_row(cx - x, cx + x, cy + y, c);
-        fill_row(cx - x, cx + x, cy - y, c);
+        add_run(cx - x, cx + x, cy + y);
+        add_run(cx - x, cx + x, cy - y);
         if (p1 < 0) { x++; fx += 2*ry2; p1 += fx + ry2; }
         else        { x++; y--; fx += 2*ry2; fy -= 2*rx2; p1 += fx - fy + ry2; }
     }
     int64_t p2 = ry2*(2*x+1)*(2*x+1)/4 + rx2*(y-1)*(y-1) - rx2*ry2;
     while (y >= 0) {
-        fill_row(cx - x, cx + x, cy + y, c);
-        fill_row(cx - x, cx + x, cy - y, c);
+        add_run(cx - x, cx + x, cy + y);
+        add_run(cx - x, cx + x, cy - y);
         if (p2 > 0) { y--; fy -= 2*rx2; p2 += rx2 - fy; }
         else        { y--; x++; fx += 2*ry2; fy -= 2*rx2; p2 += fx - fy + rx2; }
     }
+    draw_shape(c);
 }
 
 // =============================================================================
@@ -488,9 +511,10 @@ static void prim_triangle(const uint8_t *p, uint16_t len) {
     int16_t  x1 = rd16s(p+5), y1 = rd16s(p+7);
     int16_t  x2 = rd16s(p+9), y2 = rd16s(p+11);
     uint16_t c  = read_color(p + 13);
-    bresenham_line(x0, y0, x1, y1, c);
-    bresenham_line(x1, y1, x2, y2, c);
-    bresenham_line(x2, y2, x0, y0, c);
+    draw_line(x0, y0, x1, y1, false, c);
+    draw_line(x1, y1, x2, y2, false, c);
+    draw_line(x2, y2, x0, y0, false, c);
+    if (x0 == x1 && x1 == x2 && y0 == y1 && y1 == y2) effect_write_pixel(x0, y0, c);
 }
 
 // =============================================================================
@@ -523,22 +547,24 @@ static void prim_triangle_filled(const uint8_t *p, uint16_t len) {
     int64_t dx12 = (y2 - y1 != 0) ? (int64_t)(x2 - x1) * 0x10000 / (y2 - y1) : 0;
     const int64_t left0 = (int64_t)x0 * 0x10000, left1 = (int64_t)x1 * 0x10000;
 
+    begin_shape();
     // Upper half: y0 -> y1
     int from = y0, to = y1 + 1;
     clip_rows(&from, &to);
     for (int y = from; y < to; y++) {
         const int lx = (int)((left0 + dx01 * (y - y0)) >> 16), rx = (int)((left0 + dx02 * (y - y0)) >> 16);
-        fill_row(imin(lx, rx), imax(lx, rx), y, c);
+        add_run(imin(lx, rx), imax(lx, rx), y);
     }
-    // Lower half: y1 -> y2. Row y1 is drawn twice, so the long edge is one step
-    // further here.
+    // Lower half: y1 -> y2. Row y1 belongs to both, so the long edge is one
+    // step further here.
     from = y1;
     to = y2 + 1;
     clip_rows(&from, &to);
     for (int y = from; y < to; y++) {
         const int lx = (int)((left1 + dx12 * (y - y1)) >> 16), rx = (int)((left0 + dx02 * (y - y0 + 1)) >> 16);
-        fill_row(imin(lx, rx), imax(lx, rx), y, c);
+        add_run(imin(lx, rx), imax(lx, rx), y);
     }
+    draw_shape(c);
 }
 
 // =============================================================================
@@ -591,7 +617,8 @@ static void prim_polygon_filled(const uint8_t *p, uint16_t len) {
         }
         // Fill spans
         for (uint8_t a = 0; a + 1 < cnt; a += 2) {
-            effect_fill_hspan(xs[a], xs[a+1], y, c);
+            const bool touches = a > 0 && xs[a] == xs[a-1];  // that pixel is drawn already
+            effect_fill_hspan((int16_t)(xs[a] + touches), xs[a+1], y, c);
         }
     }
 }
@@ -604,7 +631,8 @@ static void prim_polygon_filled(const uint8_t *p, uint16_t len) {
 #define FLOOD_STACK_MAX 2048
 
 typedef struct { int16_t x, y; } flood_pt_t;
-static flood_pt_t s_flood_stack[FLOOD_STACK_MAX]; // static scratch — no heap needed
+static flood_pt_t *const s_flood_stack = (flood_pt_t *)g_draw_scratch;
+_Static_assert(FLOOD_STACK_MAX * sizeof(flood_pt_t) <= sizeof(g_draw_scratch), "flood fill stack");
 
 static void prim_flood_fill(const uint8_t *p, uint16_t len) {
     if (len < 7) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
@@ -663,10 +691,9 @@ void handle_fill_screen(const uint8_t *payload, uint16_t len) {
         // Fast memset for 8bpp
         memset(g_fb_back, color & 0xFF, g_fb_size);
     } else {
-        // 16bpp: word fill
-        uint32_t npx = g_fb_size / 2;
-        uint16_t *fb16 = (uint16_t *)g_fb_back;
-        for (uint32_t i = 0; i < npx; i++) fb16[i] = color;
+        // 16bpp: two pixels at a time
+        uint32_t *fb32 = (uint32_t *)g_fb_back;
+        for (uint32_t i = 0; i < g_fb_size / 4; i++) fb32[i] = color * 0x10001u;
     }
     coprocessor_set_error(ERR_OK);
 }

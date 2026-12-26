@@ -1,5 +1,5 @@
 #pragma once
-// effects.h — Pixel-write helpers (Phase 2: dithering, blend modes, scissor clipping active)
+// effects.h — Pixel-write helpers (dithering, blend modes, scissor clipping)
 // All drawing calls flow through effect_write_pixel(); effect_fill_hspan() for solid spans.
 
 #include <stdint.h>
@@ -11,10 +11,13 @@
 // Bounds checked. Chroma key applied if g_state.chroma_key_enabled.
 void effect_write_pixel(int16_t x, int16_t y, uint16_t color);
 
-// Fill a horizontal span [x0, x1] inclusive on row y.
+// Fill a horizontal span [x0, x1] inclusive on row y, with the blend mode.
 // Faster than calling effect_write_pixel() per pixel for solid fills.
-// Chroma key NOT applied for fill operations (fills overwrite unconditionally).
+// Chroma key NOT applied for fill operations.
 void effect_fill_hspan(int16_t x0, int16_t x1, int16_t y, uint16_t color);
+
+// The same, but always overwrites (area uncovered by a scroll)
+void effect_overwrite_hspan(int16_t x0, int16_t x1, int16_t y, uint16_t color);
 
 // Framebuffer globals — defined in profiles.c, declared here for graphics code.
 extern uint8_t  *g_fb_back;
@@ -24,3 +27,7 @@ extern uint16_t  g_fb_height;
 extern uint32_t  g_fb_stride;
 extern uint8_t   g_fb_bpp;
 extern uint32_t  g_fb_size;
+
+// Working memory for the one drawing command that runs at a time: flood fill,
+// filled shapes. Holds nothing between commands.
+extern uint32_t g_draw_scratch[2048];

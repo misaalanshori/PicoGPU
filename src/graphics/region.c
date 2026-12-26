@@ -118,18 +118,18 @@ void handle_scroll_screen(const uint8_t *payload, uint16_t len) {
     // Fill exposed horizontal strip (top or bottom)
     if (dy > 0) {
         for (int16_t y = 0; y < dy && y < H; y++)
-            effect_fill_hspan(0, W - 1, y, fill_color);
+            effect_overwrite_hspan(0, W - 1, y, fill_color);
     } else if (dy < 0) {
         for (int y = H + dy > 0 ? H + dy : 0; y < H; y++)
-            effect_fill_hspan(0, W - 1, y, fill_color);
+            effect_overwrite_hspan(0, W - 1, y, fill_color);
     }
     // Fill exposed vertical strip (left or right)
     if (dx > 0) {
         for (int16_t y = 0; y < H; y++)
-            effect_fill_hspan(0, dx - 1, y, fill_color);
+            effect_overwrite_hspan(0, dx - 1, y, fill_color);
     } else if (dx < 0) {
         for (int16_t y = 0; y < H; y++)
-            effect_fill_hspan((int16_t)(W + dx > 0 ? W + dx : 0), W - 1, y, fill_color);
+            effect_overwrite_hspan((int16_t)(W + dx > 0 ? W + dx : 0), W - 1, y, fill_color);
     }
     coprocessor_set_error(ERR_OK);
 }

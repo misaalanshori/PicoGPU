@@ -20,6 +20,7 @@ uint16_t  g_fb_height = 0;
 uint32_t  g_fb_stride = 0;
 uint8_t   g_fb_bpp    = 8;
 uint32_t  g_fb_size   = 0;
+uint32_t  g_draw_scratch[2048];
 
 // =============================================================================
 // Bayer ordered-dither matrices (spec §6.4)
@@ -84,6 +85,18 @@ static inline uint16_t dither_rgb565(uint16_t val, uint8_t bayer_val) {
 }
 
 // =============================================================================
+// Blend mode
+// =============================================================================
+static inline uint16_t blend(uint16_t color, uint16_t existing) {
+    switch (g_state.blend_mode) {
+        case BLEND_XOR: return color ^ existing;
+        case BLEND_OR:  return color | existing;
+        case BLEND_AND: return color & existing;
+        default:        return color;
+    }
+}
+
+// =============================================================================
 // effect_write_pixel — single central pixel-write path for all rendering
 // =============================================================================
 void effect_write_pixel(int16_t x, int16_t y, uint16_t color) {
@@ -116,54 +129,28 @@ void effect_write_pixel(int16_t x, int16_t y, uint16_t color) {
         }
     }
 
-    // 5. Blend mode (Phase 2, spec §6.5)
+    // 5. Blend mode (spec §6.5) and framebuffer write
     if (g_fb_bpp == 8) {
-        uint32_t off = (uint32_t)y * g_fb_stride + (uint32_t)x;
-        uint8_t  raw = (uint8_t)(color & 0xFF);
-        if (g_state.blend_mode != BLEND_OVERWRITE) {
-            uint8_t existing = g_fb_back[off];
-            switch (g_state.blend_mode) {
-                case BLEND_XOR: raw ^= existing; break;
-                case BLEND_OR:  raw |= existing; break;
-                case BLEND_AND: raw &= existing; break;
-                default: break;
-            }
-        }
-        // 6. Write
-        g_fb_back[off] = raw;
+        uint8_t *px = g_fb_back + (uint32_t)y * g_fb_stride + (uint32_t)x;
+        *px = (uint8_t)blend(color, *px);
     } else { // 16bpp
-        uint32_t  off  = (uint32_t)y * g_fb_width + (uint32_t)x;
-        uint16_t *fb16 = (uint16_t *)g_fb_back;
-        uint16_t  raw  = color;
-        if (g_state.blend_mode != BLEND_OVERWRITE) {
-            uint16_t existing = fb16[off];
-            switch (g_state.blend_mode) {
-                case BLEND_XOR: raw ^= existing; break;
-                case BLEND_OR:  raw |= existing; break;
-                case BLEND_AND: raw &= existing; break;
-                default: break;
-            }
-        }
-        // 6. Write
-        fb16[off] = raw;
+        uint16_t *px = (uint16_t *)g_fb_back + (uint32_t)y * g_fb_width + (uint32_t)x;
+        *px = blend(color, *px);
     }
 }
 
 // =============================================================================
-// effect_fill_hspan — fast horizontal span fill
-// Scissor-clips the span first; no dithering or blend (fills are unconditional
-// overwrite — consistent with the spec's §6.5 note that fill ops overwrite).
+// Horizontal spans
 // =============================================================================
-void effect_fill_hspan(int16_t x0, int16_t x1, int16_t y, uint16_t color) {
-    // Framebuffer bounds
-    if (y < 0 || (uint16_t)y >= g_fb_height) return;
-    if (x0 < 0) x0 = 0;
-    if (x1 >= (int16_t)g_fb_width) x1 = (int16_t)g_fb_width - 1;
-    if (x0 > x1) return;
+static bool clip_span(int16_t *x0, int16_t *x1, int16_t y) {
+    if (y < 0 || (uint16_t)y >= g_fb_height) return false;
+    if (*x0 < 0) *x0 = 0;
+    if (*x1 >= (int16_t)g_fb_width) *x1 = (int16_t)g_fb_width - 1;
+    return *x0 <= *x1 && scissor_clip_hspan(x0, x1, y);
+}
 
-    // Scissor clip (Phase 2)
-    if (!scissor_clip_hspan(&x0, &x1, y)) return;
-
+void effect_overwrite_hspan(int16_t x0, int16_t x1, int16_t y, uint16_t color) {
+    if (!clip_span(&x0, &x1, y)) return;
     uint32_t count = (uint32_t)(x1 - x0 + 1);
     if (g_fb_bpp == 8) {
         memset(g_fb_back + (uint32_t)y * g_fb_stride + (uint32_t)x0,
@@ -171,5 +158,17 @@ void effect_fill_hspan(int16_t x0, int16_t x1, int16_t y, uint16_t color) {
     } else { // 16bpp
         uint16_t *row = (uint16_t *)g_fb_back + (uint32_t)y * g_fb_width + (uint32_t)x0;
         for (uint32_t i = 0; i < count; i++) row[i] = color;
+    }
+}
+
+void effect_fill_hspan(int16_t x0, int16_t x1, int16_t y, uint16_t color) {
+    if (g_state.blend_mode == BLEND_OVERWRITE) { effect_overwrite_hspan(x0, x1, y, color); return; }
+    if (!clip_span(&x0, &x1, y)) return;
+    if (g_fb_bpp == 8) {
+        uint8_t *row = g_fb_back + (uint32_t)y * g_fb_stride;
+        for (int x = x0; x <= x1; x++) row[x] = (uint8_t)blend(color, row[x]);
+    } else { // 16bpp
+        uint16_t *row = (uint16_t *)g_fb_back + (uint32_t)y * g_fb_width;
+        for (int x = x0; x <= x1; x++) row[x] = blend(color, row[x]);
     }
 }
