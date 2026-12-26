@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Runs the real PicoGPU firmware.elf on an emulated RP2350 and checks its timing"
 
+[lib]
+name = "rp2350"
+path = "src/lib.rs"
+
 [[bin]]
 name = "picogpu-sim"
 path = "src/main.rs"

@@ -1,24 +1,13 @@
 //! picogpu-sim: run the real firmware ELF and the real demo against each other
 //! and check video timing, SPI integrity and behaviour.
 
-mod cpu;
-mod decode;
-mod dma;
-mod host;
-mod hstx;
-mod monitor;
-mod pio;
-mod png;
-mod si;
-mod sim;
-mod soc;
-mod usb;
 mod vmtest;
 
-use cpu::Timing;
-use host::{Demo, Host};
-use sim::*;
-use soc::*;
+use rp2350::cpu::Timing;
+use rp2350::host::{self, Demo, Host};
+use rp2350::sim::*;
+use rp2350::soc::*;
+use rp2350::{monitor, png, si};
 
 pub struct Opts {
     pub elf: String,
