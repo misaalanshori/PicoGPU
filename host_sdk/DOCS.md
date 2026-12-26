@@ -449,7 +449,15 @@ if (!ready) {
 }
 ```
 
-### 8.2 BUSY During INITIALIZING
+### 8.2 Measuring the Link
+
+```c
+gpu_link_result_t gpu_link_probe(const uint8_t *pattern, uint16_t len);
+```
+
+Sends up to 4096 bytes once, without retrying, and reports whether the GPU received them intact (`GPU_LINK_OK`), damaged (`GPU_LINK_DAMAGED`) or whether no valid reply came back (`GPU_LINK_NO_REPLY`). It works in any GPU state and changes nothing on the GPU. The normal query functions retry silently, so use this one to judge the wiring: send a few hundred packets at each SPI clock and count failures. `PicoGPU_Demo/src/link_test.cpp` does exactly that at boot.
+
+### 8.3 BUSY During INITIALIZING
 
 When the host sends `SYSTEM_CONFIG`, BUSY goes HIGH for the full duration of the INITIALIZING sequence (PLL retuning + arena reset + DVI restart). This can take tens of milliseconds. The SDK's `gpu_system_config()` waits up to 5 seconds.
 

@@ -152,6 +152,19 @@ bool gpu_query(uint8_t opcode, const uint8_t *payload, uint16_t plen,
     return false;
 }
 
+gpu_link_result_t gpu_link_probe(const uint8_t *pattern, uint16_t len) {
+    // GET_VERSION ignores its payload, but the GPU answers only after checking
+    // the CRC over all of it.
+    uint8_t  v[4];
+    uint8_t  err = 0;
+    uint32_t got = 0;
+    send_packet(GPU_OP_GET_VERSION, NULL, 0, pattern, len);
+    const resp_t r = read_response(v, sizeof(v), &got, &err);
+    if (r == RESP_OK && got == sizeof(v)) return GPU_LINK_OK;
+    if (r == RESP_REJECTED && err == GPU_ERR_CRC_MISMATCH) return GPU_LINK_DAMAGED;
+    return GPU_LINK_NO_REPLY;
+}
+
 bool gpu_wait_ready(uint32_t timeout_ms) {
     for (uint32_t waited = 0;; waited += 20u) {
         // Bound each step so a GPU stuck BUSY still honours timeout_ms.

@@ -54,6 +54,16 @@ bool gpu_wait_not_busy(uint32_t timeout_ms);
 // power-on it does not drive BUSY yet. Returns false if it never answered.
 bool gpu_wait_ready(uint32_t timeout_ms);
 
+// Link diagnostics: send `len` bytes (up to 4096) to the GPU once, without
+// retrying, and report whether they arrived intact. Works in any GPU state and
+// changes nothing. Use it to measure how good the wiring is at a given clock.
+typedef enum {
+    GPU_LINK_OK = 0,    // the GPU verified the CRC and its reply was intact
+    GPU_LINK_DAMAGED,   // the GPU received the packet, but the CRC was wrong
+    GPU_LINK_NO_REPLY,  // no valid reply: packet or reply lost or unreadable
+} gpu_link_result_t;
+gpu_link_result_t gpu_link_probe(const uint8_t *pattern, uint16_t len);
+
 // =============================================================================
 // System control commands
 // =============================================================================
