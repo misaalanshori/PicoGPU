@@ -24,6 +24,7 @@
 #include "../assets/vram_named.h"
 #include "../assets/display_list.h"
 #include "../state/gpu_lock.h"
+#include "../state/hang.h"
 #include "../vm/vm_core.h"
 #include "../hal/rp2350/display_rp2350.h"
 #include "../hal/rp2350/hdmi_audio.h"
@@ -509,7 +510,15 @@ void dispatch_host_command(uint8_t opcode, const uint8_t *payload, uint16_t len)
 // =============================================================================
 // dispatch_command — execute one command. The caller holds the GPU lock.
 // =============================================================================
+static void execute(uint8_t opcode, const uint8_t *payload, uint16_t len);
+
 void dispatch_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
+    const uint32_t begun = hang_begin(opcode, payload, len);
+    execute(opcode, payload, len);
+    hang_end(begun);
+}
+
+static void execute(uint8_t opcode, const uint8_t *payload, uint16_t len) {
     GPU_LOG_VERBOSE("[dispatch] opcode=0x%02X len=%u state=%u", opcode, len, (unsigned)g_state.state);
     // -------------------------------------------------------------------------
     // Query opcodes are accepted in ALL states (spec §5.5)

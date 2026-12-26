@@ -10,6 +10,7 @@
 #include "graphics/palette.h"
 #include "graphics/target.h"
 #include "state/coprocessor_state.h"
+#include "state/hang.h"
 #include "feature_flags.h"
 #include "opcodes.h"
 #include "gpu_log.h"
@@ -32,6 +33,7 @@ static uint32_t          s_format_tmds;
 static void __not_in_flash_func(on_vblank)(bool begin) {
     if (begin) {
         gpio_put(PIN_TE, 1);
+        hang_check();
         s_vblanks++;
         if (g_state.swap_pending) {
             target_flip();

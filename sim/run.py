@@ -101,7 +101,7 @@ def tests(a):
         yield f"mode {m}", ["modes", "--scenes", m, *shots]
     for s in range(18):
         yield f"scene {s}", ["demo", "--scenes", s, "--ms", 3500 if s == 17 else 700, *shots]
-    for f in range(7):
+    for f in range(8):
         yield f"fault {f}", ["faults", "--scenes", f]
     for s in range(1, a.seeds + 1):
         serial = (["--no-serial"], ["--toggle-serial"], [])[s % 3]

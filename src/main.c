@@ -32,6 +32,7 @@
 #include "protocol/packets.h"
 #include "protocol/dispatch.h"
 #include "state/gpu_lock.h"
+#include "state/hang.h"
 #include "vm/vm_core.h"
 
 #include "pico/stdlib.h"
@@ -247,6 +248,7 @@ int main(void) {
     GPU_LOG_FLUSH();
 #endif
 
+    hang_init();
     GPU_LOG("[main] hw_init_all start");
     hw_init_all();
 
@@ -270,6 +272,8 @@ int main(void) {
             watchdog_disable();
             spi_slave_ready();
         }
+
+        if (g_hang_happened) hang_report();
 
         // Track peak ring-buffer fill for GET_FRAME_STATS (spec §5.5)
         const uint8_t pct = spi_slave_fill_pct();

@@ -736,7 +736,7 @@ fn cmd_stress(o: Opts) {
 /// Scripted fault scenarios; `--scenes N` picks one.
 fn cmd_faults(o: Opts) {
     let which = o.list.first().copied().unwrap_or(0);
-    let name = ["power-up together, serial open", "power-up together, serial closed", "MOSI bit errors", "extra SCK edges", "GPU core 0 frozen", "host ignores responses", "wires float while the host boots"][which];
+    let name = ["power-up together, serial open", "power-up together, serial closed", "MOSI bit errors", "extra SCK edges", "GPU core 0 frozen", "host ignores responses", "wires float while the host boots", "a command never ends"][which];
     let mut errs: Vec<String> = vec![];
     let mut info = String::new();
     let mut h = if which < 2 || which == 6 {
@@ -832,12 +832,33 @@ fn cmd_faults(o: Opts) {
             k.cmd(0x31, &[i as u8, 0]);
             if i % 10 == 0 && k.q::<1>(0xE1) != Some([1]) { errs.push(format!("query {} wrong", i)) }
         },
+        7 => {
+            // Trap Core 0 in the middle of a command, and do nothing about it
+            for i in 0..200_000 {
+                if i % 50 == 0 { k.cmd(0x31, &[i as u8, 0]) }
+                if h.sim.var32("s_since") != Some(0) { break }
+                h.delay_us(1);
+            }
+            if h.sim.var32("s_since") == Some(0) { errs.push("never seen in a command".into()) }
+            h.sim.soc.ram_poke32(0x2007_fff0, 0xe7fe_e7fe);
+            h.sim.cpu[0].r[15] = 0x2007_fff0;
+            h.sim.cpu[0].it = 0;
+            let t = h.t;
+            while h.sim.reboots == 0 && h.t < t + 8000 * FS_PER_MS { h.delay_us(10_000) }
+            info = format!("restarted itself after {:.1} s", (h.t - t) as f64 / FS_PER_MS as f64 / 1e3);
+            if h.sim.reboots != 1 { errs.push(format!("{} reboots", h.sim.reboots)) }
+            if d.sym::<extern "C" fn(u32) -> i32>("sdk_ready")(15000) == 0 { errs.push("GPU never came back".into()) }
+            if k.q::<1>(0xE1) != Some([0xFF]) { errs.push("the GPU has a profile".into()) }
+            (k.config)(1, 0);
+            h.delay_us(2_500_000);
+            if !String::from_utf8_lossy(&h.sim.soc.usb.log).contains("RESTARTED: command 0x31, 2 bytes") { errs.push(format!("the log does not name the command: {:?}", String::from_utf8_lossy(&h.sim.soc.usb.log).chars().rev().take(300).collect::<String>().chars().rev().collect::<String>())) }
+        }
         _ => {}
     }
     for _ in 0..50 { if k.q::<4>(0xE7).map(u32::from_le_bytes) != Some(CAPS) { errs.push("link not clean afterwards".into()); break } }
     h.delay_us(60_000);
     let c1 = counters(&h);
-    if which != 4 && which > 1 && which != 6 && (c1.1 != c0.1 || c1.2 != c0.2) { errs.push(format!("{} bad frames, {} underruns", c1.1 - c0.1, c1.2 - c0.2)) }
+    if which != 4 && which != 7 && which > 1 && which != 6 && (c1.1 != c0.1 || c1.2 != c0.2) { errs.push(format!("{} bad frames, {} underruns", c1.1 - c0.1, c1.2 - c0.2)) }
     if !h.sim.soc.hstx.mon.locked { errs.push("no video".into()) }
     if let Some(f) = h.sim.fault() { errs.push(f.clone()) }
     println!("{} {:34} {}", if errs.is_empty() { "PASS" } else { "FAIL" }, name, info);
