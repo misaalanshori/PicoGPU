@@ -24,7 +24,17 @@
 #define FLOW_IRQ 0u  // PIO IRQ flag raised when CS rises
 
 static uint s_rx_pc, s_tx_pc, s_flow_pc;
-#define FLOW_WAIT_RELEASE (s_flow_pc + 4u)  // the `pull block` instruction
+#define FLOW_WAIT_RELEASE (s_flow_pc + 10u)  // the `pull block` instruction
+
+// Wires of 10-30 cm ring for 10-15 ns after every edge, and the ringing can
+// cross the input threshold again: one clock pulse would count as two. After
+// acting on an SCK edge the state machines therefore ignore SCK until just
+// before the opposite edge is due at the highest supported clock. The delay is
+// computed from clk_sys at init. A faster SPI_MAX_HZ leaves less protection.
+#ifndef SPI_MAX_HZ
+  #define SPI_MAX_HZ 24000000u
+#endif
+#define CS_BLANK 15u  // cycles; all the FLOW program's side-set leaves room for
 
 static uint load_program(const uint16_t *ins, uint8_t len) {
     const pio_program_t p = { .instructions = ins, .length = len, .origin = -1 };
@@ -229,14 +239,23 @@ void spi_slave_init(void) {
     input_pin(PIN_RESET, true);
     input_pin(PIN_DC, false);  // reserved: CS already frames packets
 
+    // Cycles from seeing one SCK edge to looking for the next.
+    uint32_t blank = clock_get_hz(clk_sys) / (2u * SPI_MAX_HZ);
+    blank = blank > 1u ? blank - 1u : 1u;
+    if (blank > 16u) blank = 16u;
+    // MOSI is sampled halfway through the high phase's blanking, when crosstalk
+    // from the SCK edge has settled; the host changes it on the falling edge.
+    const uint32_t to_sample = blank > 3u ? blank / 2u : 1u;
+    const uint32_t to_fall   = blank > to_sample ? blank - to_sample : 1u;
+
     // --- RX: once CS is low: wait for SCK high, sample MOSI, wait for SCK low
     // The CS interrupt restarts it at the first instruction, so SCK activity
     // while deselected (a host booting, a floating wire) is never sampled.
     const uint16_t rx[] = {
         (uint16_t)pio_encode_wait_gpio(false, PIN_CS),
-        (uint16_t)pio_encode_wait_gpio(true, PIN_SCK),
-        (uint16_t)pio_encode_in(pio_pins, 1),
-        (uint16_t)pio_encode_wait_gpio(false, PIN_SCK),
+        (uint16_t)(pio_encode_wait_gpio(true, PIN_SCK) | pio_encode_delay(to_sample - 1u)),
+        (uint16_t)(pio_encode_in(pio_pins, 1) | pio_encode_delay(to_fall - 1u)),
+        (uint16_t)(pio_encode_wait_gpio(false, PIN_SCK) | pio_encode_delay(blank - 1u)),
     };
     s_rx_pc = load_program(rx, 4);
     pio_sm_config c = pio_get_default_sm_config();
@@ -249,8 +268,9 @@ void spi_slave_init(void) {
     // --- TX: once CS is low: present a bit, hold it across one SCK pulse ----
     const uint16_t tx[] = {
         (uint16_t)pio_encode_wait_gpio(false, PIN_CS),
-        (uint16_t)pio_encode_out(pio_pins, 1),
-        (uint16_t)pio_encode_wait_gpio(true, PIN_SCK),
+        // out follows the falling edge directly, so MISO gets the full low phase
+        (uint16_t)(pio_encode_out(pio_pins, 1) | pio_encode_delay(blank > 2u ? blank - 2u : 0u)),
+        (uint16_t)(pio_encode_wait_gpio(true, PIN_SCK) | pio_encode_delay(blank - 1u)),
         (uint16_t)pio_encode_wait_gpio(false, PIN_SCK),
     };
     s_tx_pc = load_program(tx, 4);
@@ -263,28 +283,46 @@ void spi_slave_init(void) {
     // --- FLOW: BUSY and the MISO output enable follow CS --------------------
     // Side-set drives the MISO pin *direction*, so MISO floats between
     // transactions and can never fight another device.
+    //
+    // CS runs between MOSI and SCK and picks up spikes from both. A spike must
+    // not end a packet, so CS has to read HIGH three more times, 8, 13 and 19
+    // cycles after it first did (20-50 ns). SCK edges are at least 20 ns apart
+    // and never at those intervals from each other for all three samples.
+    #define FLOW_OP(ins, miso_on, delay) \
+        ((uint16_t)((ins) | pio_encode_sideset(1, (miso_on)) | pio_encode_delay(delay)))
     const uint16_t flow[] = {
-        (uint16_t)(pio_encode_wait_gpio(false, PIN_CS) | pio_encode_sideset(1, 0)),
-        (uint16_t)(pio_encode_set(pio_pins, 1) | pio_encode_sideset(1, 1)),
-        (uint16_t)(pio_encode_wait_gpio(true, PIN_CS) | pio_encode_sideset(1, 1)),
-        (uint16_t)(pio_encode_irq_set(false, FLOW_IRQ) | pio_encode_sideset(1, 0)),
-        (uint16_t)(pio_encode_pull(false, true) | pio_encode_sideset(1, 0)),
-        (uint16_t)(pio_encode_set(pio_pins, 0) | pio_encode_sideset(1, 0)),
+        /* 0*/ FLOW_OP(pio_encode_wait_gpio(false, PIN_CS), 0, 0),
+        /* 1*/ FLOW_OP(pio_encode_set(pio_pins, 1), 1, CS_BLANK),
+        /* 2*/ FLOW_OP(pio_encode_wait_gpio(true, PIN_CS), 1, 7),
+        /* 3*/ FLOW_OP(pio_encode_jmp_pin(5), 1, 4),
+        /* 4*/ FLOW_OP(pio_encode_jmp(2), 1, 0),
+        /* 5*/ FLOW_OP(pio_encode_jmp_pin(7), 1, 5),
+        /* 6*/ FLOW_OP(pio_encode_jmp(2), 1, 0),
+        /* 7*/ FLOW_OP(pio_encode_jmp_pin(9), 1, 0),
+        /* 8*/ FLOW_OP(pio_encode_jmp(2), 1, 0),
+        /* 9*/ FLOW_OP(pio_encode_irq_set(false, FLOW_IRQ), 0, 0),
+        /*10*/ FLOW_OP(pio_encode_pull(false, true), 0, 0),
+        /*11*/ FLOW_OP(pio_encode_set(pio_pins, 0), 0, 0),
     };
-    s_flow_pc = load_program(flow, 6);
+    s_flow_pc = load_program(flow, 12);  // relocates the jumps
     c = pio_get_default_sm_config();
     sm_config_set_set_pins(&c, PIN_BUSY, 1);
     sm_config_set_sideset(&c, 1, false, true);
     sm_config_set_sideset_pins(&c, PIN_MISO);
-    sm_config_set_wrap(&c, s_flow_pc, s_flow_pc + 5u);
+    sm_config_set_jmp_pin(&c, PIN_CS);
+    sm_config_set_wrap(&c, s_flow_pc, s_flow_pc + 11u);
 
     // Preset outputs before handing the pins to PIO: BUSY HIGH, MISO off.
     pio_sm_set_pins_with_mask(SPI_PIO, SM_FLOW, 1u << PIN_BUSY, 1u << PIN_BUSY | 1u << PIN_MISO);
     pio_sm_set_pindirs_with_mask(SPI_PIO, SM_FLOW, 1u << PIN_BUSY, 1u << PIN_BUSY | 1u << PIN_MISO);
     pio_gpio_init(SPI_PIO, PIN_BUSY);
     pio_gpio_init(SPI_PIO, PIN_MISO);
-    gpio_set_slew_rate(PIN_MISO, GPIO_SLEW_RATE_FAST);
-    gpio_set_drive_strength(PIN_MISO, GPIO_DRIVE_STRENGTH_8MA);
+    // Gentle edges: MISO runs next to SCK, and responses are read slowly.
+    const uint outs[] = { PIN_MISO, PIN_BUSY };
+    for (uint i = 0; i < 2; i++) {
+        gpio_set_slew_rate(outs[i], GPIO_SLEW_RATE_SLOW);
+        gpio_set_drive_strength(outs[i], GPIO_DRIVE_STRENGTH_4MA);
+    }
     pio_sm_init(SPI_PIO, SM_FLOW, FLOW_WAIT_RELEASE, &c);
 
     // --- DMA ----------------------------------------------------------------

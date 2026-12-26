@@ -52,6 +52,12 @@ static volatile bool g_reset_requested = false;
 
 static void gpio_irq_handler(uint gpio, uint32_t events) {
     if (gpio == PIN_RESET && (events & GPIO_IRQ_EDGE_FALL)) {
+        // Crosstalk can pull RESET low for a few ns; by now that is over. A
+        // real pulse is far longer than this handler can take to start, even
+        // when it has to be fetched from flash (hosts hold it for 100+ us).
+        for (int i = 0; i < 4; i++) {
+            if (gpio_get(PIN_RESET)) return;
+        }
         // BUSY rises here, before the host can look at it. If the main loop is
         // stuck and does not get to the reset in time, reboot the chip.
         spi_slave_force_busy();
