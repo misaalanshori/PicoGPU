@@ -324,6 +324,10 @@ static void handle_begin_frame(void) {
     coprocessor_set_error(ERR_OK);
 }
 
+#if FEATURE_DEFERRED_DRAW
+static bool s_flushing_deferred;
+#endif
+
 static void handle_end_frame(void) {
     // Compute render time
     if (g_state.frame_stats_enabled && g_state.in_frame) {
@@ -342,6 +346,7 @@ static void handle_end_frame(void) {
 #if FEATURE_DEFERRED_DRAW
     // Single-deferred mode: flush the deferred command queue now
     if (g_deferred_queue && g_deferred_queue_write > 0) {
+        s_flushing_deferred = true;  // execute, do not re-queue
         uint32_t pos = 0;
         while (pos + 3u <= g_deferred_queue_write) {
             uint8_t  op   = g_deferred_queue[pos];
@@ -352,6 +357,7 @@ static void handle_end_frame(void) {
             pos += 3u + plen;
         }
         g_deferred_queue_write = 0;  // reset queue
+        s_flushing_deferred = false;
     }
 #endif
 
@@ -476,7 +482,7 @@ void dispatch_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
     // immediately during active scanout. Streaming commands bypass this queue.
     // Only active when a BUFFERING_SINGLE_DEFERRED profile is running.
     // -------------------------------------------------------------------------
-    if (g_deferred_queue != NULL &&
+    if (g_deferred_queue != NULL && !s_flushing_deferred &&
         opcode != OP_BLIT_SPRITE &&
         opcode != OP_UPLOAD_VRAM &&
         opcode != OP_LOAD_PROCEDURE) {
