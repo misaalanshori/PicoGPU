@@ -106,6 +106,13 @@
   #define FEATURE_VM_COOPERATIVE 0
 #endif
 
+// --- Memory protection for scripts ---
+// Runs the interpreter unprivileged and lets the MPU confine it to the script's
+// own memory, so that no script can damage anything else.
+#ifndef FEATURE_VM_SANDBOX
+  #define FEATURE_VM_SANDBOX FEATURE_PAWN_VM
+#endif
+
 // --- ST7796 compatibility shim (Tier 3 display, Phase 5+) ---
 #ifndef FEATURE_ST7796_COMPAT
   #define FEATURE_ST7796_COMPAT 0
@@ -160,7 +167,7 @@
 // GPU Version
 // =============================================================================
 #define GPU_VERSION_MAJOR 1
-#define GPU_VERSION_MINOR 1
+#define GPU_VERSION_MINOR 2
 #define GPU_VERSION_PATCH 0
 
 // =============================================================================
@@ -179,7 +186,20 @@
   #define DEFERRED_QUEUE_SIZE_BYTES 8192
 #endif
 
-// Number of VM instructions to execute per cooperative timeslice
-#ifndef VM_COOPERATIVE_QUANTUM_INSTRUCTIONS
-  #define VM_COOPERATIVE_QUANTUM_INSTRUCTIONS 1000
+// How long a script runs before the main loop gets the core back, in us.
+// Cooperative: this plus one drawing call is what a script can add to the
+// latency of an SPI command.
+#ifndef VM_SLICE_COOPERATIVE_US
+  #define VM_SLICE_COOPERATIVE_US 25
+#endif
+#ifndef VM_SLICE_PARALLEL_US
+  #define VM_SLICE_PARALLEL_US 100
+#endif
+#ifndef VM_SLICE_BLOCKING_US
+  #define VM_SLICE_BLOCKING_US 1000
+#endif
+
+// Blocking mode stops a procedure that keeps the host waiting for longer.
+#ifndef VM_TIME_LIMIT_MS
+  #define VM_TIME_LIMIT_MS 250
 #endif

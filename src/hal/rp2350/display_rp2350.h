@@ -16,8 +16,9 @@ typedef struct profile_s profile_t;
 void display_rp2350_init(void);
 
 // Core 1 entry point. Installs the scanout interrupt, acknowledges through the
-// inter-core FIFO, then sleeps between interrupts. Never returns.
-void display_rp2350_core1_entry(void);
+// inter-core FIFO, then calls background() over and over; when that returns
+// false, sleeps until the next event first. Never returns.
+void display_rp2350_core1_entry(bool (*background)(void));
 
 // Retune clk_hstx if needed and start output for a profile. Framebuffer
 // pointers and geometry must be valid. Output must be stopped.

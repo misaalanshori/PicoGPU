@@ -20,6 +20,7 @@
   #include "../assets/display_list.h"
 #endif
 #include "../graphics/scissor.h"
+#include "../vm/vm_core.h"
 
 // =============================================================================
 // Deferred queue globals (exposed via profiles.h)
@@ -101,9 +102,9 @@ static const profile_t s_profiles[] = {
         .bpp_class     = 8,     .buffering    = BUFFERING_DOUBLE,
         .timing_id     = TIMING_1280x720_60,
         .fb_size_bytes = 320*180,
-        .sprite_vm_on  = 200*1024,   // with VM:   200 KB (leaves 128 KB for vm_heap)
+        .sprite_vm_on  = 200*1024,   // with VM:   200 KB  total = 200+120+113 = 433 KB
         .sprite_vm_off = 320*1024,   // without VM: 320 KB  total = 320+112 = 432 KB < 440 KB ✓
-        .vm_heap_bytes = 128*1024,
+        .vm_heap_bytes = 120*1024,
         .pll_vco_hz    = PLL_VCO_720P, .pll_postdiv1 = PLL_DIV1_720P, .pll_postdiv2 = PLL_DIV2_720P,
         .clk_hstx_hz   = HSTX_HZ_720P,
     },
@@ -187,6 +188,10 @@ void handle_system_config(const uint8_t *payload, uint16_t len) {
     GPU_LOG("[syscfg] entering INITIALIZING state");
     g_state.state = GPU_STATE_INITIALIZING;
 
+#if FEATURE_PAWN_VM
+    vm_shutdown();  // scripts must not draw while the memory is laid out anew
+#endif
+
     // 1. Stop video (on a frame boundary) before touching any FB pointers
     display_rp2350_stop();
     g_state.swap_pending = false;
@@ -245,8 +250,16 @@ void handle_system_config(const uint8_t *payload, uint16_t len) {
 
     // Reserve VM heap
     if (reserve_vm && prof->vm_heap_bytes > 0) {
-        arena_alloc(prof->vm_heap_bytes, 4); // reserved, Phase 4+
-        GPU_LOG("[syscfg] VM heap reserved: %lu bytes", (unsigned long)prof->vm_heap_bytes);
+        uint8_t *heap = arena_alloc(prof->vm_heap_bytes, 32);  // memory protection works in 32-byte units
+        GPU_LOG("[syscfg] VM heap %lu bytes -> %s", (unsigned long)prof->vm_heap_bytes, heap ? "OK" : "FAIL");
+        if (!heap) {
+            coprocessor_set_error(ERR_OUT_OF_MEMORY);
+            g_state.state = GPU_STATE_UNINITIALIZED;
+            return;
+        }
+#if FEATURE_PAWN_VM
+        vm_attach_heap(heap, prof->vm_heap_bytes);
+#endif
     }
 
     // 3. Now restart video with correct FB pointers in place
@@ -294,6 +307,9 @@ void handle_system_config(const uint8_t *payload, uint16_t len) {
 // =============================================================================
 void handle_soft_reset(void) {
     GPU_LOG("[syscfg] SOFT_RESET");
+#if FEATURE_PAWN_VM
+    vm_shutdown();
+#endif
     display_rp2350_stop();
     arena_reset();
     g_fb_back = g_fb_front = NULL;

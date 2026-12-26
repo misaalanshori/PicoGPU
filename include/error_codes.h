@@ -39,6 +39,7 @@
 #define ERR_UNSUPPORTED_PROFILE ERR_INVALID_PARAM       // unknown profile_id
 #define ERR_PAYLOAD_TOO_LARGE   ERR_INVALID_PARAM       // payload > ring buffer size
 #define ERR_VRAM_FULL_          ERR_VRAM_FULL           // compat alias
+#define ERR_VM_NOT_LOADED       ERR_VM_UNAVAILABLE      // VM command without a loaded script
 
 // Aliases for Phase 3 named-VRAM and display-list modules
 #define ERR_VRAM_NAME_NOT_FOUND  ERR_VRAM_NOT_FOUND     // vram_named.c: hash not in table

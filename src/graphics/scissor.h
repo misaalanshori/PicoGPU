@@ -41,3 +41,13 @@ const clip_rect_t *scissor_top(void);
 
 // Current stack depth (0 = no clipping active).
 int8_t scissor_depth(void);
+
+// The whole clip state, so that scripts can have one of their own.
+#define SCISSOR_STACK_DEPTH 8
+typedef struct {
+    clip_rect_t stack[SCISSOR_STACK_DEPTH];
+    int8_t      depth;
+} scissor_state_t;
+
+// Exchange the active clip state with *other.
+void scissor_swap(scissor_state_t *other);

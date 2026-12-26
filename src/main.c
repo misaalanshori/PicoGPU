@@ -31,6 +31,8 @@
 #include "transport/spi_slave.h"
 #include "protocol/packets.h"
 #include "protocol/dispatch.h"
+#include "state/gpu_lock.h"
+#include "vm/vm_core.h"
 
 #include "pico/stdlib.h"
 #include "pico/multicore.h"
@@ -62,15 +64,30 @@ static void gpio_irq_handler(uint gpio, uint32_t events) {
         // stuck and does not get to the reset in time, reboot the chip.
         spi_slave_force_busy();
         g_reset_requested = true;
+#if FEATURE_PAWN_VM
+        vm_abort();  // do not wait for a running script
+#endif
         watchdog_enable(RESET_WATCHDOG_MS, true);
     }
 }
 
 // =============================================================================
-// Core 1 entry — services the VBLANK interrupts (buffer flips, TE). Never returns.
+// Core 1 entry — services the VBLANK interrupts (buffer flips, TE) and, in
+// parallel mode, runs scripts. Never returns.
 // =============================================================================
+static bool core1_background(void) {
+#if FEATURE_VM_PARALLEL_CORE1
+    return vm_core1_service() == VM_BUSY;
+#else
+    return false;
+#endif
+}
+
 static void core1_entry(void) {
-    display_rp2350_core1_entry();
+#if FEATURE_VM_PARALLEL_CORE1
+    vm_core1_init();
+#endif
+    display_rp2350_core1_entry(core1_background);
 }
 
 // =============================================================================
@@ -178,8 +195,12 @@ static void hw_init_all(void) {
 
     // 8d. Protocol layers
     GPU_LOG("[hw_init] Step 8d: packets_init + dispatch_init");
+    gpu_lock_init();
     packets_init();
     dispatch_init();
+#if FEATURE_PAWN_VM
+    vm_init();
+#endif
 
     // 8e. Coprocessor state to UNINITIALIZED defaults
     GPU_LOG("[hw_init] Step 8e: coprocessor_state_init");
@@ -242,7 +263,7 @@ int main(void) {
             GPU_LOG("[main] RESET pin asserted");
             g_reset_requested = false;
             spi_slave_reset();
-            dispatch_command(OP_SOFT_RESET, NULL, 0);
+            dispatch_host_command(OP_SOFT_RESET, NULL, 0);
             watchdog_disable();
             spi_slave_ready();
         }
@@ -251,9 +272,14 @@ int main(void) {
         const uint8_t pct = spi_slave_fill_pct();
         if (pct > g_state.ring_peak_pct) g_state.ring_peak_pct = pct;
 
-        // One transaction at a time. Sleep when idle: the CS interrupt sets the
-        // event flag, so one that arrives in between is not missed.
-        if (!packets_process() && !g_reset_requested) __wfe();
+        // One transaction at a time, then a slice of script. Sleep when idle:
+        // the CS interrupt and VBLANK set the event flag, so one that arrives
+        // in between is not missed.
+        bool busy = packets_process();
+#if FEATURE_PAWN_VM
+        busy |= vm_service() == VM_BUSY;
+#endif
+        if (!busy && !g_reset_requested) __wfe();
     }
 
     return 0;

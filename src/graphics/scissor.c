@@ -9,11 +9,11 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
 
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
-#define SCISSOR_STACK_DEPTH 8
 
 static clip_rect_t s_stack[SCISSOR_STACK_DEPTH];
 static int8_t      s_depth = 0;   // 0 = empty (full-screen)
@@ -107,4 +107,12 @@ const clip_rect_t *scissor_top(void) {
 
 int8_t scissor_depth(void) {
     return s_depth;
+}
+
+void scissor_swap(scissor_state_t *other) {
+    const scissor_state_t t = *other;
+    memcpy(other->stack, s_stack, sizeof(s_stack));
+    other->depth = s_depth;
+    memcpy(s_stack, t.stack, sizeof(s_stack));
+    s_depth = t.depth;
 }

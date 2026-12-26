@@ -21,6 +21,9 @@ void handle_vram_lookup(const uint8_t *payload, uint16_t len);
 // VRAM_FREE_NAMED (0x83): mark slot as free. Does NOT zero VRAM data.
 void handle_vram_free_named(const uint8_t *payload, uint16_t len);
 
+// Offset registered for a hash, or 0xFFFFFFFF.
+uint32_t vram_named_find(uint32_t name_hash);
+
 // Clear entire table. Called by profiles.c on SYSTEM_CONFIG and SOFT_RESET.
 void vram_named_clear(void);
 

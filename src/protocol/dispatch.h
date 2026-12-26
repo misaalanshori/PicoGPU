@@ -8,8 +8,19 @@
 // Initialize dispatch layer (clears TX buffer).
 void dispatch_init(void);
 
-// Process a validated command: check state guards, route to handler, update status.
-// Called by packets.c for every valid CRC-checked packet.
+// Execute a command from the host: take the GPU lock, check state guards, route
+// to the handler, update the status. For every valid CRC-checked packet.
+void dispatch_host_command(uint8_t opcode, const uint8_t *payload, uint16_t len);
+
+// Execute a command from a script, with the script's own clip, blend, dither
+// and transparency settings. Returns its error code; the host's status is
+// untouched. The caller holds the GPU lock.
+uint8_t dispatch_script_command(uint8_t opcode, const uint8_t *payload, uint16_t len);
+
+// Give the script default drawing settings. Called when a procedure starts.
+void dispatch_reset_script_state(void);
+
+// The common part of the above, also for replaying recorded commands.
 void dispatch_command(uint8_t opcode, const uint8_t *payload, uint16_t len);
 
 // Queue a query response into the MISO TX buffer.

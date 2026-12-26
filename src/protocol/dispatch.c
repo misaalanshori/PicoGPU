@@ -20,6 +20,8 @@
 #include "../assets/vram.h"
 #include "../assets/vram_named.h"
 #include "../assets/display_list.h"
+#include "../state/gpu_lock.h"
+#include "../vm/vm_core.h"
 #include "../hal/rp2350/display_rp2350.h"
 #include "error_codes.h"
 #include "opcodes.h"
@@ -83,8 +85,14 @@ static uint32_t build_capabilities(void) {
 #if FEATURE_FPU_PRIMITIVES
     caps |= (1u << 2);
 #endif
-    // bits 3-7: ARBITRARY_ROTATION, VECTOR_FONTS, PAWN_VM, PAWN_FLOAT, ST7796_COMPAT
+    // bits 3, 4, 7: ARBITRARY_ROTATION, VECTOR_FONTS, ST7796_COMPAT
     // (not implemented; leave 0 so host correctly shows them as absent)
+#if FEATURE_PAWN_VM
+    caps |= (1u << 5);   // GPU_CAP_PAWN_VM
+#endif
+#if FEATURE_PAWN_FLOAT
+    caps |= (1u << 6);   // GPU_CAP_PAWN_FLOAT
+#endif
 #if FEATURE_DITHERING
     caps |= (1u << 11);  // GPU_CAP_DITHERING
 #endif
@@ -138,7 +146,10 @@ static void handle_get_vram_used(void) {
 }
 
 static void handle_get_vm_state(void) {
-    uint8_t buf[2] = { 0x00, 0x00 }; // VM not available (Phase 0/1)
+    uint8_t buf[2] = { 0x00, 0x00 };  // 0 = VM not available
+#if FEATURE_PAWN_VM
+    vm_get_state(buf);
+#endif
     dispatch_set_response(buf, 2);
 }
 
@@ -186,7 +197,7 @@ static void handle_get_events(void) {
     *p++ = n;
     for (uint8_t i = 0; i < n; i++) {
         *p++ = evts[i].event_type;
-        *p++ = evts[i].reserved;
+        *p++ = evts[i].flags;
         *p++ = (uint8_t)(evts[i].timestamp_ms & 0xFF);
         *p++ = (uint8_t)(evts[i].timestamp_ms >> 8);
         *p++ = (uint8_t)(evts[i].payload);
@@ -315,6 +326,10 @@ static void handle_set_pixel_format(const uint8_t *payload, uint16_t len) {
 
 static uint32_t s_frame_vblank;  // VBLANK count when the frame began
 
+#if FEATURE_PAWN_VM
+static void use_state_of(bool script);  // see below
+#endif
+
 static void handle_begin_frame(void) {
     // Time only this frame's own work, not the wait for the previous flip.
     display_rp2350_wait_swap();
@@ -327,6 +342,10 @@ static void handle_begin_frame(void) {
     if (g_state.frame_stats_enabled) {
         g_state.frame_start_us = time_us_64();
     }
+#if FEATURE_PAWN_VM
+    vm_frame_trigger(TRIGGER_BEGIN_FRAME);
+    use_state_of(false);
+#endif
     coprocessor_set_error(ERR_OK);
 }
 
@@ -335,6 +354,11 @@ static bool s_flushing_deferred;
 #endif
 
 static void handle_end_frame(void) {
+#if FEATURE_PAWN_VM
+    vm_frame_trigger(TRIGGER_END_FRAME);  // scripts add to the picture before the flip
+    use_state_of(false);
+#endif
+
     // Compute render time
     if (g_state.frame_stats_enabled && g_state.in_frame) {
         uint64_t delta_us  = time_us_64() - g_state.frame_start_us;
@@ -390,7 +414,73 @@ static void handle_set_blend_mode(const uint8_t *payload, uint16_t len) {
 }
 
 // =============================================================================
-// dispatch_command — main entry point from packets.c
+// Commands from the host and from scripts
+// =============================================================================
+#if FEATURE_PAWN_VM
+// Scripts have a drawing state of their own. The two change places when a
+// command comes from the other side than the last one.
+typedef struct {
+    uint8_t         dither_mode, blend_mode;
+    bool            chroma_key_enabled;
+    uint16_t        chroma_key_color;
+    scissor_state_t clip;
+} draw_state_t;
+
+static draw_state_t s_other_state;     // of the side that is not active
+static bool         s_script_state;    // the script's state is the active one
+static bool         s_from_script;     // executing a script's command
+static volatile bool s_reset_state;    // a new procedure has started
+static const draw_state_t k_default_state = { .dither_mode = DITHER_NONE, .blend_mode = BLEND_OVERWRITE, .chroma_key_color = 0xF81F };
+
+static void use_state_of(bool script) {
+    if (s_script_state == script) return;
+    s_script_state = script;
+    const draw_state_t t = s_other_state;
+    s_other_state.dither_mode        = g_state.dither_mode;
+    s_other_state.blend_mode         = g_state.blend_mode;
+    s_other_state.chroma_key_enabled = g_state.chroma_key_enabled;
+    s_other_state.chroma_key_color   = g_state.chroma_key_color;
+    g_state.dither_mode        = t.dither_mode;
+    g_state.blend_mode         = t.blend_mode;
+    g_state.chroma_key_enabled = t.chroma_key_enabled;
+    g_state.chroma_key_color   = t.chroma_key_color;
+    s_other_state.clip = t.clip;
+    scissor_swap(&s_other_state.clip);
+}
+
+// Without the lock: takes effect with the script's next command.
+void dispatch_reset_script_state(void) { s_reset_state = true; }
+
+uint8_t dispatch_script_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
+    const uint8_t host_error = g_state.last_error;  // GET_STATUS is about host commands
+    if (s_reset_state) {
+        s_reset_state = false;
+        use_state_of(false);
+        s_other_state = k_default_state;
+    }
+    use_state_of(true);
+    s_from_script = true;
+    g_state.last_error = ERR_OK;
+    dispatch_command(opcode, payload, len);
+    const uint8_t err = g_state.last_error;
+    g_state.last_error = host_error;
+    s_from_script = false;
+    return err;
+}
+#endif
+
+void dispatch_host_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
+    gpu_lock();
+#if FEATURE_PAWN_VM
+    // Queries do not draw; while a script draws, they are the common case.
+    if (opcode < OP_GET_STATUS) use_state_of(false);
+#endif
+    dispatch_command(opcode, payload, len);
+    gpu_unlock();
+}
+
+// =============================================================================
+// dispatch_command — execute one command. The caller holds the GPU lock.
 // =============================================================================
 void dispatch_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
     GPU_LOG_VERBOSE("[dispatch] opcode=0x%02X len=%u state=%u", opcode, len, (unsigned)g_state.state);
@@ -436,6 +526,15 @@ void dispatch_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
         return;
     }
 
+#if FEATURE_PAWN_VM
+    // VM commands take effect at once: never recorded, never deferred.
+    if (opcode == OP_SET_VM_MODE || (opcode >= OP_LOAD_PROCEDURE && opcode <= OP_UNSCHEDULE_PROCEDURE)) {
+        if (s_from_script) coprocessor_set_error(ERR_INVALID_PARAM);
+        else               vm_handle_command(opcode, payload, len);
+        return;
+    }
+#endif
+
     // -------------------------------------------------------------------------
     // Drawing state commands (no framebuffer access)
     // -------------------------------------------------------------------------
@@ -471,7 +570,11 @@ void dispatch_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
     // executing it. Streaming commands and management opcodes are exempted
     // inside dl_record_command() itself.
     // -------------------------------------------------------------------------
+#if FEATURE_PAWN_VM
+    if (dl_is_recording() && !s_from_script) {  // it is the host's recording
+#else
     if (dl_is_recording()) {
+#endif
         // BEGIN_DISPLAY_LIST during an active recording → forbidden; let the
         // handler report ERR_INVALID_PARAM by falling through to normal dispatch.
         if (opcode != OP_BEGIN_DISPLAY_LIST &&
@@ -562,7 +665,7 @@ void dispatch_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
         case OP_EXEC_DISPLAY_LIST:  handle_exec_display_list(payload, len);      return;
 #endif
 
-        // VM (Phase 4+)
+        // Reached only if the VM is not compiled in
         case OP_LOAD_PROCEDURE:
         case OP_EXEC_PROCEDURE:
         case OP_VM_RESET:

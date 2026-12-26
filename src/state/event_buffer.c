@@ -3,6 +3,7 @@
 // Drained by GET_EVENTS (0xE9) from the host via dispatch.c.
 
 #include "event_buffer.h"
+#include "pico/critical_section.h"
 #include "pico/time.h"
 
 #include <string.h>
@@ -14,6 +15,7 @@ static gpu_event_t s_buf[EVENT_BUFFER_CAPACITY];
 static uint8_t     s_head  = 0;   // index of oldest entry (read head)
 static uint8_t     s_tail  = 0;   // index of next write slot
 static uint8_t     s_count = 0;   // number of valid entries
+static critical_section_t s_lock; // scripts on Core 1 push events too
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -26,20 +28,21 @@ static inline uint16_t now_ms(void) {
 // API
 // ---------------------------------------------------------------------------
 void event_buffer_init(void) {
+    if (!critical_section_is_initialized(&s_lock)) critical_section_init(&s_lock);
     memset(s_buf, 0, sizeof(s_buf));
     s_head  = 0;
     s_tail  = 0;
     s_count = 0;
 }
 
-void event_buffer_push(uint8_t type, uint32_t payload) {
+static void push(uint8_t type, uint8_t flags, uint32_t payload) {
     if (s_count >= EVENT_BUFFER_CAPACITY) {
         // Buffer full (s_head == s_tail): the oldest entry is dropped and the
         // sentinel takes its slot, becoming the newest entry. Both indices move
         // so that they stay equal, which is what "full" means.
         gpu_event_t overflow = {
             .event_type   = EVT_BUFFER_OVERFLOW,
-            .reserved     = 0,
+            .flags        = 0,
             .timestamp_ms = now_ms(),
             .payload      = 0,
         };
@@ -52,7 +55,7 @@ void event_buffer_push(uint8_t type, uint32_t payload) {
 
     gpu_event_t ev = {
         .event_type   = type,
-        .reserved     = 0,
+        .flags        = flags,
         .timestamp_ms = now_ms(),
         .payload      = payload,
     };
@@ -61,13 +64,25 @@ void event_buffer_push(uint8_t type, uint32_t payload) {
     s_count++;
 }
 
+void event_buffer_push_flagged(uint8_t type, uint8_t flags, uint32_t payload) {
+    critical_section_enter_blocking(&s_lock);
+    push(type, flags, payload);
+    critical_section_exit(&s_lock);
+}
+
+void event_buffer_push(uint8_t type, uint32_t payload) {
+    event_buffer_push_flagged(type, 0, payload);
+}
+
 uint8_t event_buffer_drain(gpu_event_t *out, uint8_t max_count) {
+    critical_section_enter_blocking(&s_lock);
     uint8_t n = (s_count < max_count) ? s_count : max_count;
     for (uint8_t i = 0; i < n; i++) {
         out[i] = s_buf[s_head];
         s_head  = (s_head + 1u) & (EVENT_BUFFER_CAPACITY - 1u);
         s_count--;
     }
+    critical_section_exit(&s_lock);
     return n;
 }
 

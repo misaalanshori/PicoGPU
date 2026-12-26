@@ -37,6 +37,7 @@ static void __not_in_flash_func(on_vblank)(bool begin) {
             __dmb();
             g_state.swap_pending = false;
         }
+        __sev();  // scripts on Core 0 may be waiting for this
     } else {
         // Still blanking, and the last pixels have long left the FIFO.
         if (s_format_pending) {
@@ -55,10 +56,12 @@ void display_rp2350_init(void) {
     dvi_scanout_init();
 }
 
-void display_rp2350_core1_entry(void) {
+void display_rp2350_core1_entry(bool (*background)(void)) {
     dvi_scanout_install_irq(on_vblank);
     multicore_fifo_push_blocking(1u);
-    while (true) __wfe();
+    while (true) {
+        if (!background()) __wfe();
+    }
 }
 
 static uint32_t tmds_for_format(uint8_t format_enum) {

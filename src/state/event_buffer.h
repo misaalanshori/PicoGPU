@@ -15,12 +15,16 @@
 #define EVT_ERROR             0x04u  // Error condition (error code in payload byte 0)
 #define EVT_BUFFER_OVERFLOW   0xFFu  // Sentinel: events were dropped
 
+// EVT_VM_PROC_DONE: the trigger of schedule <payload> was skipped, because the
+// procedure was still busy with the previous one.
+#define EVT_FLAG_SKIPPED      0x01u
+
 // ---------------------------------------------------------------------------
 // Event record — 8 bytes, matches GET_EVENTS wire format exactly
 // ---------------------------------------------------------------------------
 typedef struct {
     uint8_t  event_type;    // EVT_* code
-    uint8_t  reserved;      // always 0x00
+    uint8_t  flags;         // EVT_FLAG_*, otherwise 0
     uint16_t timestamp_ms;  // low 16 bits of (time_us_64() / 1000) at push time
     uint32_t payload;       // event-specific data
 } gpu_event_t;              // 8 bytes
@@ -37,7 +41,9 @@ void event_buffer_init(void);
 
 // Push an event. If the buffer is full, the oldest entry is replaced with an
 // EVT_BUFFER_OVERFLOW sentinel and the new event is discarded (drop-oldest policy).
+// Safe from either core, not from interrupts.
 void event_buffer_push(uint8_t type, uint32_t payload);
+void event_buffer_push_flagged(uint8_t type, uint8_t flags, uint32_t payload);
 
 // Drain up to max_count events into out[]. Returns the number actually drained.
 // Drained events are removed from the ring.

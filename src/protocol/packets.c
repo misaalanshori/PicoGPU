@@ -88,7 +88,7 @@ bool packets_process(void) {
             coprocessor_set_error(ERR_CRC_MISMATCH);
             break;
         }
-        dispatch_command(op, payload, (uint16_t)len);
+        dispatch_host_command(op, payload, (uint16_t)len);
         pos += len + 6u;
     }
 

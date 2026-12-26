@@ -109,6 +109,13 @@ void handle_vram_alloc_named(const uint8_t *payload, uint16_t len) {
     coprocessor_set_error(ERR_OK);
 }
 
+uint32_t vram_named_find(uint32_t name_hash) {
+    for (uint32_t i = 0; i < NAMED_VRAM_SLOTS; i++) {
+        if (s_named_slots[i].in_use && s_named_slots[i].hash == name_hash) return s_named_slots[i].offset;
+    }
+    return 0xFFFFFFFFu;
+}
+
 // ---------------------------------------------------------------------------
 // handle_vram_lookup  (opcode 0x82)
 // Payload: name_hash(4B LE) = 4 bytes minimum.
@@ -116,17 +123,10 @@ void handle_vram_alloc_named(const uint8_t *payload, uint16_t len) {
 void handle_vram_lookup(const uint8_t *payload, uint16_t len) {
     if (len < 4) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
     uint32_t hash = (uint32_t)payload[0]|((uint32_t)payload[1]<<8)|((uint32_t)payload[2]<<16)|((uint32_t)payload[3]<<24);
-    for (uint32_t i = 0; i < NAMED_VRAM_SLOTS; i++) {
-        if (s_named_slots[i].in_use && s_named_slots[i].hash == hash) {
-            uint8_t buf[4]; put_u32le_nv(buf, s_named_slots[i].offset);
-            dispatch_set_response(buf, 4);
-            coprocessor_set_error(ERR_OK);
-            return;
-        }
-    }
-    uint8_t fail[4] = {0xFF,0xFF,0xFF,0xFF};
-    dispatch_set_response(fail, 4);
-    coprocessor_set_error(ERR_VRAM_NAME_NOT_FOUND);
+    const uint32_t offset = vram_named_find(hash);
+    uint8_t buf[4]; put_u32le_nv(buf, offset);
+    dispatch_set_response(buf, 4);
+    coprocessor_set_error(offset != 0xFFFFFFFFu ? ERR_OK : ERR_VRAM_NAME_NOT_FOUND);
 }
 
 // ---------------------------------------------------------------------------

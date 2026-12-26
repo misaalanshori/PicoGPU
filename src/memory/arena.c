@@ -7,8 +7,8 @@
 #include <string.h>
 
 // Arena backing store — ARENA_MAX_BYTES = TOTAL_SRAM - ARENA_OVERHEAD.
-// Aligned to 16 bytes for DMA safety. Placed in BSS (zero-initialized on cold boot).
-static uint8_t __attribute__((aligned(16))) _arena_backing[ARENA_MAX_BYTES];
+// Aligned to 32 bytes, the largest alignment arena_alloc() is asked for. Placed in BSS (zero-initialized on cold boot).
+static uint8_t __attribute__((aligned(32))) _arena_backing[ARENA_MAX_BYTES];
 
 uint8_t  *g_arena_base     = _arena_backing;
 uint32_t  g_arena_used     = 0;
