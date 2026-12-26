@@ -1,9 +1,11 @@
 //! Cortex-M33 core: executes decoded ops, NVIC, exceptions, cycle accounting.
 //!
-//! Arm does not publish a full M33 cycle table, so costs here are deliberately
-//! on the slow side of measured behaviour (no dual issue, 3-cycle taken
-//! branches, 2-cycle loads). `Timing::scale_pct` slows a core further for
-//! margin sweeps.
+//! Instruction timing follows the measurements in the RP2350 datasheet (3.7.4.9
+//! "Execution timing"): results that arrive a cycle late, folded branches, the
+//! FPU running beside the core, and a prefetcher about two words ahead of
+//! execution whose bus accesses compete with everything else. Exception entry
+//! and exit are not given there; see `Timing`. `scale_pct` slows a core further
+//! for margin sweeps.
 
 use crate::decode::*;
 use crate::soc::Soc;
@@ -13,17 +15,43 @@ const EXC_RETURN_MASK: u32 = 0xffff_ff80;
 
 #[derive(Clone, Copy)]
 pub struct Timing {
-    pub branch: u32,
-    pub load: u32,
+    /// Exception entry, exit and direct hand-over from one to the next. Neither
+    /// Arm nor Raspberry Pi gives numbers for this chip; 12 is what Arm quotes
+    /// for its other cores of this class.
     pub irq_entry: u32,
     pub irq_exit: u32,
+    pub irq_chain: u32,
     /// Extra percentage added to every instruction (0 = nominal).
     pub scale_pct: u32,
 }
 
 impl Default for Timing {
     fn default() -> Self {
-        Timing { branch: 3, load: 2, irq_entry: 14, irq_exit: 12, scale_pct: 0 }
+        Timing { irq_entry: 14, irq_exit: 12, irq_chain: 8, scale_pct: 0 }
+    }
+}
+
+/// A synchronous exception raised by the current instruction.
+#[derive(Clone, Copy, Debug)]
+struct Trap { exc: u32, addr: u32, cfsr: u32 }
+
+// CFSR bits
+const IACCVIOL: u32 = 1;
+const DACCVIOL: u32 = 1 << 1;
+const MMARVALID: u32 = 1 << 7;
+const IBUSERR: u32 = 1 << 8;
+const PRECISERR: u32 = 1 << 9;
+const BFARVALID: u32 = 1 << 15;
+const INVSTATE: u32 = 1 << 17;
+const STKOF: u32 = 1 << 20;
+const UNALIGNED: u32 = 1 << 24;
+const DIVBYZERO: u32 = 1 << 25;
+
+fn cfsr_name(b: u32) -> &'static str {
+    match b & !(MMARVALID | BFARVALID) {
+        IACCVIOL => "memory protection: instruction fetch", DACCVIOL => "memory protection: data access", IBUSERR => "bus error on instruction fetch",
+        PRECISERR => "bus error on data access", INVSTATE => "jump to an address without the Thumb bit", STKOF => "stack overflow", UNALIGNED => "unaligned access",
+        DIVBYZERO => "division by zero", _ => "fault",
     }
 }
 
@@ -54,11 +82,35 @@ pub struct Cpu {
     pub active_stack: Vec<(u32, u8)>, // (exception number, priority)
     pub event: bool,
     pub sleeping: bool,
+    pub wfi: bool,
     pub halted: bool, // held in bootrom / reset
     pub t: u64,       // cycle at which the next instruction starts
     pub tm: Timing,
     frac: u32,
-    last_line: u32,
+    // Prefetcher: ready time of the words around the PC, next word to request,
+    // and when the instruction bus can take another address.
+    fw: [u64; 4],
+    fnext: u32,
+    ibus: u64,
+    /// Word being executed and when that began; words up to two ahead of it
+    /// are requested from then on.
+    fcur: u32,
+    fcur_t: u64,
+    // Pipeline state left by the previous instruction.
+    late: u16,
+    prev16: bool,
+    prev_free: bool, // may have a branch or NOP folded into it
+    prev_sets: bool,
+    prev_stack: bool,
+    paired: bool,
+    folded: bool,
+    /// The branch depends on flags the instruction before it sets.
+    held: bool,
+    fpu_free: u64,
+    fp_late: u32,
+    fp_ready: u64,
+    fp_flags: u64,
+    fp_mac: bool,
     pub sysregs: std::collections::HashMap<u32, u32>,
     pub instrs: u64,
     pub irq_count: [u64; 64],
@@ -83,14 +135,32 @@ pub struct Cpu {
     syst_csr: u32,
     syst_rvr: u32,
     syst_next: u64,
+    syst_flag: bool,
     pub sys_count: [u64; 2],
+    msplim: u32,
+    ccr: u32,
+    cpacr: u32,
+    shpr1: u32,
+    shpr2: u32,
+    shcsr: u32,
+    cfsr: u32,
+    mmfar: u32,
+    bfar: u32,
+    demcr: u32,
+    dwt_ctrl: u32,
+    actlr: u32,
+    scr: u32,
+    /// FP registers of the interrupted code still to be written to the stack.
+    lazy_fp: bool,
+    /// Registers before the current instruction, for unprivileged code whose
+    /// faults are handled: a faulting instruction must leave no trace.
+    saved: ([u32; 16], u8),
     /// CONTROL.nPRIV and the MPU (Armv8-M, 8 regions).
     npriv: bool,
     mpu_ctrl: u32,
     mpu_rnr: u32,
     mpu: [(u32, u32); 8], // RBAR, RLAR
-    /// Synchronous exception raised by the current instruction (number, address).
-    trap: Option<(u32, u32)>,
+    trap: Option<Trap>,
     pub faults: u64, // handled script faults
     pub fault_log: Vec<String>,
     /// Cycles and flash wait cycles per 16 bytes of code, when profiling.
@@ -134,10 +204,12 @@ impl Cpu {
             id, r: [0; 16], n: false, z: false, c: false, v: false, q: false, ge: 0, it: 0, s: [0; 32], fpscr: 0,
             fpca: false, primask: false, faultmask: false, basepri: 0, control_spsel: false, other_sp: 0, ipsr: 0,
             vtor: 0, nvic_en: 0, nvic_pend: 0, nvic_active: 0, prio: [0; 64], active_stack: vec![], event: false,
-            sleeping: false, halted: true, t: NEVER, tm: Timing::default(), frac: 0, last_line: !0,
+            sleeping: false, wfi: false, halted: true, t: NEVER, tm: Timing::default(), frac: 0, fw: [0; 4], fnext: 0, ibus: 0, fcur: !0, fcur_t: 0, late: 0, prev16: false, prev_free: false, prev_sets: false, prev_stack: false, paired: false, folded: false, held: false,
+            fpu_free: 0, fp_late: 0, fp_ready: 0, fp_flags: 0, fp_mac: false,
             sysregs: Default::default(), instrs: 0, irq_count: [0; 64], isr_cyc: [0; 64], isr_max: [0; 64], isr_t0: vec![], fault: None, cyccnt_base: 0,
             trace: [0; 64], tpos: 0, idle_cycles: 0, sleep_from: 0, sp_min: !0,
-            psplim: 0, psp_room: !0, pend_sv: false, pend_st: false, shpr3: 0, syst_csr: 0, syst_rvr: 0, syst_next: NEVER, sys_count: [0; 2],
+            psplim: 0, psp_room: !0, pend_sv: false, pend_st: false, shpr3: 0, syst_csr: 0, syst_rvr: 0, syst_next: NEVER, syst_flag: false, sys_count: [0; 2],
+            msplim: 0, ccr: 0x201, cpacr: 0, shpr1: 0, shpr2: 0, shcsr: 0, cfsr: 0, mmfar: 0, bfar: 0, demcr: 0, dwt_ctrl: 0, actlr: 0, scr: 0, lazy_fp: false, saved: ([0; 16], 0),
             npriv: false, mpu_ctrl: 0, mpu_rnr: 0, mpu: [(0, 0); 8], trap: None, faults: 0, fault_log: vec![], prof: None,
         }
     }
@@ -152,9 +224,69 @@ impl Cpu {
         self.r[15] = pc & !1;
         self.halted = false;
         self.t = t;
+        self.refetch(pc & !1, t, 1);
     }
 
-    fn xpsr(&self) -> u32 {
+    // ------------------------------------------------------------ prefetcher
+
+    /// Request the words up to two ahead of the current one that are still
+    /// outstanding, unless a branch redirects the prefetcher at `limit`.
+    #[inline(always)]
+    fn prefetch(&mut self, soc: &mut Soc, limit: u64) {
+        while self.fnext.wrapping_sub(self.fcur) <= 8 {
+            let s = self.ibus.max(self.fcur_t);
+            if s >= limit { break }
+            self.request(soc, s);
+        }
+    }
+
+    #[inline(always)]
+    fn request(&mut self, soc: &mut Soc, s: u64) {
+        let a = self.fnext;
+        let done = s + 1 + soc.fetch_wait(self.id, a, s) as u64;
+        self.fw[(a >> 2 & 3) as usize] = done;
+        self.ibus = done;
+        self.fnext = a.wrapping_add(4);
+    }
+
+    /// The program continues at `pc` at time `t`, which allows `lead` cycles
+    /// for fetching it. An access already on the bus has to finish first.
+    fn refetch(&mut self, pc: u32, t: u64, lead: u64) {
+        self.fnext = pc & !3;
+        self.fcur = !0;
+        self.fcur_t = t.saturating_sub(lead);
+    }
+
+    /// Time at which the instruction at `pc` can start, given its bytes must
+    /// have arrived.
+    #[inline(always)]
+    fn fetch(&mut self, soc: &mut Soc, pc: u32, len: u8, t: u64) -> u64 {
+        let w = pc & !3;
+        if w != self.fcur {
+            if self.fcur == !0 {
+                // first word after a branch
+                self.fcur = w;
+                let s = self.ibus.max(self.fcur_t);
+                self.request(soc, s);
+            } else {
+                self.prefetch(soc, u64::MAX);
+                self.fcur = w;
+            }
+            self.fcur_t = t.max(self.fw[(w >> 2 & 3) as usize]);
+        }
+        let mut t = t.max(self.fw[(w >> 2 & 3) as usize]);
+        if len == 4 && pc & 2 != 0 {
+            let n = w.wrapping_add(4);
+            if self.fnext.wrapping_sub(n) as i32 <= 0 {
+                let s = self.ibus.max(self.fcur_t);
+                self.request(soc, s);
+            }
+            t = t.max(self.fw[(n >> 2 & 3) as usize]);
+        }
+        t
+    }
+
+    pub fn xpsr(&self) -> u32 {
         (self.n as u32) << 31 | (self.z as u32) << 30 | (self.c as u32) << 29 | (self.v as u32) << 28
             | (self.q as u32) << 27 | (self.ge as u32) << 16 | 1 << 24 | self.ipsr
             | ((self.it as u32 & 3) << 25) | ((self.it as u32 >> 2) << 10)
@@ -186,27 +318,47 @@ impl Cpu {
     }
 
     fn cur_prio(&self) -> i32 {
+        let mut p = self.cur_prio_unmasked();
+        if self.primask { p = p.min(0) }
+        p
+    }
+
+    fn cur_prio_unmasked(&self) -> i32 {
         let mut p = 256;
         for a in &self.active_stack {
             p = p.min(a.1 as i32);
         }
         if self.basepri != 0 { p = p.min(self.basepri as i32) }
-        if self.primask { p = p.min(0) }
         if self.faultmask { p = p.min(-1) }
         p
     }
 
     /// Highest-priority pending, enabled, not-active interrupt that may preempt.
     #[inline(always)]
-    pub fn irq_candidate(&self, lines: u64) -> bool {
-        ((lines | self.nvic_pend) & self.nvic_en & !self.nvic_active) != 0
+    pub fn irq_candidate(&self) -> bool {
+        self.nvic_pend & self.nvic_en & !self.nvic_active != 0
+    }
+
+    /// Interrupt inputs set the pending bit while HIGH, or on a rising edge
+    /// while the handler runs; only entry or software clears it.
+    #[inline(always)]
+    pub fn latch(&mut self, lines: u64, edges: u64) {
+        self.nvic_pend |= edges | lines & !self.nvic_active;
+    }
+
+    /// Would WFE (or WFI, which ignores PRIMASK) end now?
+    pub fn wakes(&self, wfi: bool) -> bool {
+        let mut c = self.cur_prio();
+        if wfi && self.primask { c = self.cur_prio_unmasked() }
+        self.pick_below(c).is_some()
     }
 
     /// Exception number to take now, if any. Lowest priority value first, then
     /// lowest number.
-    fn pick(&self, lines: u64) -> Option<u32> {
-        let mut p = (lines | self.nvic_pend) & self.nvic_en & !self.nvic_active;
-        let cur = self.cur_prio();
+    fn pick(&self) -> Option<u32> { self.pick_below(self.cur_prio()) }
+
+    fn pick_below(&self, cur: i32) -> Option<u32> {
+        let mut p = self.nvic_pend & self.nvic_en & !self.nvic_active;
         let mut best: Option<(u8, u32)> = None;
         for (pend, exc, shift) in [(self.pend_sv, 14, 16), (self.pend_st, 15, 24)] {
             let pr = (self.shpr3 >> shift) as u8;
@@ -223,29 +375,49 @@ impl Cpu {
         best.map(|b| b.1)
     }
 
-    fn enter(&mut self, soc: &mut Soc, exc: u32) {
+    /// Priority of a system exception.
+    fn sys_prio(&self, exc: u32) -> u8 {
+        match exc {
+            4..=7 => (self.shpr1 >> ((exc - 4) * 8)) as u8,
+            11 => (self.shpr2 >> 24) as u8,
+            14 => (self.shpr3 >> 16) as u8,
+            _ => (self.shpr3 >> 24) as u8,
+        }
+    }
+
+    fn enter(&mut self, soc: &mut Soc, mut exc: u32, chained: bool) {
         let fp = self.fpca;
         let frame = if fp { 26 } else { 8 };
-        let mut sp = self.r[13] - frame * 4;
+        let thread = self.active_stack.is_empty();
+        let on_psp = self.control_spsel && thread;
+        let mut sp = self.r[13].wrapping_sub(frame * 4);
         let align = sp & 4 != 0;
         sp &= !7;
-        let x = self.xpsr() | (align as u32) << 9;
-        let regs = [self.r[0], self.r[1], self.r[2], self.r[3], self.r[12], self.r[14], self.r[15], x];
-        for (i, v) in regs.iter().enumerate() {
-            soc.ram_poke32(sp + i as u32 * 4, *v);
-        }
-        if fp {
-            // Lazy stacking: hardware reserves the space and fills it only if the
-            // handler uses FP. We store eagerly (same result) but charge nothing.
-            for i in 0..16 {
-                soc.ram_poke32(sp + 32 + i * 4, self.s[i as usize]);
+        let limit = if on_psp { self.psplim } else { self.msplim };
+        let over = sp < limit;
+        if over {
+            // No room for the frame: nothing is written, the stack pointer stops
+            // at its limit, and a UsageFault takes over.
+            if !on_psp || self.shcsr >> 18 & 1 == 0 { return self.die(soc, format!("stack overflow on exception entry: sp {:#x}, limit {:#x}", sp, limit)) }
+            sp = limit;
+            exc = 6;
+            self.cfsr |= STKOF;
+        } else {
+            let x = self.xpsr() | (align as u32) << 9;
+            let regs = [self.r[0], self.r[1], self.r[2], self.r[3], self.r[12], self.r[14], self.r[15], x];
+            for (i, v) in regs.iter().enumerate() { soc.ram_poke32(sp + i as u32 * 4, *v) }
+            if fp {
+                // Lazy stacking: the space is reserved now and filled when the
+                // handler first uses the FPU. Storing at once gives the same
+                // result; the time is charged when it is due (`lazy_fp`).
+                for i in 0..16 { soc.ram_poke32(sp + 32 + i * 4, self.s[i as usize]) }
+                soc.ram_poke32(sp + 96, self.fpscr);
+                self.lazy_fp = true;
             }
-            soc.ram_poke32(sp + 96, self.fpscr);
+            if on_psp { self.note_psp(sp) }
         }
-        let thread = self.active_stack.is_empty();
-        if self.control_spsel && thread { self.check_psp(soc, sp) }
         let mut lr = 0xffff_ffe1u32 | (!fp as u32) << 4 | (thread as u32) << 3;
-        if self.control_spsel && thread {
+        if on_psp {
             lr |= 4;
             std::mem::swap(&mut self.other_sp, &mut sp);
             self.control_spsel = false;
@@ -255,31 +427,40 @@ impl Cpu {
         self.fpca = false;
         self.it = 0;
         self.ipsr = exc;
-        let prio = match exc {
-            4..=7 => { self.faults += 1; 0 }
-            11 => 0,
-            14 => { self.pend_sv = false; self.sys_count[0] += 1; (self.shpr3 >> 16) as u8 }
-            15 => { self.pend_st = false; self.sys_count[1] += 1; (self.shpr3 >> 24) as u8 }
-            _ => {
-                let irq = (exc - 16) as usize;
-                self.nvic_pend &= !(1u64 << irq);
-                self.nvic_active |= 1u64 << irq;
-                self.irq_count[irq] += 1;
-                self.prio[irq]
+        let prio = if exc < 16 {
+            match exc {
+                4..=7 => self.faults += 1,
+                14 => { self.pend_sv = false; self.sys_count[0] += 1 }
+                15 => { self.pend_st = false; self.sys_count[1] += 1 }
+                _ => {}
             }
+            self.sys_prio(exc)
+        } else {
+            let irq = (exc - 16) as usize;
+            self.nvic_pend &= !(1u64 << irq);
+            self.nvic_active |= 1u64 << irq;
+            self.irq_count[irq] += 1;
+            self.prio[irq]
         };
         self.active_stack.push((exc, prio));
-        let (vec, lat) = soc.read(self.id, self.vtor + exc * 4, SZ_W, self.t);
-        self.r[15] = vec & !1;
-        self.last_line = !0;
         self.isr_t0.push(self.t);
-        self.t += (self.tm.irq_entry + lat) as u64;
+        let (vec, lat) = soc.read(self.id, self.vtor + exc * 4, SZ_W, self.t);
+        self.t += (if chained { self.tm.irq_chain } else { self.tm.irq_entry } + lat) as u64;
         self.event = true;
-        soc.excl[self.id] = None;
+        soc.excl_local[self.id] = false;
+        self.late = 0;
+        self.r[15] = vec & !1;
+        self.refetch(vec & !1, self.t, 1);
+        if vec & 1 == 0 { self.die(soc, format!("exception vector {} is {:#010x}: no Thumb bit", exc, vec)) }
     }
 
     fn exc_return(&mut self, soc: &mut Soc, lr: u32) {
         let (exc, _) = self.active_stack.pop().expect("exception return with no active exception");
+        // Integrity checks: the frame must belong to the mode returned to.
+        let thread = self.active_stack.is_empty();
+        if (lr >> 3 & 1 != 0) != thread || lr & 0x61 != 0x61 || lr >> 2 & 1 != 0 && !thread {
+            return self.die(soc, format!("invalid EXC_RETURN {:#010x} (INVPC)", lr));
+        }
         let d = self.t - self.isr_t0.pop().unwrap_or(self.t);
         if exc >= 16 {
             let i = (exc - 16) as usize;
@@ -307,16 +488,24 @@ impl Cpu {
                 self.s[i as usize] = rd(8 + i);
             }
             self.fpscr = rd(24);
+            // Registers that never left the FPU need not come back.
+            if !self.lazy_fp { self.t += 17 }
+            self.lazy_fp = false;
         }
         self.fpca = fp;
         self.set_xpsr(x);
         self.ipsr = self.active_stack.last().map_or(0, |a| a.0);
         self.r[13] = sp + if fp { 104 } else { 32 } + if x >> 9 & 1 != 0 { 4 } else { 0 };
-        self.last_line = !0;
-        self.t += self.tm.irq_exit as u64;
         self.event = true;
         self.faultmask = false;
-        soc.excl[self.id] = None;
+        soc.excl_local[self.id] = false;
+        self.late = 0;
+        if x >> 24 & 1 == 0 { return self.die(soc, format!("exception return to {:#010x} without the Thumb bit", self.r[15])) }
+        // Another exception waiting: go straight there, skipping the unstacking.
+        self.latch(soc.irq_lines[self.id], std::mem::take(&mut soc.irq_edges[self.id]));
+        if let Some(e) = self.pick() { return self.enter(soc, e, true) }
+        self.t += self.tm.irq_exit as u64;
+        self.refetch(self.r[15], self.t, 1);
     }
 
     /// Permission check. what: 0 = read, 1 = write, 2 = execute.
@@ -349,83 +538,168 @@ impl Cpu {
                 _ => false,
             },
         };
-        if !ok && self.trap.is_none() { self.trap = Some((4, a)) }
+        if !ok && self.trap.is_none() {
+            self.trap = Some(Trap { exc: 4, addr: a, cfsr: if what == 2 { IACCVIOL } else { DACCVIOL | MMARVALID } })
+        }
         ok
     }
 
-    /// Scripts have a stack limit; crossing it is a fault on the real chip.
-    #[inline(always)]
-    fn check_psp(&mut self, soc: &Soc, sp: u32) {
+    fn note_psp(&mut self, sp: u32) {
         let room = sp.wrapping_sub(self.psplim);
-        if sp < self.psplim { self.die(soc, format!("script stack overflow: sp {:#x}, limit {:#x}", sp, self.psplim)) }
-        else if self.psplim != 0 && room < self.psp_room { self.psp_room = room }
+        if self.psplim != 0 && room < self.psp_room { self.psp_room = room }
     }
 
-    fn ppb_read(&mut self, a: u32, lines: u64) -> u32 {
+    fn user(&self) -> bool { self.npriv && self.ipsr == 0 }
+
+    fn fault(&mut self, exc: u32, cfsr: u32, addr: u32) {
+        if self.trap.is_none() { self.trap = Some(Trap { exc, addr, cfsr }) }
+    }
+
+    /// The stack pointer must stay at or above the limit of the stack in use.
+    #[inline(always)]
+    fn below_limit(&mut self, sp: u32) -> bool {
+        let lim = if self.control_spsel { self.psplim } else { self.msplim };
+        if sp < lim { self.fault(6, STKOF, sp); return true }
+        false
+    }
+
+    fn syst_scale(&self, soc: &Soc) -> u64 {
+        // CLKSOURCE = 0 counts the 1 us tick, 1 counts clk_sys
+        if self.syst_csr & 4 != 0 { 1 } else { soc.sys_hz / 1_000_000 }
+    }
+    fn syst_arm(&mut self, soc: &Soc) {
+        // A reload value of 0 stops the timer.
+        self.syst_next = if self.syst_csr & 1 == 0 || self.syst_rvr == 0 { NEVER } else { self.t + (self.syst_rvr as u64 + 1) * self.syst_scale(soc) };
+    }
+    fn syst_tick(&mut self, soc: &Soc) {
+        if self.t >= self.syst_next {
+            self.syst_flag = true;
+            if self.syst_csr & 2 != 0 { self.pend_st = true }
+            let step = (self.syst_rvr as u64 + 1) * self.syst_scale(soc);
+            self.syst_next = if self.syst_rvr == 0 { NEVER } else { (self.syst_next + step).max(self.t + 1) };
+        }
+    }
+    fn cyccnt_on(&self) -> bool { self.demcr >> 24 & 1 != 0 && self.dwt_ctrl & 1 != 0 }
+
+    fn ppb_read(&mut self, soc: &mut Soc, a: u32) -> u32 {
         let half = |v: u64, i: u32| (v >> ((i & 1) * 32)) as u32;
+        if a >> 16 != 0xe000 { return *self.sysregs.get(&a).unwrap_or(&0) }
         match a & 0xffff {
-            0x1004 => (self.t - self.cyccnt_base) as u32,
+            0x1000 => self.dwt_ctrl | 4 << 28,
+            0x1004 => if self.cyccnt_on() { (self.t - self.cyccnt_base) as u32 } else { self.cyccnt_base as u32 },
             0xe004 => 1,
-            0xe010 => self.syst_csr,
+            0xe008 => self.actlr,
+            0xe010 => self.syst_csr | (std::mem::take(&mut self.syst_flag) as u32) << 16,
             0xe014 => self.syst_rvr,
-            0xe018 => if self.syst_next == NEVER { 0 } else { self.syst_next.saturating_sub(self.t) as u32 },
+            0xe018 => if self.syst_next == NEVER { 0 } else { (self.syst_next.saturating_sub(self.t) / self.syst_scale(soc).max(1)) as u32 & 0xff_ffff },
+            0xe01c => 0xc000_0000,
             0xe100..=0xe104 | 0xe180..=0xe184 => half(self.nvic_en, (a & 7) >> 2),
-            0xe200..=0xe204 | 0xe280..=0xe284 => half(self.nvic_pend | lines, (a & 7) >> 2),
+            0xe200..=0xe204 | 0xe280..=0xe284 => half(self.nvic_pend, (a & 7) >> 2),
             0xe300..=0xe304 => half(self.nvic_active, (a & 7) >> 2),
             0xe400..=0xe43c => { let i = (a & 0x3f) as usize; u32::from_le_bytes(self.prio[i..i + 4].try_into().unwrap()) }
             0xed00 => 0x411f_d210,
-            0xed04 => self.ipsr | (self.pend_sv as u32) << 28 | (self.pend_st as u32) << 26,
+            0xed04 => {
+                let next = self.pick_below(256).unwrap_or(0);
+                self.ipsr | ((self.active_stack.len() <= 1) as u32) << 11 | next << 12 | ((next >= 16) as u32) << 22 | (self.pend_sv as u32) << 28 | (self.pend_st as u32) << 26
+            }
             0xed08 => self.vtor,
+            0xed0c => 0xfa05_0000,
+            0xed10 => self.scr,
+            0xed14 => self.ccr,
+            0xed18 => self.shpr1,
+            0xed1c => self.shpr2,
             0xed20 => self.shpr3,
+            0xed24 => self.shcsr,
+            0xed28 => self.cfsr,
+            0xed34 => self.mmfar,
+            0xed38 => self.bfar,
+            0xed88 => self.cpacr,
             0xed90 => 8 << 8,
             0xed94 => self.mpu_ctrl,
             0xed98 => self.mpu_rnr,
-            0xed9c => self.mpu[self.mpu_rnr as usize].0,
-            0xeda0 => self.mpu[self.mpu_rnr as usize].1,
+            0xed9c | 0xeda4 | 0xedac | 0xedb4 => self.mpu[self.mpu_slot(a, 0xed9c)].0,
+            0xeda0 | 0xeda8 | 0xedb0 | 0xedb8 => self.mpu[self.mpu_slot(a, 0xeda0)].1,
+            0xedfc => self.demcr,
             _ => *self.sysregs.get(&a).unwrap_or(&0),
         }
     }
 
-    fn ppb_write(&mut self, a: u32, sz: u8, v: u32) {
+    /// Region behind MPU_RBAR/RLAR (offset 0) or their aliases A1-A3.
+    fn mpu_slot(&self, a: u32, first: u32) -> usize {
+        match ((a & 0xffff) - first) / 8 { 0 => self.mpu_rnr as usize, n => ((self.mpu_rnr & !3) + n) as usize & 7 }
+    }
+
+    fn ppb_write(&mut self, soc: &mut Soc, a: u32, sz: u8, v: u32) {
+        const IRQS: u64 = (1 << 52) - 1;
         let set = |r: u64, i: u32, v: u32| r | (v as u64) << ((i & 1) * 32);
         let clr = |r: u64, i: u32, v: u32| r & !((v as u64) << ((i & 1) * 32));
         let i = (a & 7) >> 2;
-        match a & 0xffff {
-            0x1004 => self.cyccnt_base = self.t - v as u64,
-            0xe100..=0xe107 => self.nvic_en = set(self.nvic_en, i, v),
-            0xe180..=0xe187 => self.nvic_en = clr(self.nvic_en, i, v),
-            0xe200..=0xe207 => self.nvic_pend = set(self.nvic_pend, i, v),
-            0xe280..=0xe287 => self.nvic_pend = clr(self.nvic_pend, i, v),
-            0xe400..=0xe43f => {
-                let k = (a & 0x3f) as usize;
-                if sz == SZ_W { self.prio[k & !3..(k & !3) + 4].copy_from_slice(&(v & 0xf0f0_f0f0).to_le_bytes()) }
-                else { self.prio[k] = v as u8 & 0xf0 }
+        if a & 0xffff_ffc0 == 0xe000_e400 {
+            let k = (a & 0x3f) as usize;
+            match sz {
+                SZ_W => self.prio[k & !3..(k & !3) + 4].copy_from_slice(&(v & 0xf0f0_f0f0).to_le_bytes()),
+                SZ_H => self.prio[k & !1..(k & !1) + 2].copy_from_slice(&(v as u16 & 0xf0f0).to_le_bytes()),
+                _ => self.prio[k] = v as u8 & 0xf0,
             }
+            return;
+        }
+        // Narrow writes change only their bytes; for write-1 registers the
+        // others are written as 0.
+        let (v, a) = if sz == SZ_W { (v, a) } else {
+            let sh = (a & 3) * 8;
+            let m = if sz == SZ_B { 0xffu32 } else { 0xffff } << sh;
+            let old = if matches!(a & 0xfffc, 0xe010 | 0xe014 | 0xed08..=0xed24 | 0xed88 | 0xed94..=0xedb8 | 0xedfc) { self.ppb_read(soc, a & !3) } else { 0 };
+            (old & !m | v << sh & m, a & !3)
+        };
+        if a >> 16 != 0xe000 { self.sysregs.insert(a, v); return }
+        match a & 0xffff {
+            0x1000 => { let was = self.cyccnt_on(); self.dwt_ctrl = v & 0x0fff_ffff; self.cyccnt_switch(was) }
+            0x1004 => self.cyccnt_base = if self.cyccnt_on() { self.t.wrapping_sub(v as u64) } else { v as u64 },
+            0xe008 => self.actlr = v,
+            0xe100..=0xe107 => self.nvic_en = set(self.nvic_en, i, v) & IRQS,
+            0xe180..=0xe187 => self.nvic_en = clr(self.nvic_en, i, v),
+            0xe200..=0xe207 => self.nvic_pend = set(self.nvic_pend, i, v) & IRQS,
+            // an input that is still HIGH sets the bit again at once
+            0xe280..=0xe287 => self.nvic_pend = clr(self.nvic_pend, i, v),
             0xe010 => {
-                if v & 1 != 0 && self.syst_csr & 1 == 0 { self.syst_next = self.t + self.syst_rvr as u64 + 1 }
-                if v & 1 == 0 { self.syst_next = NEVER }
+                let start = v & 1 != 0 && self.syst_csr & 1 == 0;
                 self.syst_csr = v & 7;
+                if start || v & 1 == 0 { self.syst_arm(soc) }
             }
             0xe014 => self.syst_rvr = v & 0xff_ffff,
-            0xe018 => if self.syst_next != NEVER { self.syst_next = self.t + self.syst_rvr as u64 + 1 },
+            0xe018 => { self.syst_flag = false; self.syst_arm(soc) }
             0xed04 => {
                 if v >> 28 & 1 != 0 { self.pend_sv = true }
                 if v >> 27 & 1 != 0 { self.pend_sv = false }
                 if v >> 26 & 1 != 0 { self.pend_st = true }
                 if v >> 25 & 1 != 0 { self.pend_st = false }
             }
-            0xed08 => self.vtor = v,
+            0xed08 => self.vtor = v & !0x7f,
+            0xed0c => if v >> 16 == 0x05fa && v & 4 != 0 { self.die(soc, "SYSRESETREQ: resets only this core, not modelled".into()) },
+            0xed10 => { self.scr = v & 0x1e; if v & 2 != 0 { soc.warn("SLEEPONEXIT is not modelled".into()) } }
+            0xed14 => self.ccr = v,
+            0xed18 => self.shpr1 = v & 0xf0f0_f0f0,
+            0xed1c => self.shpr2 = v & 0xf000_0000,
+            0xed20 => self.shpr3 = v & 0xf0f0_00f0,
+            0xed24 => self.shcsr = v,
+            0xed28 => self.cfsr &= !v,
+            0xed2c => {} // HFSR: write 1 to clear, never set (a HardFault stops the run)
+            0xed34 => self.mmfar = v,
+            0xed38 => self.bfar = v,
+            0xed88 => self.cpacr = v,
             0xed94 => self.mpu_ctrl = v & 7,
             0xed98 => self.mpu_rnr = v & 7,
-            0xed9c => self.mpu[self.mpu_rnr as usize].0 = v,
-            0xeda0 => self.mpu[self.mpu_rnr as usize].1 = v & !16,
-            0xed20..=0xed23 => {
-                let sh = (a & 3) * 8;
-                let m = if sz == SZ_W { !0 } else { 0xffu32 << sh };
-                self.shpr3 = (self.shpr3 & !m | v << sh & m) & 0xf0f0_00f0;
-            }
-            _ => { self.sysregs.insert(a & !3, v); }
+            0xed9c | 0xeda4 | 0xedac | 0xedb4 => { let k = self.mpu_slot(a, 0xed9c); self.mpu[k].0 = v }
+            0xeda0 | 0xeda8 | 0xedb0 | 0xedb8 => { let k = self.mpu_slot(a, 0xeda0); self.mpu[k].1 = v & !16 }
+            0xedfc => { let was = self.cyccnt_on(); self.demcr = v; self.cyccnt_switch(was) }
+            // memory attributes, SAU, FP context control: stored, no effect here
+            0xedc0 | 0xedc4 | 0xedd0..=0xede8 | 0xef34..=0xef3c | 0xed8c => { self.sysregs.insert(a, v); }
+            _ => { soc.unmodelled(a, "written"); self.sysregs.insert(a, v); }
         }
+    }
+
+    fn cyccnt_switch(&mut self, was: bool) {
+        if was != self.cyccnt_on() { self.cyccnt_base = self.t.wrapping_sub(self.cyccnt_base) }
     }
 
     pub fn wake(&mut self, t: u64) {
@@ -435,6 +709,19 @@ impl Cpu {
             self.idle_cycles += w - self.sleep_from;
             self.t = w + 4;
         }
+    }
+
+    fn sleep(&mut self, wfi: bool) {
+        self.sleeping = true;
+        self.wfi = wfi;
+        self.sleep_from = self.t + 1;
+        // SysTick keeps running and is the only wake-up of the core's own.
+        self.t = self.syst_next;
+    }
+
+    /// An interrupt became pending while asleep.
+    pub fn sleeper_wakes(&self) -> bool {
+        self.wakes(self.wfi) || !self.wfi && self.scr >> 4 & 1 != 0 && self.nvic_pend != 0
     }
 
     fn die(&mut self, soc: &Soc, msg: String) {
@@ -455,97 +742,163 @@ impl Cpu {
         self.z = v == 0;
     }
 
+    /// BX, BLX, LDR PC, POP PC: bit 0 of the address says Thumb and must be set.
     #[inline(always)]
-    fn branch(&mut self, soc: &mut Soc, to: u32, cy: &mut u32) {
+    fn branch(&mut self, soc: &mut Soc, to: u32, cy: &mut u32, load: bool) {
         if to & EXC_RETURN_MASK == EXC_RETURN_MASK && !self.active_stack.is_empty() {
             self.exc_return(soc, to);
             return;
         }
+        if to & 1 == 0 { self.fault(6, INVSTATE, to) }
+        self.jump(soc, to, cy, load);
+    }
+
+    /// Any taken branch: 2 cycles, one more when the address came from memory,
+    /// one less when it was issued together with the instruction before it.
+    #[inline(always)]
+    fn jump(&mut self, soc: &mut Soc, to: u32, cy: &mut u32, load: bool) {
         self.r[15] = to & !1;
-        *cy += self.tm.branch - 1;
+        *cy += 2 + load as u32 - (self.folded && !self.held) as u32;
+        let at = self.t + *cy as u64;
+        // Directly after PUSH or POP the target arrives a cycle sooner.
+        let lead = 1 + self.prev_stack as u64;
+        self.prefetch(soc, at - lead);
+        self.refetch(self.r[15], at, lead);
     }
 
     /// Execute one instruction (or take one interrupt).
     #[inline]
     pub fn step(&mut self, soc: &mut Soc) {
-        let lines = soc.irq_lines[self.id];
-        if self.t >= self.syst_next {
-            self.syst_next += self.syst_rvr as u64 + 1;
-            if self.syst_csr & 2 != 0 { self.pend_st = true }
+        self.latch(soc.irq_lines[self.id], std::mem::take(&mut soc.irq_edges[self.id]));
+        if self.t >= self.syst_next { self.syst_tick(soc) }
+        if self.sleeping {
+            if !self.sleeper_wakes() { self.t = self.syst_next; return }
+            let t = self.t;
+            self.wake(t);
         }
-        if self.irq_candidate(lines) || self.pend_sv || self.pend_st {
-            if let Some(e) = self.pick(lines) {
-                self.enter(soc, e);
+        if self.irq_candidate() || self.pend_sv || self.pend_st {
+            if let Some(e) = self.pick() {
+                self.enter(soc, e, false);
                 return;
             }
         }
+        // Accesses that lost their slot to a higher-priority master afterwards.
+        self.t += std::mem::take(&mut soc.owed[self.id]) as u64;
         let pc = self.r[15];
-        if pc < 0x8000 {
-            soc.rom_call(self);
-            return;
+        let user = self.user();
+        if user {
+            self.saved = (self.r, self.it);
+            if !self.allowed(soc, pc, 2) { return self.take_trap(soc, pc) }
         }
-        let mut cy = 1u32;
-        if self.npriv && self.ipsr == 0 && !self.allowed(soc, pc, 2) { return self.take_trap(soc, pc) }
-        // Instruction fetch. Flash is fetched through the XIP cache in 8-byte lines.
-        let line = pc >> 3;
-        if line != self.last_line {
-            self.last_line = line;
-            cy += soc.fetch_cost(self.id, pc, self.t);
+        let mut o = *soc.op_at(pc);
+        if o.k == K::None {
+            if pc < 0x8000 { soc.rom_call(self); let (pc, t) = (self.r[15], self.t); if t != NEVER { self.refetch(pc, t, 1) } return }
+            if !soc.executable(pc) { self.fault(5, IBUSERR, pc); return self.take_trap(soc, pc) }
+            o = decode(soc.fetch16(pc), soc.fetch16(pc + 2), pc);
+            soc.put_op(pc, o);
         }
-        let o = *soc.op_at(pc);
-        let o = if o.k == K::None {
-            let h1 = soc.fetch16(pc);
-            let h2 = if is32(h1) { soc.fetch16(pc + 2) } else { 0 };
-            let d = decode(h1, h2, pc);
-            soc.put_op(pc, d);
-            d
-        } else {
-            o
-        };
-        if o.len == 4 && (pc + 2) >> 3 != line {
-            self.last_line = (pc + 2) >> 3;
-            cy += soc.fetch_cost(self.id, pc + 2, self.t + cy as u64);
-        }
+        // branched to? (decides what can be issued together with it)
+        let arrived = self.fcur == !0;
+        let start = self.fetch(soc, pc, o.len, self.t);
+        let stall = (start - self.t) as u32;
+        let mut cy = stall + (o.src & self.late != 0) as u32;
+        self.late = 0;
         self.trace[self.tpos & 63] = pc;
         self.tpos = (self.tpos + 1) & 63;
         self.instrs += 1;
         self.r[15] = pc + o.len as u32;
-        if self.control_spsel { self.check_psp(soc, self.r[13]) }
-        else if self.r[13] < self.sp_min { self.sp_min = self.r[13] }
+        if !self.control_spsel && self.r[13] < self.sp_min { self.sp_min = self.r[13] }
+
+        // Dual issue: a branch or NOP can go together with a 16-bit instruction
+        // before it, a NOP or IT with a 16-bit instruction after it.
+        let paired = std::mem::take(&mut self.paired);
+        let can = self.prev16 && self.prev_free && !paired;
+        self.folded = o.fl & FL_FOLD != 0 && can;
+        self.held = o.fl & FL_COND != 0 && self.prev_sets;
+        let mut base = o.base as u32;
+        if o.fl & (FL_NOP | FL_FREE) != 0 {
+            if o.fl & FL_NOP != 0 && can { self.folded = true; base = 0 }
+            else if o.fl & FL_FREE != 0 && !paired { self.paired = true; base = 0 }
+        }
+
         let in_it = self.it & 15 != 0;
+        let mut run = true;
         if in_it {
             let c = self.it >> 4;
             self.it = if self.it & 7 == 0 { 0 } else { self.it & 0xe0 | (self.it << 1) & 0x1f };
-            if !self.cond(c) {
-                self.finish(cy);
-                return;
-            }
+            run = self.cond(c);
         }
-        let fetch = cy - 1;
-        let fp = self.fpca;
-        self.exec(soc, &o, pc, in_it, &mut cy);
-        if self.fpca && !fp && self.sysregs.get(&0xe000_ed88).copied().unwrap_or(0) >> 20 & 3 != 3 {
-            self.die(soc, "FPU used but not enabled on this core".into());
+        if run {
+            cy += base;
+            if o.focc != 0 { cy += self.fpu(soc, &o, cy - base) }
+            self.exec(soc, &o, pc, in_it, &mut cy);
+            self.late = o.late;
+            if o.focc != 0 && matches!(o.k, K::VLdr | K::VLdm) { self.fpu_free = self.t + cy as u64; self.fp_ready = self.fpu_free + 1 }
+        } else {
+            cy += 1;
         }
-        if let Some(p) = &mut self.prof { let e = p.entry(pc & !15).or_default(); e.0 += cy as u64; e.1 += fetch as u64 }
+        self.prev_free = (!arrived || pc & 3 == 0) && !self.folded && !paired;
+        self.prev16 = o.len == 2 && self.fcur != !0; // not across a taken branch
+        self.prev_sets = o.fl & FL_SETS != 0;
+        self.prev_stack = o.fl & FL_STACK != 0;
+        if let Some(p) = &mut self.prof { let e = p.entry(pc & !15).or_default(); e.0 += cy as u64; e.1 += stall as u64 }
         self.finish(cy);
+        if self.control_spsel { let sp = self.r[13]; if self.trap.is_none() && !self.below_limit(sp) { self.note_psp(sp) } }
+        else if self.msplim != 0 { let sp = self.r[13]; self.below_limit(sp); }
         if self.trap.is_some() { self.take_trap(soc, pc) }
+    }
+
+    /// Wait for the FPU and hand it the instruction. Returns the cycles waited.
+    #[inline(always)]
+    fn fpu(&mut self, soc: &mut Soc, o: &Op, cy: u32) -> u32 {
+        if self.cpacr >> 20 & 3 != 3 { self.die(soc, "FPU used but not enabled on this core".into()); return 0 }
+        let now = self.t + cy as u64;
+        let mut at = now.max(self.fpu_free);
+        // An accumulator produced by the previous multiply-accumulate is
+        // forwarded without the extra cycle.
+        let (mut src, dst) = fp_regs(o);
+        if o.fl & FL_FMAC != 0 && !self.fp_mac { src |= dst }
+        if src & self.fp_late != 0 { at = at.max(self.fp_ready) }
+        if o.k == K::VMrs { at = at.max(self.fp_flags) }
+        // First use of the FPU by a handler: now the interrupted code's
+        // registers go to the stack.
+        if self.lazy_fp { self.lazy_fp = false; at += 17 }
+        self.fpu_free = at + o.focc as u64;
+        self.fp_ready = self.fpu_free + 1;
+        self.fp_late = dst;
+        self.fp_mac = o.fl & FL_FMAC != 0;
+        if matches!(o.k, K::VCmp | K::VCmpZ) { self.fp_flags = at + 2 }
+        self.fpca = true;
+        (at - now) as u32
     }
 
     /// Enter the handler for a fault or SVC raised by the instruction at pc.
     #[cold]
     fn take_trap(&mut self, soc: &mut Soc, pc: u32) {
-        let (exc, addr) = self.trap.take().unwrap();
-        if exc != 11 {
-            let enabled = self.sysregs.get(&0xe000_ed24).copied().unwrap_or(0) >> 16 & 7 == 7;
-            if !self.npriv || self.ipsr != 0 || !enabled {
-                self.r[15] = pc;
-                return self.die(soc, format!("memory protection fault at {:#010x} in firmware code", addr));
-            }
-            self.r[15] = pc;
-            if self.fault_log.len() < 20 { self.fault_log.push(format!("core{} {} accessed {:#010x}", self.id, soc.sym(pc), addr)) }
+        let Some(t) = self.trap.take() else { return };
+        if self.halted { return }
+        if t.exc == 11 {
+            if self.sys_prio(11) as i32 >= self.cur_prio() { return self.die(soc, "SVC cannot preempt here: HardFault".into()) }
+            return self.enter(soc, 11, false);
         }
-        self.enter(soc, exc);
+        self.cfsr |= t.cfsr;
+        if t.cfsr & MMARVALID != 0 { self.mmfar = t.addr }
+        if t.cfsr & BFARVALID != 0 { self.bfar = t.addr }
+        let enabled = self.shcsr >> (12 + t.exc) & 1 != 0;
+        if !self.user() || !enabled {
+            self.r[15] = pc;
+            return self.die(soc, format!("{} at {:#010x} in firmware code", cfsr_name(t.cfsr), t.addr));
+        }
+        // The instruction must look as if it never ran. A jump without the Thumb
+        // bit did run; the fault belongs to its target.
+        if t.cfsr != INVSTATE {
+            (self.r, self.it) = self.saved;
+            self.r[15] = pc;
+            self.refetch(pc, self.t, 1);
+        }
+        if t.cfsr == STKOF { let l = self.psplim; if self.control_spsel { self.r[13] = self.r[13].max(l) } }
+        if self.fault_log.len() < 20 { self.fault_log.push(format!("core{} {}: {} {:#010x}", self.id, soc.sym(pc), cfsr_name(t.cfsr), t.addr)) }
+        self.enter(soc, t.exc, false);
     }
 
     #[inline(always)]
@@ -561,32 +914,63 @@ impl Cpu {
         }
     }
 
+    /// Extra bus transfers an unaligned access is split into; a fault where
+    /// splitting is not allowed.
+    #[cold]
+    fn split(&mut self, soc: &Soc, addr: u32, sz: u8, what: u8, cy: &mut u32) -> bool {
+        if self.ccr >> 3 & 1 != 0 || !matches!(addr >> 28, 0 | 1 | 2) { self.fault(6, UNALIGNED, addr); return false }
+        *cy += if sz == SZ_W && addr & 1 != 0 { 2 } else { 1 };
+        let last = addr.wrapping_add(if sz == SZ_W { 3 } else { 1 });
+        !(self.npriv || self.mpu_ctrl != 0) || self.allowed(soc, last, what)
+    }
+
     #[inline(always)]
     fn ld(&mut self, soc: &mut Soc, addr: u32, sz: u8, cy: &mut u32) -> u32 {
-        if (self.npriv || self.mpu_ctrl != 0) && !self.allowed(soc, addr, 0) { return 0 }
         if addr >= 0xe000_0000 {
-            *cy += 1;
-            let v = self.ppb_read(addr & !3, soc.irq_lines[self.id]);
+            if self.user() { self.fault(5, PRECISERR | BFARVALID, addr); return 0 }
+            *cy += 2;
+            let v = self.ppb_read(soc, addr & !3);
             return match sz { SZ_W => v, SZ_B => v >> ((addr & 3) * 8) & 0xff, _ => v >> ((addr & 2) * 8) & 0xffff };
         }
-        let (v, l) = soc.read(self.id, addr, sz, self.t + *cy as u64 - 1);
-        *cy += self.tm.load - 1 + l;
+        if (self.npriv || self.mpu_ctrl != 0) && !self.allowed(soc, addr, 0) { return 0 }
+        let m = [0, 1, 3, 0, 1][sz as usize];
+        if addr & m != 0 && !self.split(soc, addr, sz, 0, cy) { return 0 }
+        let (v, w) = soc.read(self.id, addr, sz, self.t + *cy as u64);
+        *cy += 1 + w;
+        if soc.bus_err { soc.bus_err = false; self.fault(5, PRECISERR | BFARVALID, addr) }
         v
     }
 
     #[inline(always)]
     fn st(&mut self, soc: &mut Soc, addr: u32, sz: u8, v: u32, cy: &mut u32) {
-        if (self.npriv || self.mpu_ctrl != 0) && !self.allowed(soc, addr, 1) { return }
         if addr >= 0xe000_0000 {
-            self.ppb_write(addr, sz, v);
+            if self.user() { return self.fault(5, PRECISERR | BFARVALID, addr) }
+            *cy += 1;
+            self.ppb_write(soc, addr, sz, v);
             return;
         }
-        *cy += soc.write(self.id, addr, sz, v, self.t + *cy as u64 - 1);
+        if (self.npriv || self.mpu_ctrl != 0) && !self.allowed(soc, addr, 1) { return }
+        let m = [0, 1, 3, 0, 1][sz as usize];
+        if addr & m != 0 && !self.split(soc, addr, sz, 1, cy) { return }
+        *cy += 1 + soc.write(self.id, addr, sz, v, self.t + *cy as u64);
+        if soc.bus_err { soc.bus_err = false; self.fault(5, PRECISERR | BFARVALID, addr) }
+    }
+
+    /// Double, multiple, FP and exclusive accesses must be word-aligned.
+    #[inline(always)]
+    fn ldw(&mut self, soc: &mut Soc, addr: u32, cy: &mut u32) -> u32 {
+        if addr & 3 != 0 { self.fault(6, UNALIGNED, addr); return 0 }
+        self.ld(soc, addr, SZ_W, cy)
+    }
+    #[inline(always)]
+    fn stw(&mut self, soc: &mut Soc, addr: u32, v: u32, cy: &mut u32) {
+        if addr & 3 != 0 { return self.fault(6, UNALIGNED, addr) }
+        self.st(soc, addr, SZ_W, v, cy)
     }
 
     #[inline(always)]
     fn load_reg(&mut self, soc: &mut Soc, rt: u8, v: u32, cy: &mut u32) {
-        if rt == 15 { self.branch(soc, v, cy) } else { self.r[rt as usize] = v }
+        if rt == 15 { if self.trap.is_none() { self.branch(soc, v, cy, true) } } else { self.r[rt as usize] = v }
     }
 
     #[inline(always)]
@@ -597,7 +981,6 @@ impl Cpu {
     #[inline(always)]
     fn setf(&mut self, i: u8, v: f32) {
         self.s[i as usize] = if v.is_nan() { 0x7fc0_0000 } else { v.to_bits() };
-        self.fpca = true;
     }
 
     #[inline(always)]
@@ -652,7 +1035,7 @@ impl Cpu {
             }
             K::MovR => {
                 let v = rv!(rm);
-                if rd == 15 { self.branch(soc, v, cy); return; }
+                if rd == 15 { self.jump(soc, v, cy, false); return; }
                 self.r[rd] = v;
                 if sf { self.setnz(v) }
             }
@@ -670,7 +1053,7 @@ impl Cpu {
             }
             K::AddR => {
                 let (v, c, ov) = adc(rv!(rn), rv!(rm), false);
-                if rd == 15 { self.branch(soc, v, cy); return; }
+                if rd == 15 { self.jump(soc, v, cy, false); return; }
                 self.r[rd] = v;
                 if sf { self.setnz(v); self.c = c; self.v = ov }
             }
@@ -755,16 +1138,14 @@ impl Cpu {
                 let e = b.wrapping_add(o.imm);
                 let a = if o.sf & 1 != 0 { e } else { b };
                 if o.k == K::LdD {
-                    let x = self.ld(soc, a, SZ_W, cy);
-                    let y = self.ld(soc, a.wrapping_add(4), SZ_W, cy);
-                    *cy -= self.tm.load - 1;
+                    let x = self.ldw(soc, a, cy);
+                    let y = self.ldw(soc, a.wrapping_add(4), cy);
                     self.r[rd] = x;
                     self.r[o.ra as usize] = y;
                 } else {
                     let (x, y) = (self.r[rd], self.r[o.ra as usize]);
-                    self.st(soc, a, SZ_W, x, cy);
-                    *cy += 1;
-                    self.st(soc, a.wrapping_add(4), SZ_W, y, cy);
+                    self.stw(soc, a, x, cy);
+                    self.stw(soc, a.wrapping_add(4), y, cy);
                 }
                 if o.sf & 2 != 0 { self.r[rn] = e }
             }
@@ -779,13 +1160,12 @@ impl Cpu {
                 while l != 0 {
                     let i = l.trailing_zeros() as usize;
                     l &= l - 1;
-                    if (self.npriv || self.mpu_ctrl != 0) && !self.allowed(soc, a, 0) { return }
-                    let (v, w) = soc.read(self.id, a, SZ_W, self.t + *cy as u64);
-                    *cy += 1 + w;
+                    let v = self.ldw(soc, a, cy);
+                    if self.trap.is_some() { return }
                     a = a.wrapping_add(4);
                     if i == 15 { newpc = Some(v) } else { self.r[i] = v }
                 }
-                if let Some(p) = newpc { self.branch(soc, p, cy) }
+                if let Some(p) = newpc { self.branch(soc, p, cy, true) }
             }
             K::Stm => {
                 let cnt = o.imm.count_ones();
@@ -793,103 +1173,108 @@ impl Cpu {
                 let mut a = if o.sf & 2 != 0 { b.wrapping_sub(cnt * 4) } else { b };
                 let wb = if o.sf & 2 != 0 { a } else { b.wrapping_add(cnt * 4) };
                 let mut l = o.imm;
+                if rn == 13 && self.below_limit(wb) { return }
                 while l != 0 {
                     let i = l.trailing_zeros() as usize;
                     l &= l - 1;
                     let v = self.r[i];
-                    if (self.npriv || self.mpu_ctrl != 0) && !self.allowed(soc, a, 1) { return }
-                    *cy += 1 + soc.write(self.id, a, SZ_W, v, self.t + *cy as u64);
+                    self.stw(soc, a, v, cy);
+                    if self.trap.is_some() { return }
                     a = a.wrapping_add(4);
                 }
                 if o.sf & 1 != 0 { self.r[rn] = wb }
             }
             K::LdEx => {
                 let a = self.r[rn].wrapping_add(o.imm);
+                if a & [0, 1, 3][o.x as usize] != 0 { return self.fault(6, UNALIGNED, a) }
                 let v = self.ld(soc, a, o.x, cy);
-                soc.excl[self.id] = Some(a & !7);
+                soc.load_exclusive(self.id, a, o.x);
                 self.r[rd] = v;
             }
             K::StEx => {
                 let a = self.r[rn].wrapping_add(o.imm);
-                let ok = soc.excl[self.id] == Some(a & !7);
-                soc.excl[self.id] = None;
-                if ok { self.st(soc, a, o.x, self.r[rd], cy) }
+                if a & [0, 1, 3][o.x as usize] != 0 { return self.fault(6, UNALIGNED, a) }
+                let (ok, store) = soc.store_exclusive(self.id, a, o.x);
+                if store { self.st(soc, a, o.x, self.r[rd], cy) } else { *cy += 1 }
                 *cy += 1;
                 self.r[o.ra as usize] = !ok as u32;
             }
-            K::ClrEx => soc.excl[self.id] = None,
-            K::B => self.branch(soc, o.imm, cy),
-            K::Bcc => if self.cond(o.x) { self.branch(soc, o.imm, cy) },
+            K::ClrEx => soc.excl_local[self.id] = false,
+            K::B => self.jump(soc, o.imm, cy, false),
+            K::Bcc => if self.cond(o.x) { self.jump(soc, o.imm, cy, false) } else { *cy += !self.folded as u32 },
             K::Bl => {
                 self.r[14] = self.r[15] | 1;
-                self.branch(soc, o.imm, cy);
+                self.jump(soc, o.imm, cy, false);
             }
-            K::Bx => { let t = rv!(rm); self.branch(soc, t, cy) }
+            K::Bx => { let t = rv!(rm); self.branch(soc, t, cy, false) }
             K::Blx => {
                 let t = self.r[rm];
                 self.r[14] = self.r[15] | 1;
-                self.branch(soc, t, cy);
+                self.branch(soc, t, cy, false);
             }
-            K::Cbz => if self.r[rn] == 0 { self.branch(soc, o.imm, cy) },
-            K::Cbnz => if self.r[rn] != 0 { self.branch(soc, o.imm, cy) },
+            K::Cbz | K::Cbnz => if (self.r[rn] == 0) == (o.k == K::Cbz) { self.jump(soc, o.imm, cy, false) } else { *cy += 1 },
             K::Tbb | K::Tbh => {
                 let b = rv!(rn);
                 let i = self.r[rm];
                 let v = if o.k == K::Tbb { self.ld(soc, b.wrapping_add(i), SZ_B, cy) } else { self.ld(soc, b.wrapping_add(i * 2), SZ_H, cy) };
-                self.branch(soc, pc + 4 + v * 2, cy);
+                if self.trap.is_none() { self.jump(soc, pc + 4 + v * 2, cy, true) }
             }
             K::It => self.it = o.imm as u8,
             K::Nop => {}
-            K::Wfe => {
-                if self.event || self.syst_next != NEVER { self.event = false }
-                else { self.sleeping = true; self.sleep_from = self.t + 1; self.t = NEVER; }
-            }
-            K::Wfi => {
-                if !self.irq_candidate(soc.irq_lines[self.id]) {
-                    self.sleeping = true; self.sleep_from = self.t + 1; self.t = NEVER;
-                }
-            }
+            K::Wfe => if self.event { self.event = false } else { self.sleep(false) },
+            K::Wfi => if !self.wakes(true) { self.sleep(true) },
             K::Sev => { soc.sev = true; self.event = true }
-            K::Dmb => *cy += 2,
-            K::Isb => { *cy += 3; self.last_line = !0 }
-            K::Cps => {
+            K::Dmb => {}
+            K::Isb => { let (pc, t) = (self.r[15], self.t + *cy as u64); self.refetch(pc, t, 1) }
+            K::Cps => if !self.user() {
                 if o.imm & 2 != 0 { self.primask = o.sf == 1 }
                 if o.imm & 1 != 0 { self.faultmask = o.sf == 1 }
-            }
+            },
             K::Mrs => {
+                let user = self.user();
                 self.r[rd] = match o.imm {
-                    0..=7 => self.xpsr() & 0xf80f_01ff,
+                    0..=7 => {
+                        let x = self.xpsr();
+                        (if o.imm & 4 == 0 { x & 0xf80f_0000 } else { 0 }) | if o.imm & 1 != 0 && !user { x & 0x1ff } else { 0 }
+                    }
+                    20 => self.npriv as u32 | (self.control_spsel as u32) << 1 | (self.fpca as u32) << 2,
+                    _ if user => 0,
                     8 => if self.control_spsel { self.other_sp } else { self.r[13] },
                     9 => if self.control_spsel { self.r[13] } else { self.other_sp },
+                    10 => self.msplim,
                     11 => self.psplim,
                     16 => self.primask as u32,
                     17 | 18 => self.basepri as u32,
                     19 => self.faultmask as u32,
-                    20 => self.npriv as u32 | (self.control_spsel as u32) << 1 | (self.fpca as u32) << 2,
-                    _ => 0,
+                    x => { soc.warn(format!("MRS of special register {} is not modelled", x)); 0 }
                 };
-                *cy += 1;
             }
             K::Msr => {
                 let v = self.r[rn];
                 match o.imm {
-                    0..=3 => { self.n = v >> 31 & 1 != 0; self.z = v >> 30 & 1 != 0; self.c = v >> 29 & 1 != 0; self.v = v >> 28 & 1 != 0; }
+                    0..=3 => {
+                        if o.imm2 & 2 != 0 { self.n = v >> 31 & 1 != 0; self.z = v >> 30 & 1 != 0; self.c = v >> 29 & 1 != 0; self.v = v >> 28 & 1 != 0; self.q = v >> 27 & 1 != 0 }
+                        if o.imm2 & 1 != 0 { self.ge = (v >> 16 & 15) as u8 }
+                    }
+                    20 => {
+                        self.fpca = v & 4 != 0;
+                        if !self.user() {
+                            self.npriv = v & 1 != 0;
+                            let s = v & 2 != 0;
+                            if self.ipsr == 0 && s != self.control_spsel { self.control_spsel = s; std::mem::swap(&mut self.r[13], &mut self.other_sp) }
+                        }
+                    }
+                    _ if self.user() => {} // ignored
                     8 => if self.control_spsel { self.other_sp = v & !3 } else { self.r[13] = v & !3 },
                     9 => if self.control_spsel { self.r[13] = v & !3 } else { self.other_sp = v & !3 },
+                    10 => self.msplim = v & !7,
                     11 => self.psplim = v & !7,
                     16 => self.primask = v & 1 != 0,
-                    17 => self.basepri = v as u8,
-                    18 => if v != 0 && (self.basepri == 0 || (v as u8) < self.basepri) { self.basepri = v as u8 },
+                    17 => self.basepri = v as u8 & 0xf0,
+                    18 => { let v = v as u8 & 0xf0; if v != 0 && (self.basepri == 0 || v < self.basepri) { self.basepri = v } }
                     19 => self.faultmask = v & 1 != 0,
-                    20 if self.npriv && self.ipsr == 0 => {} // ignored
-                    20 => {
-                        self.npriv = v & 1 != 0;
-                        let s = v & 2 != 0;
-                        if self.ipsr == 0 && s != self.control_spsel { self.control_spsel = s; std::mem::swap(&mut self.r[13], &mut self.other_sp) }
-                    }
-                    _ => {}
+                    x => soc.warn(format!("MSR to special register {} is not modelled", x)),
                 }
-                *cy += 1;
             }
             K::Tt => self.r[rd] = 1 << 22, // address is Secure
             K::Ext => {
@@ -934,8 +1319,8 @@ impl Cpu {
                 self.r[rd] = v;
                 if sf { self.setnz(v) }
             }
-            K::Mla => { self.r[rd] = self.r[rn].wrapping_mul(self.r[rm]).wrapping_add(self.r[o.ra as usize]); *cy += 1 }
-            K::Mls => { self.r[rd] = self.r[o.ra as usize].wrapping_sub(self.r[rn].wrapping_mul(self.r[rm])); *cy += 1 }
+            K::Mla => self.r[rd] = self.r[rn].wrapping_mul(self.r[rm]).wrapping_add(self.r[o.ra as usize]),
+            K::Mls => self.r[rd] = self.r[o.ra as usize].wrapping_sub(self.r[rn].wrapping_mul(self.r[rm])),
             K::Smull | K::Umull | K::Smlal | K::Umlal | K::Umaal => {
                 let (a, b) = (self.r[rn], self.r[rm]);
                 let (lo, hi) = (o.ra as usize, rd);
@@ -951,14 +1336,21 @@ impl Cpu {
                 };
                 self.r[lo] = r as u32;
                 self.r[hi] = (r >> 32) as u32;
-                *cy += 1;
             }
             K::Udiv | K::Sdiv => {
                 let (a, b) = (self.r[rn], self.r[rm]);
+                if b == 0 {
+                    if self.ccr >> 4 & 1 != 0 { return self.fault(6, DIVBYZERO, pc) }
+                    // The core just returns 0, but C code never means that.
+                    if !self.user() { soc.divided_by_zero(pc) }
+                }
                 self.r[rd] = if b == 0 { 0 }
                     else if o.k == K::Udiv { a / b }
                     else { (a as i32).wrapping_div(b as i32) as u32 };
-                *cy += 2 + (32 - (a.leading_zeros().min(b.leading_zeros()))) / 4;
+                // n = distance between the leading ones of the magnitudes
+                let (a, b) = if o.k == K::Sdiv { ((a as i32).unsigned_abs(), (b as i32).unsigned_abs()) } else { (a, b) };
+                let n = b.leading_zeros() as i32 - a.leading_zeros() as i32;
+                *cy += if n < 0 { 1 } else { 3 + n as u32 / 4 };
             }
             K::SmulXY | K::SmulWY => {
                 let b = if o.x >> (if o.k == K::SmulXY { 1 } else { 0 }) & 1 != 0 { self.r[rm] >> 16 } else { self.r[rm] } as i16 as i64;
@@ -967,7 +1359,10 @@ impl Cpu {
                 } else {
                     (self.r[rn] as i32 as i64 * b) >> 16
                 };
-                self.r[rd] = (p as u32).wrapping_add(if o.ra == 15 { 0 } else { self.r[o.ra as usize] });
+                let acc = if o.ra == 15 { 0 } else { self.r[o.ra as usize] };
+                let (v, over) = (p as i32).overflowing_add(acc as i32);
+                if over { self.q = true }
+                self.r[rd] = v as u32;
             }
             K::Smmul => {
                 let mut p = self.r[rn] as i32 as i64 * self.r[rm] as i32 as i64;
@@ -1017,39 +1412,40 @@ impl Cpu {
             // ---------------------------------------------------------- FP
             K::VLdr => {
                 let a = self.base(o.rn, pc).wrapping_add(o.imm);
-                let v = self.ld(soc, a, SZ_W, cy);
+                let v = self.ldw(soc, a, cy);
+                let w = if o.x == 1 { self.ldw(soc, a.wrapping_add(4), cy) } else { 0 };
+                if self.trap.is_some() { return }
                 self.s[rd] = v;
-                if o.x == 1 { let w = self.ld(soc, a + 4, SZ_W, cy); self.s[rd + 1] = w }
-                self.fpca = true;
+                if o.x == 1 { self.s[rd + 1] = w }
             }
             K::VStr => {
                 let a = self.r[rn].wrapping_add(o.imm);
-                self.st(soc, a, SZ_W, self.s[rd], cy);
-                if o.x == 1 { *cy += 1; self.st(soc, a + 4, SZ_W, self.s[rd + 1], cy) }
+                self.stw(soc, a, self.s[rd], cy);
+                if o.x == 1 { self.stw(soc, a.wrapping_add(4), self.s[rd + 1], cy) }
             }
             K::VLdm | K::VStm => {
                 let b = self.r[rn];
                 let db = o.sf & 2 != 0;
                 let mut a = if db { b.wrapping_sub(o.imm * 4) } else { b };
-                if o.sf & 1 != 0 { self.r[rn] = if db { a } else { b.wrapping_add(o.imm * 4) } }
+                let wb = if db { a } else { b.wrapping_add(o.imm * 4) };
+                if rn == 13 && db && self.below_limit(wb) { return }
                 for i in 0..o.imm as usize {
                     if o.k == K::VLdm {
-                        if (self.npriv || self.mpu_ctrl != 0) && !self.allowed(soc, a, 0) { return }
-                        let (v, w) = soc.read(self.id, a, SZ_W, self.t + *cy as u64);
+                        let v = self.ldw(soc, a, cy);
+                        if self.trap.is_some() { return }
                         self.s[rd + i] = v;
-                        *cy += 1 + w;
                     } else {
-                        if (self.npriv || self.mpu_ctrl != 0) && !self.allowed(soc, a, 1) { return }
-                        *cy += 1 + soc.write(self.id, a, SZ_W, self.s[rd + i], self.t + *cy as u64);
+                        self.stw(soc, a, self.s[rd + i], cy);
+                        if self.trap.is_some() { return }
                     }
                     a = a.wrapping_add(4);
                 }
-                self.fpca = true;
+                if o.sf & 1 != 0 { self.r[rn] = wb }
             }
-            K::VMovRS => { self.s[rm] = self.r[rd]; self.fpca = true }
+            K::VMovRS => { self.s[rm] = self.r[rd] }
             K::VMovSR => self.r[rd] = self.s[rm],
-            K::VMov2RS => { self.s[rm] = self.r[rd]; self.s[rm + 1] = self.r[rn]; self.fpca = true; *cy += 1 }
-            K::VMov2SR => { self.r[rd] = self.s[rm]; self.r[rn] = self.s[rm + 1]; *cy += 1 }
+            K::VMov2RS => { self.s[rm] = self.r[rd]; self.s[rm + 1] = self.r[rn] }
+            K::VMov2SR => { self.r[rd] = self.s[rm]; self.r[rn] = self.s[rm + 1] }
             K::VMrs => {
                 if rd == 15 {
                     let f = self.fpscr;
@@ -1057,30 +1453,29 @@ impl Cpu {
                 } else { self.r[rd] = self.fpscr }
             }
             K::VMsr => self.fpscr = self.r[rd],
-            K::VMovI => { self.s[rd] = o.imm; self.fpca = true }
-            K::VMov => { self.s[rd] = self.s[rm]; self.fpca = true }
-            K::VAbs => { self.s[rd] = self.s[rm] & 0x7fff_ffff; self.fpca = true }
-            K::VNeg => { self.s[rd] = self.s[rm] ^ 0x8000_0000; self.fpca = true }
-            K::VSqrt => { let v = self.f(o.rm).sqrt(); self.setf(o.rd, v); *cy += 13 }
+            K::VMovI => { self.s[rd] = o.imm }
+            K::VMov => { self.s[rd] = self.s[rm] }
+            K::VAbs => { self.s[rd] = self.s[rm] & 0x7fff_ffff }
+            K::VNeg => { self.s[rd] = self.s[rm] ^ 0x8000_0000 }
+            K::VSqrt => { let v = self.f(o.rm).sqrt(); self.setf(o.rd, v) }
             K::VAdd => { let v = self.f(o.rn) + self.f(o.rm); self.setf(o.rd, v) }
             K::VSub => { let v = self.f(o.rn) - self.f(o.rm); self.setf(o.rd, v) }
             K::VMul => { let v = self.f(o.rn) * self.f(o.rm); self.setf(o.rd, v) }
             K::VNmul => { let v = -(self.f(o.rn) * self.f(o.rm)); self.setf(o.rd, v) }
-            K::VDiv => { let v = self.f(o.rn) / self.f(o.rm); self.setf(o.rd, v); *cy += 13 }
-            K::VMla => { let v = self.f(o.rd) + self.f(o.rn) * self.f(o.rm); self.setf(o.rd, v); *cy += 2 }
-            K::VMls => { let v = self.f(o.rd) - self.f(o.rn) * self.f(o.rm); self.setf(o.rd, v); *cy += 2 }
-            K::VNmla => { let v = -self.f(o.rd) - self.f(o.rn) * self.f(o.rm); self.setf(o.rd, v); *cy += 2 }
-            K::VNmls => { let v = -self.f(o.rd) + self.f(o.rn) * self.f(o.rm); self.setf(o.rd, v); *cy += 2 }
-            K::VFma => { let v = self.f(o.rn).mul_add(self.f(o.rm), self.f(o.rd)); self.setf(o.rd, v); *cy += 2 }
-            K::VFms => { let v = (-self.f(o.rn)).mul_add(self.f(o.rm), self.f(o.rd)); self.setf(o.rd, v); *cy += 2 }
-            K::VFnma => { let v = (-self.f(o.rn)).mul_add(self.f(o.rm), -self.f(o.rd)); self.setf(o.rd, v); *cy += 2 }
-            K::VFnms => { let v = self.f(o.rn).mul_add(self.f(o.rm), -self.f(o.rd)); self.setf(o.rd, v); *cy += 2 }
+            K::VDiv => { let v = self.f(o.rn) / self.f(o.rm); self.setf(o.rd, v) }
+            K::VMla => { let v = self.f(o.rd) + self.f(o.rn) * self.f(o.rm); self.setf(o.rd, v) }
+            K::VMls => { let v = self.f(o.rd) - self.f(o.rn) * self.f(o.rm); self.setf(o.rd, v) }
+            K::VNmla => { let v = -self.f(o.rd) - self.f(o.rn) * self.f(o.rm); self.setf(o.rd, v) }
+            K::VNmls => { let v = -self.f(o.rd) + self.f(o.rn) * self.f(o.rm); self.setf(o.rd, v) }
+            K::VFma => { let v = self.f(o.rn).mul_add(self.f(o.rm), self.f(o.rd)); self.setf(o.rd, v) }
+            K::VFms => { let v = (-self.f(o.rn)).mul_add(self.f(o.rm), self.f(o.rd)); self.setf(o.rd, v) }
+            K::VFnma => { let v = (-self.f(o.rn)).mul_add(self.f(o.rm), -self.f(o.rd)); self.setf(o.rd, v) }
+            K::VFnms => { let v = self.f(o.rn).mul_add(self.f(o.rm), -self.f(o.rd)); self.setf(o.rd, v) }
             K::VCmp | K::VCmpZ => {
                 let a = self.f(o.rd);
                 let b = if o.k == K::VCmpZ { 0.0 } else { self.f(o.rm) };
                 let f = if a.is_nan() || b.is_nan() { 3 } else if a == b { 6 } else if a < b { 8 } else { 2 };
                 self.fpscr = self.fpscr & 0x0fff_ffff | f << 28;
-                self.fpca = true;
             }
             K::VCvtFromInt => {
                 let v = self.s[rm];
@@ -1091,7 +1486,6 @@ impl Cpu {
                 let mut v = self.f(o.rm);
                 v = if o.imm != 0 { round_f(v, o.imm as u8) } else if o.x & 2 != 0 { v.trunc() } else { round_f(v, 0) };
                 self.s[rd] = if o.x & 1 != 0 { v as i32 as u32 } else { v as u32 };
-                self.fpca = true;
             }
             K::VCvtFix => {
                 let sc = (o.imm as f32).exp2();
@@ -1103,7 +1497,6 @@ impl Cpu {
                     let v = match o.x & 5 { 0 => r as i16 as f32, 1 => r as u16 as f32, 4 => r as i32 as f32, _ => r as f32 };
                     self.setf(o.rd, v / sc);
                 }
-                self.fpca = true;
             }
             K::VSel => {
                 let c = match o.x { 0 => self.z, 1 => self.v, 2 => self.n == self.v, _ => !self.z && self.n == self.v };
@@ -1113,11 +1506,12 @@ impl Cpu {
             K::VMinNm => { let v = self.f(o.rn).min(self.f(o.rm)); self.setf(o.rd, v) }
             K::VRint => { let v = round_f(self.f(o.rm), o.x); self.setf(o.rd, v) }
             K::Gpioc => {
+                if self.cpacr & 3 != 3 { return self.die(soc, "GPIO coprocessor used but not enabled on this core".into()) }
                 let (a, b) = (self.r[rd], self.r[rn]);
                 soc.gpioc(o.x, o.imm, a, if o.sf == 1 { Some(b) } else { None }, self.t);
             }
             K::CopNop => if o.x == 1 && rd != 15 { self.r[rd] = 0 },
-            K::Svc => self.trap = Some((11, 0)),
+            K::Svc => self.fault(11, 0, 0),
             K::Bkpt => self.die(soc, format!("bkpt #{}", o.imm)),
             _ => {
                 let h = (soc.fetch16(pc), soc.fetch16(pc + 2));
@@ -1125,5 +1519,108 @@ impl Cpu {
                 self.die(soc, format!("unimplemented instruction {:04x} {:04x} ({:?}) in {}", h.0, h.1, o.k, soc.sym(pc)));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::soc::Params;
+
+    /// Run machine code from SRAM until it reaches its end; returns the cycles
+    /// taken. r9 points to data in another group of banks.
+    fn run(code: &[u16]) -> (u64, Cpu) {
+        let mut soc = Soc::new(Params::default());
+        for (i, h) in code.iter().enumerate() {
+            let a = 0x2000_0000 + i as u32 / 2 * 4;
+            let old = soc.ram_peek32(a);
+            soc.ram_poke32(a, if i % 2 == 0 { *h as u32 } else { old | (*h as u32) << 16 });
+        }
+        let mut c = Cpu::new(0);
+        c.start(0, 0x2007_0000, 0x2000_0001, 1000);
+        c.cpacr = 0xf << 20;
+        c.r[9] = 0x2004_0010;
+        let end = 0x2000_0000 + code.len() as u32 * 2;
+        for _ in 0..10_000 {
+            if c.r[15] == end { return (c.t - 1000, c) }
+            c.step(&mut soc);
+            assert!(c.fault.is_none(), "{}", c.fault.unwrap());
+        }
+        panic!("did not reach the end");
+    }
+
+    /// The worked examples and rules of the RP2350 datasheet, 3.7.4.9.
+    #[test]
+    fn datasheet_cycle_counts() {
+        let cases: &[(&str, &[u16], u64)] = &[
+        // nop; movs r5,#100; 1: subs r5,r5,#1; bne 1b  -- p131; the leading NOP only aligns it and is free
+        ("delay_loop_aligned", &[0xbf00, 0x2564, 0x3d01, 0xd1fd], 299),
+        // movs r5,#100; 1: subs r5,r5,#1; bne 1b  -- p131
+        ("delay_loop_unaligned", &[0x2564, 0x3d01, 0xd1fd, 0xbf00], 300),
+        // movs r5,#100; 1: subs r5,r5,#1; mov r1,r2; bne 1b  -- p131-132
+        ("delay_loop_filled", &[0x2564, 0x3d01, 0x4611, 0xd1fc], 300),
+        // mla r0,r1,r2,r3; mla r3,r1,r2,r0; mla r0,r1,r2,r3; mla r3,r1,r2,r0  -- p129: one per cycle
+        ("mla_chain", &[0xfb01, 0x3002, 0xfb01, 0x0302, 0xfb01, 0x3002, 0xfb01, 0x0302], 4),
+        // umlal r0,r1,r4,r5; umlal r2,r3,r6,r7; umlal r0,r1,r4,r5; umlal r2,r3,r6,r7  -- p129
+        ("umlal_chain", &[0xfbe4, 0x0105, 0xfbe6, 0x2307, 0xfbe4, 0x0105, 0xfbe6, 0x2307], 4),
+        // add.w r2,r0,r1,lsl #23; mla r3,r4,r5,r2; mov r6,r3  -- p130: completes in 4 cycles
+        ("add_mla_mov", &[0xeb00, 0x52c1, 0xfb04, 0x2305, 0x461e, 0xbf00], 4),
+        // and.w r0,r1,r2,lsl #4; mov r3,r4  -- p129: no penalty
+        ("shift_no_use", &[0xea01, 0x1002, 0x4623, 0xbf00], 2),
+        // and.w r0,r1,r2,lsl #4; mov r3,r0  -- p129: penalty
+        ("shift_use", &[0xea01, 0x1002, 0x4603, 0xbf00], 3),
+        // ands.w r0,r1,r2,lsl #4; mov r3,r4  -- p129: penalty
+        ("shift_flags", &[0xea11, 0x1002, 0x4623, 0xbf00], 3),
+        // add.w r0,r1,r2,lsl #3; mov r3,r0  -- p129: LSL #0-3 are simple
+        ("shift_simple", &[0xeb01, 0x00c2, 0x4603, 0xbf00], 2),
+        // ldr r0,[r9]; add.w r1,r0,r2  -- p128: penalty
+        ("load_use", &[0xf8d9, 0x0000, 0xeb00, 0x0102], 3),
+        // ldr r0,[r9]; add.w r1,r3,r2  -- p128
+        ("load_no_use", &[0xf8d9, 0x0000, 0xeb03, 0x0102], 2),
+        // ldmia.w r9,{r0-r3}; add.w r5,r3,r4  -- p130: last register is late
+        ("ldm_last", &[0xe899, 0x000f, 0xeb03, 0x0504], 6),
+        // ldmia.w r9,{r0-r3}; add.w r5,r0,r4  -- p130
+        ("ldm_first", &[0xe899, 0x000f, 0xeb00, 0x0504], 5),
+        // stmia.w r9,{r0-r3}; add.w r5,r0,r4  -- p130: one cycle per register
+        ("stm", &[0xe889, 0x000f, 0xeb00, 0x0504], 5),
+        // ldr.w r0,[r9]; str.w r0,[r9,#8]  -- p130: stored data is no source operand
+        ("store_data_late", &[0xf8d9, 0x0000, 0xf8c9, 0x0008], 2),
+        // vadd.f32 s0,s0,s2; vadd.f32 s0,s0,s3; vadd.f32 s0,s0,s4; vadd.f32 s0,s0,s5  -- p132: two cycles each; the last result is not waited for
+        ("vadd_chain", &[0xee30, 0x0a01, 0xee30, 0x0a21, 0xee30, 0x0a02, 0xee30, 0x0a22], 7),
+        // vadd.f32 s0,s0,s2; vadd.f32 s1,s1,s3; vadd.f32 s0,s0,s4; vadd.f32 s1,s1,s5  -- p133: one per cycle
+        ("vadd_interleaved", &[0xee30, 0x0a01, 0xee70, 0x0aa1, 0xee30, 0x0a02, 0xee70, 0x0aa2], 4),
+        // vfma.f32 s0,s2,s3; vfma.f32 s0,s4,s5; vfma.f32 s0,s6,s7; vadd.f32 s8,s9,s10  -- p133: every three cycles
+        ("vfma_chain", &[0xeea1, 0x0a21, 0xeea2, 0x0a22, 0xeea3, 0x0a23, 0xee34, 0x4a85], 10),
+        // vdiv.f32 s0,s1,s2; add.w r0,r1,r2; add.w r0,r1,r2; vadd.f32 s4,s5,s6  -- p133: the FPU is busy for 14, the core is not
+        ("vdiv_overlap", &[0xee80, 0x0a81, 0xeb01, 0x0002, 0xeb01, 0x0002, 0xee32, 0x2a83], 15),
+        // vdiv.f32 s0,s1,s2; vadd.f32 s4,s0,s6  -- p133: plus one cycle of result delay
+        ("vdiv_use", &[0xee80, 0x0a81, 0xee30, 0x2a03], 16),
+        // movs r1,#1; movs r2,#100; udiv r0,r1,r2; mov.w r3,r4  -- p130: quotient 0 takes 2
+        ("udiv_small", &[0x2101, 0x2264, 0xfbb1, 0xf0f2, 0xea4f, 0x0304], 5),
+        // mov.w r1,#256; movs r2,#1; udiv r0,r1,r2; mov.w r3,r4  -- p130: 4 + 8/4
+        ("udiv_n8", &[0xf44f, 0x7180, 0x2201, 0xfbb1, 0xf0f2, 0xea4f, 0x0304, 0xbf00], 9),
+        // mov.w r1,#256; movs r2,#1; udiv r0,r1,r2; mov.w r3,r0  -- p130: plus result delay
+        ("udiv_use", &[0xf44f, 0x7180, 0x2201, 0xfbb1, 0xf0f2, 0xea4f, 0x0300, 0xbf00], 10),
+        // movs r0,#1; nop; nop; nop; nop; nop  -- p132: like branches not taken, alternately 0 and 1
+        ("nops", &[0x2001, 0xbf00, 0xbf00, 0xbf00, 0xbf00, 0xbf00], 3),
+        // movs r0,#1; cmp r0,#2; itt eq; addeq r1,r1,#1; addeq r1,r1,#1  -- p132: IT before a 16-bit instruction is free, failed ones take 1
+        ("it_fail", &[0x2001, 0x2802, 0xbf04, 0x3101, 0x3101, 0xbf00], 4),
+        // bl 1f; b.w 2f; 1: bx lr; 2:  -- p131: 2 + 2 + 2; folding after a taken branch is not assumed
+        ("bl_bx", &[0xf000, 0xf802, 0xf000, 0xb801, 0x4770, 0xbf00], 6),
+        // push {r4,lr}; add r3,pc,#8; adds r3,#1; str r3,[sp,#4]; pop {r4,pc}; nop; nop; nop  -- p131: 2+1+1+1, a load of 2 registers plus 3, two NOPs
+        ("pop_pc", &[0xb510, 0xa302, 0x3301, 0x9301, 0xbd10, 0xbf00, 0xbf00, 0xbf00], 11),
+        // b 1f; nop; nop; 1: add.w r0,r0,#1  -- p131: U = 1
+        ("unaligned_target", &[0xe001, 0xbf00, 0xbf00, 0xf100, 0x0001, 0xbf00], 4),
+        // vcmp.f32 s0,s1; vmrs apsr_nzcv,fpscr  -- flags are a late result
+        ("vmrs", &[0xeeb4, 0x0a60, 0xeef1, 0xfa10], 3),
+        ];
+        let mut bad = vec![];
+        for (name, code, want) in cases {
+            // padding to a whole word is not part of the example
+            let n = if code.last() == Some(&0xbf00) && !name.starts_with("nops") && *name != "pop_pc" { code.len() - 1 } else { code.len() };
+            let got = run(&code[..n]).0;
+            if got != *want { bad.push(format!("{}: {} cycles, datasheet says {}", name, got, want)) }
+        }
+        assert!(bad.is_empty(), "\n{}", bad.join("\n"));
     }
 }

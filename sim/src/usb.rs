@@ -26,22 +26,30 @@ pub struct Usb {
     next_sof: u64,
     pub log: Vec<u8>,
     pub configured: bool,
+    /// clk_usb runs at 48 MHz; anything else and nothing works.
+    pub clock_ok: bool,
+    /// The serial monitor holds the port open but does not read from it.
+    pub stuck: bool,
 }
 
 impl Usb {
     pub fn new() -> Usb {
+        let mut regs = vec![0; 1024];
+        regs[0x40 / 4] = 4; // PHY isolated until software clears it
         Usb {
-            dp: vec![0; 4096], regs: vec![0; 1024], next_fs: NEVER, attached: false, monitor_open: false, want_open: None, h: H::Off,
-            script: VecDeque::new(), cur: [0; 8], got: 0, sof: 0, next_sof: 0, log: vec![], configured: false,
+            dp: vec![0; 4096], regs, next_fs: NEVER, attached: false, monitor_open: false, want_open: None, h: H::Off,
+            script: VecDeque::new(), cur: [0; 8], got: 0, sof: 0, next_sof: 0, log: vec![], configured: false, clock_ok: false, stuck: false,
         }
     }
 
     pub fn reset(&mut self) {
-        let (a, m) = (self.attached, self.monitor_open);
+        let (a, m, c, st) = (self.attached, self.monitor_open, self.clock_ok, self.stuck);
         let log = std::mem::take(&mut self.log);
         *self = Usb::new();
         self.attached = a;
         self.monitor_open = m;
+        self.clock_ok = c;
+        self.stuck = st;
         self.log = log;
     }
 
@@ -86,7 +94,7 @@ impl Usb {
                 self.regs[0x4c / 4] = n;
                 if was == 0 && n >> 16 & 1 != 0 && self.attached && self.h == H::Off {
                     self.h = H::WaitPullup;
-                    self.next_fs = fs + 5 * MS;
+                    self.next_fs = fs + 100 * MS; // the host debounces a new device
                 }
             }
             _ => self.regs[off as usize / 4 & 1023] = n,
@@ -147,6 +155,8 @@ impl Usb {
     }
 
     pub fn run(&mut self, fs: u64) {
+        // MAIN_CTRL: controller enabled, PHY no longer isolated
+        if !self.clock_ok || self.regs[0x40 / 4] & 5 != 1 { self.next_fs = if self.h == H::Off { NEVER } else { fs + MS / 4 }; return }
         if fs >= self.next_sof && !matches!(self.h, H::Off | H::WaitPullup | H::Reset) {
             self.sof += 1;
             self.next_sof = fs + MS;
@@ -157,7 +167,7 @@ impl Usb {
             H::WaitPullup => {
                 self.regs[0x50 / 4] |= 1 << 19 | 1 << 16;
                 self.h = H::Reset;
-                self.next_fs = fs + 10 * MS;
+                self.next_fs = fs + 60 * MS; // 50 ms of reset, 10 ms to recover
                 return;
             }
             H::Reset => {
@@ -190,7 +200,7 @@ impl Usb {
                     self.monitor_open = o;
                     self.script.push_back([0x21, 0x22, o as u8 * 3, 0, 0, 0, 0, 0]);
                     self.next_setup();
-                } else if self.monitor_open {
+                } else if self.monitor_open && !self.stuck {
                     for ep in 1..8 {
                         let c = self.dpram32(ep as u32 * 8);
                         if c >> 31 != 0 && c >> 26 & 3 == 2 {
@@ -200,7 +210,8 @@ impl Usb {
                 }
             }
         }
-        let step = if self.h == H::Run && !self.monitor_open { MS } else { 60 * US };
+        // 19 bulk packets of 64 bytes fit in a millisecond; two are taken at once
+        let step = if self.h == H::Run && !self.monitor_open { MS } else { 105 * US };
         self.next_fs = (fs + step).min(self.next_sof.max(fs + US));
     }
 }

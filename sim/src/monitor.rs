@@ -75,6 +75,8 @@ pub struct Monitor {
     pub polarity_warned: bool,
     pub polarity_ok: bool,
     pub garbage_syms: u64,
+    /// HSTX registers produce valid TMDS.
+    pub csr_ok: bool,
     /// Frame start times, for refresh-rate checks.
     pub frame_times: Vec<u64>,
 }
@@ -86,7 +88,7 @@ impl Monitor {
             vs_idle: false, line_start: None, hs_end: 0, act_start: 0, act_n: 0, in_frame: false, lines: 0, vs_lines: 0,
             act_lines: 0, first_act: 0, vs_prev: false, problem: None, mode: None, ok: 0, bad: 0, run_ok: 0, locked: false,
             events: vec![], last_frame: 0, first_ok: 0, capture_req: false, capturing: false, cur: Image::default(), image: None,
-            polarity_warned: false, polarity_ok: true, garbage_syms: 0, frame_times: vec![],
+            polarity_warned: false, polarity_ok: true, garbage_syms: 0, csr_ok: true, frame_times: vec![],
         }
     }
 
@@ -158,7 +160,7 @@ impl Monitor {
         if self.mode.is_none() && self.pix_fs != 0 {
             let khz = 1_000_000_000_000 / self.pix_fs;
             for m in [M480, M720] {
-                if (khz as i64 - m.khz as i64).abs() * 1000 < m.khz as i64 * 10 { self.mode = Some(m) }
+                if (khz as i64 - m.khz as i64).abs() * 1000 < m.khz as i64 * 5 { self.mode = Some(m) }
             }
             if self.mode.is_none() { self.fail(format!("pixel clock {} kHz matches no mode", khz)) }
         }
@@ -192,11 +194,18 @@ impl Monitor {
             let hp = self.hs_idle == Some(false);
             let vp = !self.vs_idle;
             self.polarity_ok = hp == m.positive && vp == m.positive;
-            if !self.polarity_ok && !self.polarity_warned {
+            if !self.polarity_ok {
+                self.fail("wrong sync polarity".into());
+                if self.polarity_warned { return self.finish_frame(t) }
                 self.polarity_warned = true;
-                self.log(t, format!("note: {} sent with {}H/{}V sync, CEA-861 wants {}", m.name, if hp { '+' } else { '-' }, if vp { '+' } else { '-' }, if m.positive { "+/+" } else { "-/-" }));
+                self.log(t, format!("{} sent with {}H/{}V sync, CEA-861 wants {}", m.name, if hp { '+' } else { '-' }, if vp { '+' } else { '-' }, if m.positive { "+/+" } else { "-/-" }));
             }
         }
+        self.finish_frame(t);
+    }
+
+    fn finish_frame(&mut self, t: u64) {
+        if !self.csr_ok { self.fail("HSTX_CTRL_CSR does not produce 10-bit symbols".into()) }
         if !self.lanes_ok { self.fail("TMDS lane mapping wrong".into()) }
         if !self.pads_ok { self.fail("HSTX pads not fast-slew/12mA".into()) }
         if !self.connected { self.fail("pins not connected".into()) }
@@ -256,8 +265,13 @@ impl Monitor {
                 return;
             }
         };
-        let c = |x: u32| matches!(x & 0x3ff, 0x354 | 0x0ab | 0x154 | 0x2ab);
-        if !c(w >> 10) || !c(w >> 20) { self.fail("invalid symbol on lane 1/2".into()) }
+        // CTL0-3 must be LOW outside of HDMI data islands and their preambles.
+        if w >> 10 & 0x3ff != 0x354 || w >> 20 & 0x3ff != 0x354 { self.fail("lanes 1/2 do not carry control code 00".into()) }
+        // Sinks count lines at HSYNC; VSYNC has to change together with it.
+        if self.hs_idle.is_some() && vs != self.vs && !(hs != self.hs && Some(hs) != self.hs_idle) {
+            let after = self.line_start.map_or(0, |s| self.pos - s);
+            self.fail(format!("VSYNC changes {} px after HSYNC instead of with it", after));
+        }
         if let Some(idle) = self.hs_idle {
             if hs != self.hs {
                 if hs != idle {
@@ -304,4 +318,7 @@ impl Monitor {
     }
 
     pub fn total(&self) -> u64 { self.ok + self.bad }
+
+    /// Line and pixel being received, counted from the start of the frame.
+    pub fn beam(&self) -> (u32, u32) { (self.lines, self.line_start.map_or(0, |s| (self.pos - s) as u32)) }
 }

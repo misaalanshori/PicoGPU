@@ -25,6 +25,8 @@ pub struct Opts {
     pub hz: (u32, u32),
     pub miso_ns: i64,
     pub toggle: bool,
+    /// The serial monitor is open but never reads.
+    pub stuck: bool,
     /// `script`: compiled file, calls to make, procedure to schedule at VBLANK.
     pub amx: String,
     pub calls: Vec<String>,
@@ -39,7 +41,7 @@ fn parse() -> (String, Opts) {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut o = Opts {
         elf: "../.pio/build/rp2350_fast/firmware.elf".into(), dll: "out/demo.dll".into(), out: "out".into(), p: Params::default(),
-        tm: Timing::default(), serial: true, overhead: 100, seed: 1, ms: 1000.0, verbose: false, shots: false, list: vec![], hz: (0, 0), miso_ns: 0, toggle: false, amx: "out/vmtest.amx".into(), calls: vec![], schedule: vec![], profile: 1, mode: 0, wires: None,
+        tm: Timing::default(), serial: true, overhead: 100, seed: 1, ms: 1000.0, verbose: false, shots: false, list: vec![], hz: (0, 0), miso_ns: 0, toggle: false, stuck: false, amx: "out/vmtest.amx".into(), calls: vec![], schedule: vec![], profile: 1, mode: 0, wires: None,
     };
     let mut i = 1;
     while i < a.len() {
@@ -58,7 +60,11 @@ fn parse() -> (String, Opts) {
             "--overhead" => { o.overhead = v().parse().unwrap(); i += 1 }
             "--slow" => { o.tm.scale_pct = v().parse().unwrap(); i += 1 }
             "--flash-extra" => { o.p.flash_extra = v().parse().unwrap(); i += 1 }
-            "--dreq" => { o.p.dreq_latency = v().parse().unwrap(); i += 1 }
+            "--dreq" => { o.p.dreq_latency = v().parse().unwrap(); o.p.pio_dreq = o.p.dreq_latency; i += 1 }
+            "--cache-seed" => { o.p.cache_seed = v().parse().unwrap(); i += 1 }
+            "--bus-priority" => { o.p.bus_priority = Some(u32::from_str_radix(v().trim_start_matches("0x"), 16).unwrap()); i += 1 }
+            "--no-e9" => o.p.erratum_e9 = false,
+            "--serial-stuck" => o.stuck = true,
             "--chain" => { o.p.chain_latency = v().parse().unwrap(); i += 1 }
             "--wire" => { o.p.wire_delay = v().parse::<u64>().unwrap() * 1_000_000; i += 1 }
             "--scenes" => { o.list = v().split(',').map(|x| x.parse().unwrap()).collect(); i += 1 }
@@ -73,7 +79,12 @@ fn parse() -> (String, Opts) {
                     let (k, x) = kv.split_once('=').unwrap();
                     let x: f64 = x.parse().unwrap();
                     match k {
-                        "z0" => w.z0 = x, "rhost" => w.rout_host = x, "trhost" => w.tr_host_ns = x, "rgpu" => w.rout_gpu = x, "trgpu" => w.tr_gpu_ns = x,
+                        "z0" => w.z0 = x,
+                        // given values win over the drive settings the software makes
+                        "rhost" => w.fixed_host = Some((x, w.fixed_host.map_or(2.0, |f| f.1))),
+                        "trhost" => w.fixed_host = Some((w.fixed_host.map_or(33.0, |f| f.0), x)),
+                        "rgpu" => w.fixed_gpu = Some((x, w.fixed_gpu.map_or(4.0, |f| f.1))),
+                        "trgpu" => w.fixed_gpu = Some((w.fixed_gpu.map_or(40.0, |f| f.0), x)),
                         "rs" => w.r_series = x, "c" => w.c_load = x, "couple" => w.couple = x, "ground" => w.ground = x, "vhi" => w.vt_hi = x,
                         "vlo" => w.vt_lo = x, "vhost" => w.vt_host = x, "noise" => w.noise_mv = x, "spread" => w.spread = x,
                         _ => panic!("unknown wire option {}", k),
@@ -100,6 +111,7 @@ fn boot(o: &Opts) -> Host {
     let mut s = Sim::new(&elf, o.p.clone(), o.tm);
     s.soc.usb.attached = true;
     s.soc.usb.monitor_open = o.serial;
+    s.soc.usb.stuck = o.stuck;
     // Run until Core 0 reaches the main loop (Core 1 launched), at most 8 s.
     while s.now_fs < 8000 * FS_PER_MS && s.fault().is_none() {
         s.run_ms(20.0);
@@ -133,6 +145,18 @@ fn shot(h: &mut Host, path: &str) -> Option<monitor::Image> {
     let im = h.sim.soc.hstx.mon.image.take();
     if let Some(i) = &im { if !path.is_empty() { png::write(path, i.w, i.h, &i.px) } }
     im
+}
+
+/// Decode the serial bits on the HSTX pins and compare them with the picture.
+fn serial_matches(h: &mut Host) -> Result<usize, String> {
+    let im = shot(h, "").ok_or("no picture")?;
+    h.delay_us(6_000); // into active video
+    h.sim.soc.hstx.cap.clear();
+    h.sim.soc.hstx.cap_len = 5_000;
+    h.delay_us(250);
+    h.sim.soc.hstx.cap_len = 0;
+    let cap = std::mem::take(&mut h.sim.soc.hstx.cap);
+    match h.sim.soc.hstx.check_serial(&cap, &im)? { 0 => Err("no complete line captured".into()), n => Ok(n) }
 }
 
 /// One line of video health since the counters were last reset.
@@ -215,6 +239,7 @@ fn cmd_profiles(o: Opts) {
     d.sym::<extern "C" fn()>("sdk_hal_init")();
     let config = d.sym::<extern "C" fn(u8, u8)>("sdk_config");
     let send = d.sym::<extern "C" fn(u8, *const u8, u16)>("sdk_send");
+    let query = d.sym::<extern "C" fn(u8, *const u8, u16, *mut u8, u32) -> i32>("sdk_query");
     let mut last = (0, 0, 0);
     for id in &o.list {
         let t = h.t;
@@ -234,7 +259,13 @@ fn cmd_profiles(o: Opts) {
             send(0x13, std::ptr::null(), 0);
             n += 1;
         }
-        println!("profile {:#04x}: config {:6.2} ms  {}", id, took, video_line(&h, c0));
+        let health = format!("{}  underrun slack {:.0} ns", video_line(&h, c0), std::mem::replace(&mut h.sim.soc.hstx.min_slack, u64::MAX) as f64 / 1e6);
+        // an answered query means that all queued drawing is done
+        let mut r = [0u8; 1];
+        query(0xE1, std::ptr::null(), 0, r.as_mut_ptr(), 1);
+        h.delay_us(20_000);
+        let serial = match serial_matches(&mut h) { Ok(n) => format!("pins decode to {} correct lines", n), Err(e) => format!("FAIL: serial data: {}", e) };
+        println!("profile {:#04x}: config {:6.2} ms  {}  {}", id, took, health, serial);
         if o.shots { shot(&mut h, &format!("{}/profile{:02x}.png", o.out, id)); }
         last = c0;
     }
@@ -387,15 +418,29 @@ fn cmd_stress(o: Opts) {
 /// Scripted fault scenarios; `--scenes N` picks one.
 fn cmd_faults(o: Opts) {
     let which = o.list.first().copied().unwrap_or(0);
-    let name = ["power-up together, serial open", "power-up together, serial closed", "MOSI bit errors", "extra SCK edges", "GPU core 0 frozen", "host ignores responses"][which];
+    let name = ["power-up together, serial open", "power-up together, serial closed", "MOSI bit errors", "extra SCK edges", "GPU core 0 frozen", "host ignores responses", "wires float while the host boots"][which];
     let mut errs: Vec<String> = vec![];
     let mut info = String::new();
-    let mut h = if which < 2 {
+    let mut h = if which < 2 || which == 6 {
         let elf = load_elf(&o.elf);
         let mut s = Sim::new(&elf, o.p.clone(), o.tm);
         s.soc.usb.attached = true;
         s.soc.usb.monitor_open = which == 0;
         s.run_ms(1.0);
+        if which == 6 {
+            // An unpowered ESP32 leaves its pins floating: they pick up noise,
+            // or sit HIGH because of erratum E9. Only CS and RESET have pull-ups.
+            let mut r = Rng(o.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let soft = 1 << PIN_MOSI | 1 << PIN_SCK | 1 << PIN_DC;
+            for i in 0..60_000u64 {
+                s.soc.ext_mask = soft;
+                s.soc.ext_val = if i < 20_000 { soft } else { r.n(1 << 8) as u32 & soft };
+                let now = s.soc.now;
+                s.soc.update_pins(now);
+                let until = s.now_fs + (1 + r.n(80)) * FS_PER_US;
+                s.run_until(until);
+            }
+        }
         let mut h = Host::new(s);
         h.seed(o.seed);
         h.attach();
@@ -407,7 +452,7 @@ fn cmd_faults(o: Opts) {
     d.sym::<extern "C" fn(*const host::HostApi)>("demo_bind")(&api);
     let k = Sdk::new(&d);
     let mut r = Rng(o.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-    if which < 2 {
+    if which < 2 || which == 6 {
         d.sym::<extern "C" fn()>("demo_setup")();
         for _ in 0..20 { d.sym::<extern "C" fn()>("demo_loop")() }
         for want in ["Firmware version: 1.", "Capabilities: 0x000DF867", "Active profile: 0x01"] {
@@ -474,7 +519,7 @@ fn cmd_faults(o: Opts) {
     for _ in 0..50 { if k.q::<4>(0xE7).map(u32::from_le_bytes) != Some(CAPS) { errs.push("link not clean afterwards".into()); break } }
     h.delay_us(60_000);
     let c1 = counters(&h);
-    if which != 4 && which > 1 && (c1.1 != c0.1 || c1.2 != c0.2) { errs.push(format!("{} bad frames, {} underruns", c1.1 - c0.1, c1.2 - c0.2)) }
+    if which != 4 && which > 1 && which != 6 && (c1.1 != c0.1 || c1.2 != c0.2) { errs.push(format!("{} bad frames, {} underruns", c1.1 - c0.1, c1.2 - c0.2)) }
     if !h.sim.soc.hstx.mon.locked { errs.push("no video".into()) }
     if let Some(f) = h.sim.fault() { errs.push(f.clone()) }
     println!("{} {:34} {}", if errs.is_empty() { "PASS" } else { "FAIL" }, name, info);
@@ -585,6 +630,8 @@ fn cmd_eye(o: Opts) {
                 for l in 0..3 { lanes[l + 1].push(s[l] >> b & 1 != 0) }
             }
         }
+        let mhz = h.sim.soc.hstx_hz as f64 / 1e6;
+        println!("{}: clk_hstx {:.0} MHz, {}", name, mhz, if mhz > 150.0 { format!("{:.1}x the 150 MHz it is rated for", mhz / 150.0) } else { "within its 150 MHz rating".into() });
         let base = si::TmdsCfg::new(1e10 / h.sim.soc.hstx.mon.pix_fs as f64);
         let mut rows: Vec<(String, si::TmdsCfg)> = vec![];
         let mut show = |label: &str, c: si::TmdsCfg| rows.push((label.to_string(), c));
@@ -593,6 +640,8 @@ fn cmd_eye(o: Opts) {
         for cm in [5.0, 10.0, 20.0] { show(&format!("{} cm wire between Pico and resistor", cm), si::TmdsCfg { l_stub_cm: cm, z_wire: 130.0, coupling: 0.3, ..base.clone() }) }
         for r in [150.0, 270.0, 330.0, 470.0] { show(&format!("{} ohm resistors", r), si::TmdsCfg { r_series: r, ..base.clone() }) }
         for tr in [500.0, 1500.0, 2200.0, 3000.0] { show(&format!("pin edge {:.1} ns", tr / 1000.0), si::TmdsCfg { tr_ps: tr, ..base.clone() }) }
+        for s in [100.0, 200.0, 300.0] { show(&format!("P/N outputs {:.0} ps apart (HSTX allows 300)", s), si::TmdsCfg { skew_ps: s, ..base.clone() }) }
+        for x in [2.0, 2.6] { show(&format!("pins {}x weaker than typical", x), si::TmdsCfg { rout: (base.rout.0 * x, base.rout.1 * x), ..base.clone() }) }
         for m in [3.0, 5.0, 10.0] { show(&format!("{} m cable", m), si::TmdsCfg { cable_m: m, ..base.clone() }) }
         for j in [50.0, 100.0, 150.0] { show(&format!("{} ps rms clock jitter", j), si::TmdsCfg { rj_ps: j, ..base.clone() }) }
         for d in [0.03, 0.06, 0.1] { show(&format!("clock duty cycle off by {:.0}%", d * 100.0), si::TmdsCfg { dcd: d, ..base.clone() }) }
@@ -607,13 +656,33 @@ fn cmd_eye(o: Opts) {
             let w = e.iter().map(|x| x.width_ui).fold(f64::MAX, f64::min);
             let g = e.iter().map(|x| x.height_mv).fold(f64::MAX, f64::min);
             let err: usize = e[1..].iter().map(|x| x.errors).sum();
-            // DVI receivers want >= 150 mV; a TFP401 also wants the common mode
-            // no more than 300 mV below its 3.3 V supply.
-            let cm = 1650.0 * c.r_term / (c.r_term + c.r_series + c.rout);
+            // DVI 1.0: a sink needs 150 mV over 0.4 bits (figure 4-7).
             let verdict = if g < 150.0 || w < 0.2 { "FAILS" } else if g < 300.0 || w < 0.4 { "marginal" } else { "ok" };
-            println!("{} {:44} eye {:5.0} mV x {:.2} UI  common mode -{:3.0} mV  errors {:5}  {}", name, label, g, w, cm, err, verdict);
+            // Limits a compliant source keeps (tables 4-3 to 4-5). Breaking
+            // them does not mean the picture fails, only that it is not
+            // guaranteed with every monitor.
+            let (swing, edge) = (e[1].swing_mv, e[1..].iter().map(|x| x.edge_ps).fold(0.0, f64::max) / c.bit_ps);
+            let mut over = vec![];
+            if !(400.0..=600.0).contains(&swing) { over.push(format!("swing {:.0} mV", swing)) }
+            if !(37.0..=300.0).contains(&(swing / 2.0)) { over.push(format!("common mode -{:.0} mV", swing / 2.0)) }
+            if edge > 0.4 { over.push(format!("edge {:.2} bit", edge)) }
+            if 12.0 * c.rj_ps / c.bit_ps > 0.25 { over.push(format!("jitter {:.2} bit", 12.0 * c.rj_ps / c.bit_ps)) }
+            if c.skew_ps / c.bit_ps > 0.15 { over.push(format!("skew {:.2} bit", c.skew_ps / c.bit_ps)) }
+            let note = if over.is_empty() { String::new() } else { format!("  [outside DVI: {}]", over.join(", ")) };
+            println!("{} {:44} eye {:5.0} mV x {:.2} UI  swing {:3.0} mV  edge {:4.0} ps  errors {:5}  {}{}", name, label, g, w, swing, e[1].edge_ps, err, verdict, note);
         }
     }
+}
+
+/// Run a bare-metal program until it sets `isa_done`, then print the words of
+/// `isa_result` (see isa.py).
+fn cmd_isa(o: Opts) {
+    let elf = load_elf(&o.elf);
+    let mut s = Sim::new(&elf, o.p.clone(), o.tm);
+    while s.var32("isa_done") != Some(1) && s.fault().is_none() && s.now_fs < 200_000 * FS_PER_MS { s.run_ms(100.0) }
+    if let Some(f) = s.fault() { println!("{}", f); std::process::exit(1) }
+    let n = elf.objs.iter().find(|x| x.2 == "isa_result").map_or(0, |x| x.1 / 4);
+    for i in 0..n { println!("{:08x}", s.soc.ram_peek32(elf.by_name["isa_result"] + i * 4)) }
 }
 
 fn main() {
@@ -629,6 +698,7 @@ fn main() {
         "linktest" => cmd_linktest(o),
         "vm" => vmtest::cmd_vm(o),
         "script" => vmtest::cmd_script(o),
+        "isa" => cmd_isa(o),
         "shapes" => vmtest::cmd_shapes(o),
         _ => println!("usage: picogpu-sim boot|demo|profiles|stress|faults|link|eye|linktest|vm [options]"),
     }

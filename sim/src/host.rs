@@ -72,7 +72,13 @@ pub struct Host {
     pub hz: (u32, u32),
     /// Analog model of the jumper wires; None = ideal wires.
     pub si: Option<SpiSi>,
+    /// Called from inside long waits, for interactive front ends. Returns the
+    /// simulated time at which it wants to be called next.
+    pub tick: Option<Tick>,
+    pub tick_at: u64,
 }
+
+pub type Tick = Box<dyn FnMut(&mut Host) -> u64>;
 
 // ESP32 GPIO numbers used by the demo -> RP2350 GPIOs
 fn map(pin: i32) -> Option<u32> {
@@ -84,7 +90,7 @@ impl Host {
         Host {
             t: sim.now_fs, sim, overhead_pct: 100, rng: 0x9e37_79b9_7f4a_7c15, jitter: true, te_isr: None, te_seen: 0, te_missed_short: 0,
             te_isr_calls: 0, log: vec![], linebuf: String::new(), echo: false, t0: 0, spi_bytes: 0, hang: None, deadline: u64::MAX,
-            miso_sample_delay: 0, glitch: None, bitno: 0, mosi: false, undriven_reads: 0, hz: (0, 0), si: None,
+            miso_sample_delay: 0, glitch: None, bitno: 0, mosi: false, undriven_reads: 0, hz: (0, 0), si: None, tick: None, tick_at: 0,
         }
     }
 
@@ -112,10 +118,22 @@ impl Host {
         self.t = self.sim.now_fs;
     }
 
+    /// Advance the GPU, pausing for `tick` whenever it is due.
+    fn run_sim(&mut self, to: u64) {
+        while self.tick.is_some() && self.tick_at < to {
+            if self.tick_at > self.sim.now_fs { self.sim.run_until(self.tick_at) }
+            let mut f = self.tick.take().unwrap();
+            self.tick_at = f(self).max(self.sim.now_fs + 1);
+            self.tick = Some(f);
+            if self.hang.is_some() { return }
+        }
+        self.sim.run_until(to);
+    }
+
     pub fn catch_up(&mut self) {
         if self.hang.is_some() { return } // the run is over; let the host code finish quickly
         let w = self.sim.soc.p.wire_delay;
-        if self.t > w { let t = self.t - w; if t > self.sim.now_fs { self.sim.run_until(t) } }
+        if self.t > w { let t = self.t - w; if t > self.sim.now_fs { self.run_sim(t) } }
         if self.sim.fault().is_some() && self.hang.is_none() { self.hang = Some("GPU fault".into()) }
         if self.t > self.deadline && self.hang.is_none() {
             let at: Vec<String> = self.sim.cpu.iter().map(|c| {
@@ -177,7 +195,13 @@ impl Host {
         self.spend(120);
         self.catch_up();
         if self.hang.is_some() { return false } // BUSY LOW: nothing to wait for any more
-        map(pin).map_or(false, |p| self.sim.soc.pins >> p & 1 != 0)
+        let Some(p) = map(pin) else { return false };
+        if self.si.is_some() {
+            self.collect_gpu_edges();
+            let t = (self.t - self.sim.soc.p.wire_delay) as f64 / NS as f64;
+            return self.si.as_mut().unwrap().sample(p as usize, t);
+        }
+        self.sim.soc.pins >> p & 1 != 0
     }
 
     /// Mode-0, MSB-first transfer the way Arduino-ESP32 does it: a transaction
@@ -219,7 +243,7 @@ impl Host {
                 }
             }
             self.t = t;
-            self.sim.run_until(t + w);
+            self.run_sim(t + w);
             if let Some(r) = rx.as_deref_mut() {
                 let bits = std::mem::take(&mut self.sim.soc.miso_bits);
                 for b in 0..n {
@@ -269,15 +293,19 @@ impl Host {
         // CPU work between chunks leaves the last edge time to arrive
         self.drive_analog(&e, 250.0);
         self.t = t + 250 * NS;
-        self.sim.run_until(self.t);
+        self.run_sim(self.t);
         self.collect_gpu_edges();
         if let Some(r) = rx.as_deref_mut() {
             let si = self.si.as_mut().unwrap();
+            let oe = &mut self.sim.soc.miso_oe;
             for (q, rise) in rises.iter().enumerate() {
-                let bit = si.sample_miso(ns((*rise as i64 + self.miso_sample_delay) as u64));
+                let at = (*rise as i64 + self.miso_sample_delay) as u64;
+                if !oe.iter().rev().find(|x| x.0 <= at).map_or(false, |x| x.1) { self.undriven_reads += 1 }
+                let bit = si.sample(3, ns(at));
                 let b = &mut r[i + q / 8];
                 *b = *b << 1 | bit as u8;
             }
+            if oe.len() > 64 { oe.drain(..oe.len() - 8); }
         }
     }
 
@@ -330,6 +358,7 @@ extern "system" {
     fn LoadLibraryA(name: *const u8) -> *mut c_void;
     fn GetProcAddress(h: *mut c_void, name: *const u8) -> *mut c_void;
     fn GetLastError() -> u32;
+    fn FreeLibrary(h: *mut c_void) -> i32;
 }
 
 pub struct Demo {
@@ -344,6 +373,9 @@ impl Demo {
         assert!(!h.is_null(), "LoadLibrary({}) failed: {}", path, unsafe { GetLastError() });
         Demo { h }
     }
+    /// Unload, so that loading again starts with fresh global state. No
+    /// function obtained from `sym` may be called afterwards.
+    pub fn unload(self) { unsafe { FreeLibrary(self.h); } }
     pub fn sym<T: Copy>(&self, name: &str) -> T {
         let n = format!("{}\0", name);
         let p = unsafe { GetProcAddress(self.h, n.as_ptr()) };

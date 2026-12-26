@@ -15,6 +15,8 @@ pub struct Elf {
     pub segs: Vec<(u32, Vec<u8>)>, // physical (load) address, data
     pub syms: BTreeMap<u32, String>,
     pub by_name: std::collections::HashMap<String, u32>,
+    /// Variables: address, size, name.
+    pub objs: Vec<(u32, u32, String)>,
 }
 
 pub fn load_elf(path: &str) -> Elf {
@@ -33,6 +35,7 @@ pub fn load_elf(path: &str) -> Elf {
     }
     let mut syms = BTreeMap::new();
     let mut by_name = std::collections::HashMap::new();
+    let mut objs = vec![];
     for i in 0..u16_(48) {
         let s = shoff + i * 40;
         if u32_(s + 4) == 2 {
@@ -47,22 +50,30 @@ pub fn load_elf(path: &str) -> Elf {
                 if name.is_empty() || name.starts_with('$') { continue }
                 let v = u32_(e + 4);
                 if ty == 2 { syms.insert(v, name.clone()); }
+                if ty == 1 && u32_(e + 8) > 0 { objs.push((v, u32_(e + 8), name.clone())) }
                 by_name.insert(name, v);
             }
         }
     }
-    Elf { segs, syms, by_name }
+    objs.sort();
+    Elf { segs, syms, by_name, objs }
 }
+
+/// WATCHDOG_SCRATCH0 in the register store.
+const WD_SCRATCH: usize = ((0x400d_8000 - 0x4000_0000) >> 15) * 1024 + 3;
 
 impl Sim {
     pub fn new(elf: &Elf, p: Params, tm: Timing) -> Sim {
         let mut soc = Soc::new(p);
+        let mut used = 0;
         for (a, d) in &elf.segs {
             if a >> 28 == 1 {
                 let o = (a & 0xff_ffff) as usize;
                 soc.flash[o..o + d.len()].copy_from_slice(d);
+                used = used.max(o + d.len());
             }
         }
+        soc.image_size(used);
         soc.syms = elf.syms.clone();
         soc.sym_addr = elf.by_name.clone();
         let mut s = Sim { cpu: [Cpu::new(0), Cpu::new(1)], soc, now_fs: 0, reboots: 0 };
@@ -88,13 +99,21 @@ impl Sim {
         let old = std::mem::replace(&mut self.soc, Soc::new(Params::default()));
         let mut n = Soc::new(old.p.clone());
         n.rebase(t, fs);
+        // A watchdog reset keeps SRAM and the scratch registers.
+        n.ram = old.ram;
+        n.reason = old.reason;
+        n.apb[WD_SCRATCH..WD_SCRATCH + 8].copy_from_slice(&old.apb[WD_SCRATCH..WD_SCRATCH + 8]);
+        let image = old.flash.iter().rposition(|b| *b != 0xff).map_or(0, |i| i + 1);
         n.flash = old.flash;
+        n.image_size(image);
         n.syms = old.syms;
         n.sym_addr = old.sym_addr;
         n.ext_mask = old.ext_mask;
         n.ext_val = old.ext_val;
         n.te_log = old.te_log;
         n.busy_rises = old.busy_rises;
+        n.trace = old.trace;
+        n.log_out = old.log_out;
         n.miso_bits = old.miso_bits;
         n.miso_driven = old.miso_driven;
         n.warnings = old.warnings;
@@ -129,13 +148,17 @@ impl Sim {
             let at = if at == NEVER { t } else { at };
             for c in self.cpu.iter_mut() {
                 c.event = true;
-                if c.sleeping { c.event = false; c.wake(at) }
+                if c.sleeping && !c.wfi { c.event = false; c.wake(at) }
             }
         }
         if self.soc.irq_dirty {
             self.soc.irq_dirty = false;
             for i in 0..2 {
-                if self.cpu[i].sleeping && self.cpu[i].irq_candidate(self.soc.irq_lines[i]) { self.cpu[i].wake(t) }
+                if self.cpu[i].sleeping {
+                    let e = std::mem::take(&mut self.soc.irq_edges[i]);
+                    self.cpu[i].latch(self.soc.irq_lines[i], e);
+                    if self.cpu[i].sleeper_wakes() { self.cpu[i].wake(t) }
+                }
             }
         }
     }

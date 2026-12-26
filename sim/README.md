@@ -60,14 +60,35 @@ cd sim
 
 ## How far to trust it
 
-Run against the firmware from before the fix (`25818a1`), it reproduces what
-the hardware did: `0x00000000` capabilities, 1 of 10 error tests, only profile
-`0x02` with a stable picture.
+Every module was checked against the RP2350 datasheet (RP-008373-DS-4), the
+Armv8-M manual (DDI0553A.d), the Cortex-M33 manual, the pico-sdk and the DVI
+specification. Run against the firmware from before the video fix (`25818a1`),
+it reproduces what the hardware did: `0x00000000` capabilities, 1 of 10 error
+tests, only profile `0x02` with a stable picture.
 
-It is not a gate-level copy of the chip. Arm does not publish M33 cycle counts,
-so CPU costs are estimates on the slow side, and DMA and flash latencies are
-derived from documentation. That is what the margin tests are for: a design is
-only considered safe when it passes with those numbers several times worse.
+**Checked against numbers or an independent reference:**
+
+- CPU timing follows the measurements in section 3.7.4.9 of the datasheet. Its
+  worked examples are unit tests and match to the cycle.
+- CPU results: `isa.py` runs the same program, compiled at six optimisation
+  levels, on the simulated core and on your PC. All results are identical.
+- The picture is decoded from the bits on the eight HSTX pins alone, as a DVI
+  sink would, and compared with the frame buffer.
+
+**Follows the documents:** the bus fabric with its 14 ports, priorities and
+erratum E27; the two-port flash cache and QMI transfer lengths; the DMA pipeline
+with credits and errata E5 and E8; PIO; exceptions, the MPU and faults; exclusive
+accesses; clocks and their limits.
+
+**Not documented, so estimated and swept by the margin tests:** exception entry
+and exit (14 and 12 cycles), cycles between a DMA request and the transfer, the
+last few cycles of a flash read, how the prefetcher recovers from a stall.
+
+**Not modelled:** whether your chip is stable at 384 MHz and 1.30 V (both are
+beyond the datasheet), the Non-secure state, DMA pacing timers and sniffer, PIO
+links between blocks, and every peripheral the firmware does not use. Touching
+one of these prints a warning, which fails the tests; an unknown instruction
+stops the run.
 
 ## Signal integrity
 
@@ -90,15 +111,18 @@ solver is unit-tested against cases with exact answers.
 - **Link test** (`linktest`): runs the demo's own boot-time wiring test, then
   checks its verdict against what really arrives in the GPU's memory.
 
-Known inputs: ESP32-S3 drive currents (datasheet), DVI receiver limits, resistor
-values, bit patterns and timing. **Assumed:** RP2350 output resistance and edge
-time, its input thresholds, clock jitter, wire impedance and coupling. No public
-numbers were found for those, so tests sweep them instead of trusting one value.
+Known inputs: RP2350 output resistance (measured curves, datasheet figure 154)
+and input thresholds (table 1683), ESP32-S3 drive currents and thresholds, DVI
+limits, resistor values, bit patterns and timing. **Assumed:** pin edge time and
+capacitance, clock jitter, wire impedance and coupling. No public numbers were
+found for those, so tests sweep them instead of trusting one value.
+
+`eye` also lists where a build leaves the DVI limits. 720p always does: it runs
+HSTX at 2.5 times its rated 150 MHz, and the edges are slower than DVI allows. A
+monitor may well accept that, but none has to.
 
 It therefore shows which designs are robust and what breaks first. It cannot
-measure your board: whether 720p works depends on the pin edge time (it fails
-above about 1.3 ns) and clock jitter (fails near 100 ps rms), and both vary from
-chip to chip. Stability at 384 MHz and monitor quirks are not modelled at all.
+measure your board, and monitor quirks are not modelled at all.
 
 ## Files
 
@@ -108,6 +132,8 @@ chip to chip. Stability at 384 MHz and monitor quirks are not modelled at all.
 | `src/soc.rs` | Memory map, flash timing, clocks, GPIO, boot ROM calls |
 | `src/dma.rs`, `pio.rs`, `hstx.rs`, `usb.rs` | Peripherals |
 | `src/monitor.rs` | Virtual DVI sink |
+| `src/probe.rs`, `session.rs` | Logic analyser and live session for the viewer |
+| `isa.py`, `host/isa.c` | Instruction check against this PC |
 | `src/host.rs`, `host/` | ESP32 side: SPI waveforms and the Arduino shim |
 | `src/main.rs`, `vmtest.rs`, `run.py` | Test scenarios and runner |
 | `scripts/` | Pawn scripts used by the tests |

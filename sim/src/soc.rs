@@ -11,7 +11,7 @@ use crate::dma::Dma;
 use crate::hstx::Hstx;
 use crate::pio::Pio;
 use crate::usb::Usb;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 pub const FS_PER_US: u64 = 1_000_000_000;
 pub const FS_PER_MS: u64 = 1_000_000_000_000;
@@ -42,6 +42,19 @@ pub enum HostEv {
     SampleMiso,
 }
 
+// Bus masters: load/store and instruction ports of both cores, DMA read, write.
+pub const M_D0: usize = 0;
+pub const M_I0: usize = 2;
+pub const M_DMA_R: usize = 4;
+pub const M_DMA_W: usize = 5;
+// Bus ports: 10 SRAM banks, 2 halves of the flash cache, and one each for all
+// fast peripherals (PIO, USB, DMA registers, HSTX FIFO) and all slow ones.
+pub const P_XIP: usize = 10;
+pub const P_FAST: usize = 12;
+pub const P_APB: usize = 13;
+const NPORT: usize = 14;
+const NSLOT: usize = 64;
+
 /// Knobs for the parts of the chip whose exact behaviour is undocumented, and
 /// for margin sweeps.
 #[derive(Clone)]
@@ -52,10 +65,19 @@ pub struct Params {
     pub erratum_e5: bool,
     /// Extra cycles added to every flash cache miss.
     pub flash_extra: u32,
-    /// DREQ round trip, clk_sys cycles.
+    /// HSTX FIFO pop until the DMA knows, clk_sys cycles. The FIFO crosses from
+    /// clk_hstx to clk_sys.
     pub dreq_latency: u64,
-    /// Chain trigger latency, clk_sys cycles.
+    /// The same for the PIO FIFOs, which run on clk_sys.
+    pub pio_dreq: u64,
+    /// Extra cycles between a DMA channel being triggered and its first access.
     pub chain_latency: u64,
+    /// RP2350-E9 (stepping A2): a floating input that was HIGH stays HIGH.
+    pub erratum_e9: bool,
+    /// Use this BUS_PRIORITY value whatever the firmware writes.
+    pub bus_priority: Option<u32>,
+    /// Seed of the flash cache's random replacement.
+    pub cache_seed: u64,
     /// One-way pad + wire delay between host and GPU, fs.
     pub wire_delay: u64,
     /// Alternative reading of SM_RESTART: output shift counter = "full".
@@ -70,8 +92,12 @@ impl Default for Params {
             hstx_en0_flushes_fifo: false,
             erratum_e5: true,
             flash_extra: 0,
-            dreq_latency: 5,
-            chain_latency: 4,
+            dreq_latency: 4,
+            pio_dreq: 2,
+            chain_latency: 0,
+            erratum_e9: true,
+            bus_priority: None,
+            cache_seed: 1,
             wire_delay: 6_000_000, // 6 ns
             osr_full_on_restart: false,
             boot_clkdiv: 3,
@@ -81,8 +107,13 @@ impl Default for Params {
 
 pub struct Xip {
     tags: Vec<[u32; 2]>,
-    lru: Vec<u8>,
+    rng: u64,
+    /// Each half of the cache (odd / even lines) is one bus port. A miss holds
+    /// it until the line has arrived, for hits by others too.
+    busy: [u64; 2],
     qmi_free: u64,
+    /// Divider in use: a new one takes effect with the next flash transfer.
+    div: u64,
     next_seq: u32,
     cooldown_until: u64,
     pub hits: [u64; 2],
@@ -99,8 +130,16 @@ pub struct Soc {
     code_block: Vec<bool>,
     pub apb: Vec<u32>,
     pub irq_lines: [u64; 2],
+    /// Rising edges the cores have not looked at yet.
+    pub irq_edges: [u64; 2],
     pub irq_dirty: bool,
-    pub excl: [Option<u32>; 2],
+    /// Global exclusive monitor: 16-byte granule and size reserved by each core.
+    excl: [Option<(u32, u8)>; 2],
+    /// Local monitors, cleared by exceptions and CLREX.
+    pub excl_local: [bool; 2],
+    /// The last CPU access failed on the bus.
+    pub bus_err: bool,
+    unmodelled: HashSet<u32>,
     pub sev: bool,
     pub ev: [u64; NEV],
     pub next_ev: u64,
@@ -113,8 +152,13 @@ pub struct Soc {
     pub hstx_hz: u64,
     pll_lock_at: [u64; 2],
     pub xip: Xip,
-    bank_dma: [u64; 10],
-    bank_cpu: [(u64, u8); 10],
+    /// Who uses each port in each cycle, for a window of cycles.
+    slots: Vec<(u64, u8)>,
+    /// Bus priority per master: for memories, and for the peripheral ports.
+    prio: [[bool; 6]; 2],
+    /// Cycles cores have to add for accesses displaced after the fact.
+    pub owed: [u32; 2],
+    apb_free: u64,
     pub contention: [u64; 2],
     pub dma: Dma,
     pub hstx: Hstx,
@@ -123,6 +167,7 @@ pub struct Soc {
     // SIO
     pub sio_out: u32,
     pub sio_oe: u32,
+    spinlocks: u32,
     fifo: [VecDeque<u32>; 2], // fifo[i] is read by core i
     fifo_err: [u32; 2],
     doorbell: [u32; 2],
@@ -131,6 +176,8 @@ pub struct Soc {
     pub core1_start: Option<(u32, u32, u32)>,
     pub core1_reset: bool,
     pub reboot: bool,
+    pub reason: u32,
+    pub usb_hz: u64,
     // GPIO
     mask_sio: u32,
     mask_pio: [u32; 3],
@@ -143,6 +190,7 @@ pub struct Soc {
     /// (cycle, value) history for the 2-stage input synchroniser.
     pin_hist: VecDeque<(u64, u32)>,
     pin_sync: u32,
+    pin_vis: u32,
     gpio_edges: [u32; 6],
     pub contention_pins: u32,
     pub busy_rises: Vec<u64>,
@@ -150,7 +198,13 @@ pub struct Soc {
     /// Edges on pins the GPU drives towards the host (MISO, BUSY, TE), fs.
     pub out_edges: Vec<(u64, u32, bool)>,
     pub log_out: bool,
-    // timer
+    /// When MISO started and stopped being driven (with `log_out`).
+    pub miso_oe: Vec<(u64, bool)>,
+    /// Every change of the pins (fs, levels), for a logic analyser.
+    pub trace: Option<Vec<(u64, u32)>>,
+    // timer: microseconds counted before `tick_fs`, when its tick started
+    tick_us: u64,
+    tick_fs: Option<u64>,
     alarms: [u32; 4],
     armed: u32,
     timer_intr: u32,
@@ -172,6 +226,8 @@ fn ix(a: u32) -> usize {
     blk(a) * 1024 + ((a & 0xfff) >> 2) as usize
 }
 
+/// Highest SCK of the flash on the Pico 2 board (W25Q32).
+const FLASH_MAX_HZ: u64 = 133_000_000;
 const RESETS: u32 = 0x4002_0000;
 const CLOCKS: u32 = 0x4001_0000;
 const IO_BANK0: u32 = 0x4002_8000;
@@ -182,19 +238,25 @@ const QMI: u32 = 0x400d_0000;
 const TIMER0: u32 = 0x400b_0000;
 const HSTX_CTRL: u32 = 0x400c_0000;
 const WATCHDOG: u32 = 0x400d_8000;
+const BUSCTRL: u32 = 0x4006_8000;
+const TICKS: u32 = 0x4010_8000;
 
 impl Soc {
     pub fn new(p: Params) -> Soc {
         let mut s = Soc {
             flash: vec![0xff; 0x20_0000],
             ram: vec![0; RAM_SIZE],
-            ops_flash: vec![EMPTY; 0x4_0000],
+            ops_flash: vec![],
             ops_ram: vec![EMPTY; RAM_SIZE / 2],
             code_block: vec![false; RAM_SIZE >> 6],
             apb: vec![0; 48 * 1024],
             irq_lines: [0; 2],
+            irq_edges: [0; 2],
             irq_dirty: false,
             excl: [None; 2],
+            excl_local: [false; 2],
+            bus_err: false,
+            unmodelled: HashSet::new(),
             sev: false,
             ev: [NEVER; NEV],
             next_ev: NEVER,
@@ -205,9 +267,11 @@ impl Soc {
             sys_hz: 12_000_000,
             hstx_hz: 0,
             pll_lock_at: [NEVER; 2],
-            xip: Xip { tags: vec![[!0; 2]; 1024], lru: vec![0; 1024], qmi_free: 0, next_seq: !0, cooldown_until: 0, hits: [0; 2], misses: [0; 2], stall: [0; 2] },
-            bank_dma: [NEVER; 10],
-            bank_cpu: [(NEVER, 0); 10],
+            xip: Xip { tags: vec![[!0; 2]; 1024], rng: p.cache_seed | 1, busy: [0; 2], qmi_free: 0, div: p.boot_clkdiv as u64, next_seq: !0, cooldown_until: 0, hits: [0; 2], misses: [0; 2], stall: [0; 2] },
+            slots: vec![(NEVER, 0); NPORT * NSLOT],
+            prio: [[false; 6]; 2],
+            owed: [0; 2],
+            apb_free: 0,
             contention: [0; 2],
             dma: Dma::new(),
             hstx: Hstx::new(),
@@ -215,6 +279,7 @@ impl Soc {
             usb: Usb::new(),
             sio_out: 0,
             sio_oe: 0,
+            spinlocks: 0,
             fifo: [VecDeque::new(), VecDeque::new()],
             fifo_err: [0; 2],
             doorbell: [0; 2],
@@ -223,6 +288,8 @@ impl Soc {
             core1_start: None,
             core1_reset: false,
             reboot: false,
+            reason: 0,
+            usb_hz: 0,
             mask_sio: 0,
             mask_pio: [0; 3],
             mask_hstx: 0,
@@ -233,12 +300,17 @@ impl Soc {
             pins: 0,
             pin_hist: VecDeque::new(),
             pin_sync: 0,
+            pin_vis: 0,
             gpio_edges: [0; 6],
             contention_pins: 0,
             busy_rises: vec![],
             te_log: vec![],
             out_edges: vec![],
             log_out: false,
+            miso_oe: vec![],
+            trace: None,
+            tick_us: 0,
+            tick_fs: None,
             alarms: [0; 4],
             armed: 0,
             timer_intr: 0,
@@ -259,6 +331,8 @@ impl Soc {
         s.apb[ix(RESETS)] = 0x1fff_ffff;
         // EBh quad read with command prefix, as left by the RP2350 bootrom.
         s.apb[ix(QMI + 0x0c)] = 1 << 30 | 2 << 28 | 7 << 12 | 2 << 8 | s.p.boot_clkdiv;
+        // prefix 8 bits serial, then all quad: address, 8-bit suffix, 16 dummy bits, data
+        s.apb[ix(QMI + 0x10)] = 4 << 16 | 2 << 14 | 1 << 12 | 2 << 8 | 2 << 6 | 2 << 4 | 2 << 2;
         s.apb[ix(HSTX_CTRL)] = 0x1005_0600;
         s.apb[ix(HSTX_CTRL + 0x24)] = 0x0100_0100;
         for b in [PLL_SYS, PLL_USB] { s.apb[ix(b)] = 1; s.apb[ix(b + 4)] = 0x2d; s.apb[ix(b + 12)] = 0x7_7000; }
@@ -286,8 +360,9 @@ impl Soc {
     pub fn ms(&self, cyc: u64) -> f64 {
         self.fs(cyc) as f64 / FS_PER_MS as f64
     }
+    /// TIMER0, which only counts while its tick generator runs.
     pub fn us_now(&self, cyc: u64) -> u64 {
-        self.fs(cyc) / FS_PER_US
+        self.tick_us + self.tick_fs.map_or(0, |t| self.fs(cyc).saturating_sub(t) / FS_PER_US)
     }
 
     #[inline(always)]
@@ -313,7 +388,7 @@ impl Soc {
     fn update_clocks(&mut self, t: u64) {
         let pll = |s: &Soc, b: u32, i: usize| -> u64 {
             let pwr = s.apb[ix(b + 4)];
-            if pwr & 0x21 != 0 || s.pll_lock_at[i] == NEVER { return 0 }
+            if pwr & 0x29 != 0 || s.pll_lock_at[i] == NEVER { return 0 }
             let refdiv = (s.apb[ix(b)] & 63).max(1) as u64;
             let vco = 12_000_000 / refdiv * (s.apb[ix(b + 8)] & 0xfff) as u64;
             let pr = s.apb[ix(b + 12)];
@@ -335,8 +410,10 @@ impl Soc {
         }
         let hc = r(self, 0x54);
         let mut h = if hc & 0x800 == 0 { 0 } else { match hc >> 5 & 7 { 0 => sys, 1 => ps, 2 => pu, _ => 0 } };
-        let d = r(self, 0x58) >> 16;
-        if d > 1 { h /= d as u64 }
+        h /= (match r(self, 0x58) >> 16 & 3 { 0 => 4, d => d }) as u64;
+        let uc = r(self, 0x60);
+        self.usb_hz = if uc & 0x800 == 0 { 0 } else { (match uc >> 5 & 7 { 0 => pu, 1 => ps, 3 => 12_000_000, _ => 0 }) / (match r(self, 0x64) >> 16 & 15 { 0 => 16, d => d }) as u64 };
+        self.usb.clock_ok = self.usb_hz == 48_000_000;
         if h != self.hstx_hz {
             self.hstx_hz = h;
             let fs = self.fs(t);
@@ -350,6 +427,8 @@ impl Soc {
             self.base_fs = fs;
             self.sys_hz = sys;
             self.sys_period = 1_000_000_000_000_000 / sys;
+            let sck = sys / self.xip.div;
+            if sck > FLASH_MAX_HZ { self.warn(format!("flash clocked at {} MHz, above its {} MHz: clk_sys went up before the new QMI divider was in effect", sck / 1_000_000, FLASH_MAX_HZ / 1_000_000)) }
             let h = self.cyc(self.hstx.next_fs());
             self.sched(E_HSTX, h);
             let h = self.host_q.front().map_or(NEVER, |e| self.cyc(e.0));
@@ -368,78 +447,145 @@ impl Soc {
         if o < 0x40000 { (o >> 2 & 3) as usize } else if o < 0x80000 { 4 + (o >> 2 & 3) as usize } else if o < 0x81000 { 8 } else { 9 }
     }
 
-    /// One wait state when another master used the same SRAM bank this cycle.
-    #[inline(always)]
-    fn bank_wait(&mut self, core: usize, a: u32, t: u64) -> u32 {
-        let b = Self::bank(a);
-        let mut w = 0;
-        if self.bank_dma[b] == t { w += 1 }
-        let c = self.bank_cpu[b];
-        if c.0 == t && c.1 as usize != core { w += 1 }
-        self.bank_cpu[b] = (t + w as u64, core as u8);
-        self.contention[core] += w as u64;
+    /// Reserve `port` for one access of `who` at cycle `t` or as soon after as
+    /// arbitration allows. Returns the wait in cycles.
+    ///
+    /// Accesses are not always seen in time order (a core runs a whole
+    /// instruction at once), so a master with priority may take a slot another
+    /// already has; that one moves back and pays later.
+    pub fn claim(&mut self, port: usize, who: usize, t: u64) -> u32 {
+        let mut c = t;
+        loop {
+            let s = &mut self.slots[port * NSLOT + (c as usize & (NSLOT - 1))];
+            if s.0 != c { *s = (c, who as u8); break }
+            let other = s.1 as usize;
+            let p = &self.prio[(port >= P_FAST) as usize];
+            if p[who] && !p[other] {
+                s.1 = who as u8;
+                let w = 1 + self.claim(port, other, c + 1);
+                if other < 4 { self.owed[other & 1] += w; self.contention[other & 1] += w as u64 } else { self.dma.owed[other - 4] += w as u64 }
+                break;
+            }
+            c += 1;
+        }
+        let w = (c - t) as u32;
+        if who < 4 { self.contention[who & 1] += w as u64 }
         w
     }
 
-    pub fn dma_touch(&mut self, a: u32, t: u64) {
-        if a >> 28 == 2 {
-            self.bank_dma[Self::bank(a)] = t;
-        }
+    /// Decode BUS_PRIORITY. By erratum RP2350-E27 the peripheral ports have the
+    /// signals mixed up.
+    fn set_priority(&mut self) {
+        let v = self.p.bus_priority.unwrap_or(self.apb[ix(BUSCTRL)]);
+        let (c0, c1, dr, dw) = (v & 1 != 0, v >> 4 & 1 != 0, v >> 8 & 1 != 0, v >> 12 & 1 != 0);
+        self.prio = [[c0, c1, c0, c1, dr, dw], [c1, dr, false, false, dw, c0]];
     }
 
-    /// XIP lookup. Returns added stall cycles (0 on a hit).
-    fn xip_access(&mut self, core: usize, a: u32, t: u64, cached: bool) -> u32 {
-        let off = a & 0x3ff_ffff;
-        let line = off >> 3;
+    /// Wait states of an access to memory-mapped flash.
+    fn xip_wait(&mut self, who: usize, a: u32, bytes: u32, t: u64) -> u32 {
+        let core = who & 1;
+        let line = (a & 0x3ff_ffff) >> 3;
+        let half = (line & 1) as usize;
+        let mut s = t.max(self.xip.busy[half]);
+        s += self.claim(P_XIP + half, who, s) as u64;
+        let cached = a & 0x0c00_0000 == 0;
         let set = (line & 1023) as usize;
-        if cached {
-            for w in 0..2 {
-                if self.xip.tags[set][w] == line {
-                    self.xip.lru[set] = w as u8 ^ 1;
-                    self.xip.hits[core] += 1;
-                    return 0;
-                }
-            }
+        if cached && self.xip.tags[set].contains(&line) {
+            self.xip.hits[core] += 1;
+            return (s - t) as u32;
         }
         self.xip.misses[core] += 1;
-        let tm = self.apb[ix(QMI + 0x0c)];
-        let div = match tm & 0xff { 0 => 256, d => d } as u64;
-        let cooldown = (tm >> 30 & 3) as u64 * 64;
-        let mut s = t.max(self.xip.qmi_free);
-        let addr = line * 8;
-        let seq = addr == self.xip.next_seq && s <= self.xip.cooldown_until && addr & 1023 != 0;
-        if seq {
-            s += 16 * div;
-        } else {
-            // deselect, select, 8 SCK command + 6 addr + 2 mode + 4 dummy + 16 data
-            s += (tm >> 12 & 31) as u64 + div / 2 + div / 2 + 36 * div;
-        }
-        let done = s + (tm >> 8 & 7) as u64 / 2 + 4 + self.p.flash_extra as u64;
-        self.xip.qmi_free = s;
-        self.xip.next_seq = addr + 8;
-        self.xip.cooldown_until = s + cooldown;
+        let done = if cached { self.qmi_read(line * 8, 8, s) } else { self.qmi_read(a & 0x3ff_ffff, bytes, s) };
+        self.xip.busy[half] = done + 1;
         if cached {
-            let w = self.xip.lru[set] as usize & 1;
+            // replacement is random, once both ways are in use
+            let w = if let Some(w) = self.xip.tags[set].iter().position(|t| *t == !0) { w } else {
+                self.xip.rng ^= self.xip.rng << 13;
+                self.xip.rng ^= self.xip.rng >> 7;
+                self.xip.rng ^= self.xip.rng << 17;
+                (self.xip.rng >> 32) as usize & 1
+            };
             self.xip.tags[set][w] = line;
-            self.xip.lru[set] = w as u8 ^ 1;
         }
-        let st = (done - t) as u32;
-        self.xip.stall[core] += st as u64;
-        st
+        self.xip.stall[core] += done - t;
+        (done - t) as u32
+    }
+
+    /// One transfer on the flash bus; returns when its data is available.
+    fn qmi_read(&mut self, addr: u32, bytes: u32, t: u64) -> u64 {
+        let tm = self.apb[ix(QMI + 0x0c)];
+        let f = self.apb[ix(QMI + 0x10)];
+        self.xip.div = match tm & 0xff { 0 => 256, d => d } as u64;
+        let div = self.xip.div;
+        let width = |sh: u32| 1u64 << (f >> sh & 3).min(2);
+        let data = bytes as u64 * 8 / width(8);
+        let page = match tm >> 28 & 3 { 0 => 0, 1 => 256, 2 => 1024, _ => 4096 };
+        let cooldown = (tm >> 30 & 3) as u64 * 64;
+        let half = (div + 1) / 2;
+        let mut s = t.max(self.xip.qmi_free);
+        let held = s <= self.xip.cooldown_until;
+        if held && addr == self.xip.next_seq && (page == 0 || addr % page != 0) {
+            s += data * div;
+        } else {
+            // chip select still low from the last transfer: raise it first
+            if held { s += 1 + half + (tm >> 12 & 31) as u64 }
+            let head = (f >> 12 & 1) as u64 * 8 / width(0) + 24 / width(2) + (f >> 14 & 3) as u64 * 4 / width(4) + (f >> 16 & 7) as u64 * 4 / width(6);
+            s += half + (head + data) * div;
+        }
+        self.xip.qmi_free = s;
+        self.xip.next_seq = addr + bytes;
+        self.xip.cooldown_until = if cooldown == 0 { 0 } else { s + cooldown + half };
+        // sampling delay, then the way back through the cache to the bus
+        s + (tm >> 8 & 7) as u64 / 2 + 4 + self.p.flash_extra as u64
     }
 
     pub fn flush_xip(&mut self) {
         for t in self.xip.tags.iter_mut() { *t = [!0; 2] }
     }
 
+    /// Wait states of an instruction fetch.
     #[inline(always)]
-    pub fn fetch_cost(&mut self, core: usize, pc: u32, t: u64) -> u32 {
-        if pc >> 28 == 1 {
-            self.xip_access(core, pc, t, pc & 0x0c00_0000 == 0)
-        } else {
-            // Code in SRAM is fetched over the system bus, which data shares.
-            1 + self.bank_wait(core, pc, t)
+    pub fn fetch_wait(&mut self, core: usize, a: u32, t: u64) -> u32 {
+        match a >> 28 {
+            2 => self.claim(Self::bank(a), M_I0 + core, t),
+            1 => self.xip_wait(M_I0 + core, a, 4, t),
+            _ => 0,
         }
+    }
+
+    pub fn executable(&self, pc: u32) -> bool {
+        match pc >> 28 {
+            1 => ((pc & 0x3ff_ffff) as usize) < self.flash.len(),
+            2 => ((pc - 0x2000_0000) as usize) < RAM_SIZE,
+            _ => false,
+        }
+    }
+
+    pub fn load_exclusive(&mut self, core: usize, a: u32, sz: u8) {
+        self.excl_local[core] = true;
+        self.excl[core] = if a >> 28 == 2 { Some((a & !15, sz)) } else { None };
+    }
+
+    /// (did it succeed, does the store happen)
+    pub fn store_exclusive(&mut self, core: usize, a: u32, sz: u8) -> (bool, bool) {
+        let local = std::mem::take(&mut self.excl_local[core]);
+        if !local { return (false, false) }
+        let g = self.excl[core].take();
+        // Outside SRAM an exclusive store always reports failure but is done.
+        if a >> 28 != 2 { return (false, true) }
+        let ok = g == Some((a & !15, sz));
+        (ok, ok)
+    }
+
+    /// Another master wrote here: reservations of the cores on it are lost.
+    #[inline(always)]
+    fn break_reservation(&mut self, core: usize, a: u32) {
+        if let Some((g, _)) = self.excl[core] { if g == a & !15 { self.excl[core] = None } }
+    }
+
+    /// Say once per register that the simulator has no model behind it.
+    pub fn unmodelled(&mut self, a: u32, how: &str) {
+        if self.unmodelled.insert(a) { self.warn(format!("register {:#010x} {}, but it is not modelled", a, how)) }
     }
 
     #[inline(always)]
@@ -456,16 +602,19 @@ impl Soc {
     #[inline(always)]
     pub fn op_at(&self, pc: u32) -> &Op {
         if pc >> 28 == 1 {
-            &self.ops_flash[((pc & 0x3ff_ffff) >> 1) as usize & 0x3_ffff]
+            self.ops_flash.get(((pc & 0x3ff_ffff) >> 1) as usize).unwrap_or(&EMPTY)
         } else {
             let o = (pc.wrapping_sub(0x2000_0000) >> 1) as usize;
             if o < self.ops_ram.len() { &self.ops_ram[o] } else { &EMPTY }
         }
     }
 
+    /// Make room for decoded instructions of an image of `bytes` in flash.
+    pub fn image_size(&mut self, bytes: usize) { self.ops_flash = vec![EMPTY; bytes / 2 + 2] }
+
     pub fn put_op(&mut self, pc: u32, o: Op) {
         if pc >> 28 == 1 {
-            self.ops_flash[((pc & 0x3ff_ffff) >> 1) as usize & 0x3_ffff] = o;
+            if let Some(x) = self.ops_flash.get_mut(((pc & 0x3ff_ffff) >> 1) as usize) { *x = o }
         } else {
             let i = (pc.wrapping_sub(0x2000_0000) >> 1) as usize;
             if i < self.ops_ram.len() {
@@ -517,42 +666,69 @@ impl Soc {
     pub fn read(&mut self, core: usize, a: u32, sz: u8, t: u64) -> (u32, u32) {
         if a >> 28 == 2 {
             let o = (a - 0x2000_0000) as usize;
-            let w = self.bank_wait(core, a, t);
+            if o < RAM_SIZE {
+            let w = self.claim(Self::bank(a), core, t);
             if o + 4 <= RAM_SIZE {
                 let v = u32::from_le_bytes(self.ram[o..o + 4].try_into().unwrap());
                 return (match sz { SZ_W => v, SZ_B => v & 0xff, SZ_H => v & 0xffff, SZ_SB => v as i8 as i32 as u32, _ => v as i16 as i32 as u32 }, w);
             }
-            if o < RAM_SIZE { return (self.ram[o] as u32, w) }
-            self.warn(format!("core{} read past SRAM {:08x}", core, a));
+            let mut b = [0u8; 4];
+            for k in 0..RAM_SIZE - o { b[k] = self.ram[o + k] }
+            return (Self::ext(u32::from_le_bytes(b), 0, sz), w);
+            }
+            self.bus_err = true;
             return (0, 0);
         }
         self.read_slow(core, a, sz, t)
     }
 
+    /// Wait for the shared port of the fast peripherals, or for the bridge to
+    /// the slow ones, which is busy for the whole access.
+    fn io_wait(&mut self, who: usize, a: u32, write: bool, t: u64) -> u32 {
+        if a >> 28 == 5 { return self.claim(P_FAST, who, t) }
+        let mut s = t.max(self.apb_free);
+        s += self.claim(P_APB, who, s) as u64;
+        let mut n = if write { 3 } else { 2 };
+        // These sit behind a clock domain crossing.
+        match a & !0x7fff {
+            HSTX_CTRL => if self.hstx_hz == 0 {
+                self.bus_err = true;
+                self.warn(format!("access to HSTX_CTRL {:#x} while clk_hstx is stopped: the bus hangs for 65535 cycles and faults", a));
+            } else { n += 3 + (4 * self.sys_hz / self.hstx_hz) as u32 },
+            0x400a_0000 | 0x4010_0000 | 0x4012_0000 | 0x4013_0000 => n += 8,
+            _ => {}
+        }
+        self.apb_free = s + n as u64 + 1;
+        (s - t) as u32 + n
+    }
+
     fn read_slow(&mut self, core: usize, a: u32, sz: u8, t: u64) -> (u32, u32) {
         match a >> 28 {
-            0 => (if a == 0x16 { 0x101 } else { 0 }, 0),
+            0 if a < 0x8000 => (if a == 0x16 { 0x101 } else { 0 }, 0),
             1 => {
-                let w = self.xip_access(core, a, t, a & 0x0c00_0000 == 0);
-                let o = (a & 0x3ff_ffff) as usize;
-                let mut b = [0u8; 4];
-                for i in 0..4 { b[i] = *self.flash.get(o + i).unwrap_or(&0xff) }
-                (Self::ext(u32::from_le_bytes(b), 0, sz), w)
+                let w = self.xip_wait(core, a, 1 << (sz % 3), t);
+                (Self::ext(self.flash32(a), 0, sz), w)
             }
             4 => {
-                self.sync(t);
-                (Self::ext(self.apb_read(a & !3, t), a, sz), 3)
+                let w = self.io_wait(core, a, false, t);
+                self.sync(t + w as u64);
+                (Self::ext(self.apb_read(a & !0x4003, t), a, sz), w)
             }
             5 => {
-                self.sync(t);
-                (Self::ext(self.ahb_read(a & !3, t), a, sz), 1)
+                let w = self.io_wait(core, a, false, t);
+                self.sync(t + w as u64);
+                (Self::ext(self.ahb_read(a & !0x4003, t), a, sz), w)
             }
             0xd => (Self::ext(self.sio_read(core, a & !3, t), a, sz), 0),
-            _ => {
-                self.warn(format!("core{} read of unmapped {:08x}", core, a));
-                (0, 0)
-            }
+            _ => { self.bus_err = true; (0, 0) }
         }
+    }
+
+    fn flash32(&self, a: u32) -> u32 {
+        let o = (a & 0x3ff_ffff) as usize;
+        let mut b = [0u8; 4];
+        for i in 0..4 { b[i] = *self.flash.get(o + i).unwrap_or(&0xff) }
+        u32::from_le_bytes(b)
     }
 
     #[inline(always)]
@@ -560,46 +736,100 @@ impl Soc {
         if a >> 28 == 2 {
             let o = (a - 0x2000_0000) as usize;
             if o + 4 <= RAM_SIZE || o < RAM_SIZE && sz != SZ_W {
-                let w = self.bank_wait(core, a, t);
+                let w = self.claim(Self::bank(a), core, t);
                 self.ram_store(o, sz, v);
-                let other = core ^ 1;
-                if self.excl[other] == Some(a & !7) { self.excl[other] = None }
+                self.break_reservation(core ^ 1, a);
                 return w;
             }
-            self.warn(format!("core{} write past SRAM {:08x}", core, a));
+            self.bus_err = true;
             return 0;
         }
         self.write_slow(core, a, sz, v, t)
     }
 
-    fn write_slow(&mut self, core: usize, a: u32, sz: u8, v: u32, t: u64) -> u32 {
-        // IO registers ignore access width: narrow data is replicated.
-        let v = match sz { SZ_B => (v & 0xff) * 0x0101_0101, SZ_H => (v & 0xffff) * 0x1_0001, _ => v };
-        match a >> 28 {
-            4 => { self.sync(t); self.apb_write(a & !3, v, t); 3 }
-            5 => { self.sync(t); self.ahb_write(a, sz, v, t); 1 }
-            0xd => { self.sio_write(core, a & !3, v, t); 0 }
-            1 => {
-                if a >> 24 == 0x18 || a >> 24 == 0x1b { self.flush_xip(); return 1 }
-                self.warn(format!("core{} write to flash {:08x}", core, a));
-                0
-            }
-            0 if a < 0x8000 => 0, // ROM ignores writes (TinyUSB pokes a NULL EP0 control pointer)
-            _ => { self.warn(format!("core{} write of {:08x} to unmapped {:08x}", core, v, a)); 0 }
+    /// IO registers ignore the access width: narrow data is repeated over the
+    /// word, or zero-extended in place when address bit 14 is set.
+    fn io_lanes(a: u32, sz: u8, v: u32) -> u32 {
+        let pad = a >> 14 & 1 != 0 && a >> 28 != 0xd;
+        match sz {
+            SZ_B if pad => (v & 0xff) << ((a & 3) * 8),
+            SZ_H if pad => (v & 0xffff) << ((a & 2) * 8),
+            SZ_B => (v & 0xff) * 0x0101_0101,
+            SZ_H => (v & 0xffff) * 0x1_0001,
+            _ => v,
         }
     }
 
-    /// DMA reads outside SRAM. Runs inside the event loop, so must not sync().
-    pub fn dma_read_io(&mut self, a: u32, sz: u8, t: u64) -> (u32, u32) {
+    fn write_slow(&mut self, core: usize, a: u32, sz: u8, v: u32, t: u64) -> u32 {
+        let v = Self::io_lanes(a, sz, v);
         match a >> 28 {
-            1 => self.read_slow(0, a, sz, t),
-            4 => (Self::ext(self.apb_read(a & !3, t), a, sz), 3),
-            5 => (Self::ext(self.ahb_read(a & !3, t), a, sz), 0),
-            _ => { self.warn(format!("DMA read of unmapped {:08x}", a)); (0, 0) }
+            4 => { let w = self.io_wait(core, a, true, t); self.sync(t + w as u64); if !self.bus_err { self.apb_write(a & !0x4003, v, t + w as u64) } w }
+            5 => { let w = self.io_wait(core, a, true, t); self.sync(t + w as u64); self.ahb_write(a & !0x4000, sz, v, t + w as u64); w }
+            0xd => { self.sio_write(core, a & !3, v, t); 0 }
+            1 => {
+                if a >> 26 == 6 { self.xip_maintain(a); return 1 }
+                self.warn(format!("core{} write to flash {:08x}", core, a));
+                self.bus_err = true;
+                0
+            }
+            0 if a < 0x8000 => 0, // ROM ignores writes (TinyUSB pokes a NULL EP0 control pointer)
+            _ => { self.bus_err = true; 0 }
         }
     }
-    pub fn dma_write_apb(&mut self, a: u32, v: u32, t: u64) {
-        if a >> 28 == 4 { self.apb_write(a & !3, v, t) } else { self.warn(format!("DMA write to unmapped {:08x}", a)) }
+
+    /// Cache maintenance: the low address bits select the operation.
+    fn xip_maintain(&mut self, a: u32) {
+        let line = (a & 0x3ff_ffff) >> 3;
+        let set = (line & 1023) as usize;
+        match a & 7 {
+            0 => self.xip.tags[set][(a >> 13 & 1) as usize] = !0,
+            2 => for t in self.xip.tags[set].iter_mut() { if *t == line { *t = !0 } },
+            1 | 3 => {} // clean: this flash is never written through the cache
+            _ => self.warn(format!("cache maintenance operation {} is not modelled", a & 7)),
+        }
+    }
+
+    /// DMA read. The caller has already arbitrated for the port.
+    pub fn dma_read(&mut self, a: u32, sz: u8, t: u64) -> u32 {
+        match a >> 28 {
+            2 if ((a - 0x2000_0000) as usize) + 4 <= RAM_SIZE + 3 && ((a - 0x2000_0000) as usize) < RAM_SIZE => {
+                let o = (a - 0x2000_0000) as usize & !((1 << sz) - 1);
+                let mut b = [0u8; 4];
+                b[..1 << sz].copy_from_slice(&self.ram[o..o + (1 << sz)]);
+                u32::from_le_bytes(b)
+            }
+            1 => Self::ext(self.flash32(a), 0, sz),
+            4 => Self::ext(self.apb_read(a & !0x4003, t), a, sz),
+            5 => Self::ext(self.ahb_read(a & !0x4003, t), a, sz),
+            _ => { self.warn(format!("DMA read of unmapped {:08x}", a)); 0 }
+        }
+    }
+
+    pub fn dma_write(&mut self, a: u32, sz: u8, v: u32, t: u64) {
+        match a >> 28 {
+            2 if ((a - 0x2000_0000) as usize) + (1 << sz) <= RAM_SIZE => {
+                self.ram_store((a - 0x2000_0000) as usize & !((1 << sz) - 1), sz, v);
+                self.break_reservation(0, a);
+                self.break_reservation(1, a);
+            }
+            4 => self.apb_write(a & !0x4003, Self::io_lanes(a, sz, v), t),
+            5 => self.ahb_write(a & !0x4000, sz, Self::io_lanes(a, sz, v), t),
+            _ => self.warn(format!("DMA write to unmapped {:08x}", a)),
+        }
+    }
+
+    /// Arbitrate for a DMA access at cycle `t` and return its wait states.
+    pub fn dma_wait(&mut self, who: usize, a: u32, sz: u8, t: u64) -> u32 {
+        match a >> 28 {
+            2 => self.claim(Self::bank(a), who, t),
+            1 => self.xip_wait(who, a, 1 << sz, t),
+            4 | 5 => self.io_wait(who, a, who == M_DMA_W, t),
+            _ => 0,
+        }
+    }
+
+    pub fn divided_by_zero(&mut self, pc: u32) {
+        if self.unmodelled.insert(pc) { self.warn(format!("division by zero in {}", self.sym(pc))) }
     }
 
     pub fn warn(&mut self, s: String) {
@@ -618,7 +848,9 @@ impl Soc {
 
     // ---------------------------------------------------------------- APB
 
-    fn apb_read(&mut self, a: u32, t: u64) -> u32 {
+    fn apb_read(&mut self, a: u32, t: u64) -> u32 { self.apb_value(a, t) }
+    fn apb_peek(&self, a: u32) -> u32 { self.apb_value(a, self.now) }
+    fn apb_value(&self, a: u32, t: u64) -> u32 {
         let base = a & !0x7fff;
         let off = a & 0xfff;
         match base {
@@ -652,13 +884,14 @@ impl Soc {
                 0x2c => self.apb[ix(a & !0x3000)] | 1 << 16,
                 _ => self.apb[ix(a & !0x3000)],
             },
-            0x4010_8000 => self.apb[ix(a & !0x3000)] | if off % 12 == 0 { 2 } else { 0 },
+            TICKS => { let v = self.apb[ix(a & !0x3000)]; if off % 12 == 0 { v & 1 | (v & 1) << 1 } else { v } }
             0x400e_0000 if off >= 0x808 => 1, // BOOTLOCKs: claim always succeeds
             WATCHDOG => match off {
-                8 => 0,
+                8 => self.reason,
                 _ => self.apb[ix(a & !0x3000)],
             },
             0x4000_0000 if off == 0 => 0x2000_4927,
+            BUSCTRL if off == 4 => 1,
             _ => self.apb[ix(a & !0x3000)],
         }
     }
@@ -694,14 +927,22 @@ impl Soc {
                         self.update_clocks(t);
                     }
                 }
-                if newly >> 28 & 1 != 0 { self.usb.reset() }
-                for k in 0..3 { if newly >> (11 + k) & 1 != 0 { self.pio[k] = Pio::new(k) } }
-                if newly >> 2 & 1 != 0 { self.dma = Dma::new() }
+                if newly >> 28 & 1 != 0 { self.usb.reset(); self.usb_irq() }
+                for k in 0..3 { if newly >> (11 + k) & 1 != 0 { self.pio[k] = Pio::new(k); self.pio_irq(k) } }
+                if newly >> 2 & 1 != 0 { self.dma = Dma::new(); self.dma_irq() }
+                self.update_pins(t);
                 return;
             }
             0x4001_8000 if off == 4 => {
                 self.apb[i] = n;
                 if n >> 24 & 1 != 0 { self.core1_reset = true; self.boot1_step = 0; }
+                else if raw >> 24 & 1 != 0 {
+                    // Released: the bootrom empties core 1's mailbox and says so.
+                    self.fifo[1].clear();
+                    self.fifo[0].push_back(0);
+                    self.sev = true;
+                    self.fifo_irq();
+                }
                 return;
             }
             PLL_SYS | PLL_USB => {
@@ -712,8 +953,11 @@ impl Soc {
                 else if self.pll_lock_at[k] == NEVER {
                     let refdiv = (self.apb[ix(base)] & 63).max(1) as u64;
                     let vco = 12_000_000 / refdiv * (self.apb[ix(base + 8)] & 0xfff) as u64;
-                    if vco == 0 {
+                    let fb = self.apb[ix(base + 8)] & 0xfff;
+                    if fb == 0 {
                         // feedback divider not programmed yet
+                    } else if !(16..=320).contains(&fb) {
+                        self.warn(format!("PLL{} feedback divider {} outside 16-320", k, fb));
                     } else if (750_000_000..=1_600_000_000).contains(&vco) {
                         self.pll_lock_at[k] = self.fs(t) + 60 * FS_PER_US;
                     } else {
@@ -724,6 +968,19 @@ impl Soc {
                 return;
             }
             CLOCKS => { self.apb[i] = n; self.update_clocks(t); return }
+            BUSCTRL if off == 0 => { self.apb[i] = n; self.set_priority(); return }
+            TICKS => {
+                self.apb[i] = n;
+                if off == 0x18 {
+                    let us = self.us_now(t);
+                    if n & 1 != 0 && self.tick_fs.is_none() {
+                        self.tick_fs = Some(self.fs(t));
+                        if self.apb[ix(TICKS + 0x1c)] != 12 { self.warn(format!("TIMER0 tick is {} cycles of a 12 MHz clock, not 1 us", self.apb[ix(TICKS + 0x1c)])) }
+                    } else if n & 1 == 0 { self.tick_us = us; self.tick_fs = None }
+                    self.arm_timer(t);
+                }
+                return;
+            }
             IO_BANK0 => { self.io_write(off, n, v, alias, t); return }
             PADS => { self.apb[i] = n; self.update_masks(t); return }
             TIMER0 => {
@@ -745,6 +1002,7 @@ impl Soc {
                 self.apb[i] = n;
                 let fs = self.fs(t);
                 self.hstx.reg_write(off, n, fs, self.p.hstx_en0_flushes_fifo);
+                for n in std::mem::take(&mut self.hstx.notes) { self.warn(n.into()) }
                 let at = self.cyc(self.hstx.next_fs());
                 self.sched(E_HSTX, at);
                 self.poke(E_DMA, t + 1);
@@ -754,7 +1012,7 @@ impl Soc {
                 match off {
                     0 => {
                         self.apb[i] = n & 0x7fff_ffff;
-                        if n >> 31 != 0 { self.reboot = true }
+                        if n >> 31 != 0 { self.reboot = true; self.reason = 2 }
                         self.watchdog_at = if n >> 30 & 1 != 0 { self.fs(t) + self.apb[ix(WATCHDOG + 4)] as u64 * FS_PER_US } else { NEVER };
                     }
                     4 => {
@@ -767,6 +1025,8 @@ impl Soc {
                 self.sched(E_MISC, w);
                 return;
             }
+            // Peripherals nothing stands behind: they only store what is written.
+            0x4007_0000..=0x400a_ffff | 0x400b_8000 | 0x400f_8000 | 0x4012_0000 => self.unmodelled(a, "written"),
             _ => {}
         }
         self.apb[i] = n;
@@ -819,13 +1079,14 @@ impl Soc {
                 let raw = if alias == 0 { 0 } else { self.pio[k].peek(off) };
                 let n = match alias { 0 => v, 1 => raw ^ v, 2 => raw | v, _ => raw & !v };
                 self.pio[k].osr_full_on_restart = self.p.osr_full_on_restart;
+                self.pio[k].dreq_lat = self.p.pio_dreq;
                 self.pio[k].write(off, n);
                 self.poke(E_PIO, t + 1);
                 self.poke(E_DMA, t + 1);
                 self.pio_irq(k);
                 self.update_pins(t);
             }
-            0x506 => if off == 4 { self.hstx_push(v, t) } else { self.hstx.wof = false },
+            0x506 => if off == 4 { self.hstx_push(v, t) } else if v >> 10 & 1 != 0 { self.hstx.wof = false },
             _ => {}
         }
     }
@@ -833,6 +1094,7 @@ impl Soc {
     pub fn hstx_push(&mut self, v: u32, t: u64) {
         let fs = self.fs(t);
         self.hstx.push(v, fs);
+        if !self.hstx.notes.is_empty() { for n in std::mem::take(&mut self.hstx.notes) { self.warn(n.into()) } }
         let at = self.cyc(self.hstx.next_fs());
         self.poke(E_HSTX, at.max(t));
     }
@@ -846,6 +1108,7 @@ impl Soc {
         let b = 1u64 << irq;
         let n = if on { self.irq_lines[c] | b } else { self.irq_lines[c] & !b };
         if n != self.irq_lines[c] {
+            self.irq_edges[c] |= n & !self.irq_lines[c];
             self.irq_lines[c] = n;
             self.irq_dirty = true;
         }
@@ -874,11 +1137,12 @@ impl Soc {
     fn arm_timer(&mut self, t: u64) {
         let now = self.us_now(t);
         let mut best = NEVER;
+        let Some(start) = self.tick_fs else { return self.sched(E_TIMER, NEVER) };
         for i in 0..4 {
             if self.armed >> i & 1 != 0 {
                 let d = self.alarms[i].wrapping_sub(now as u32) as u64;
                 let d = if d == 0 { 1 << 32 } else { d };
-                best = best.min((now + d) * FS_PER_US);
+                best = best.min(start + (now + d - self.tick_us) * FS_PER_US);
             }
         }
         let b = self.cyc(best);
@@ -893,8 +1157,10 @@ impl Soc {
             let b = 1u32 << g;
             let pad = self.apb[ix(PADS) + 1 + g];
             let iso = pad >> 8 & 1 != 0;
+            // OD (bit 7) switches the driver off whatever the function says
+            let od = pad >> 7 & 1 != 0;
             if !iso {
-                match self.apb[ix(IO_BANK0) + g * 2 + 1] & 31 {
+                match if od { 31 } else { self.apb[ix(IO_BANK0) + g * 2 + 1] & 31 } {
                     5 => sio |= b,
                     6 => pio[0] |= b,
                     7 => pio[1] |= b,
@@ -941,17 +1207,27 @@ impl Soc {
             self.warn(format!("bus contention: GPU and host both drive pins {:#x}", clash));
         }
         let undriven = !(drv | self.ext_mask);
-        let v = val | self.ext_val & self.ext_mask & !drv | self.pull_up & undriven;
+        if self.log_out {
+            let on = drv >> PIN_MISO & 1 != 0;
+            if self.miso_oe.last().map_or(false, |x| x.1) != on { let f = self.fs(t); self.miso_oe.push((f, on)) }
+        }
+        // A floating input keeps its level if it was HIGH (RP2350-E9), and is
+        // taken as LOW otherwise.
+        let float = if self.p.erratum_e9 { self.pins & self.mask_in } else { 0 };
+        let v = val | self.ext_val & self.ext_mask & !drv | (self.pull_up | float) & undriven;
+        if v & self.mask_in != self.pin_vis {
+            self.pin_vis = v & self.mask_in;
+            self.pin_hist.push_back((t + 2, self.pin_vis));
+            self.poke(E_PIO, t + 2);
+        }
         if v != self.pins {
             let ch = v ^ self.pins;
             self.pins = v;
-            let vis = v & self.mask_in;
+            if self.trace.is_some() { let f = self.fs(t); self.trace.as_mut().unwrap().push((f, v)) }
             if self.log_out {
                 let f = self.fs(t);
                 for p in [PIN_MISO, PIN_BUSY, PIN_TE] { if ch >> p & 1 != 0 { self.out_edges.push((f, p, v >> p & 1 != 0)) } }
             }
-            self.pin_hist.push_back((t + 2, vis));
-            self.poke(E_PIO, t + 2);
             if ch >> PIN_BUSY & 1 != 0 && v >> PIN_BUSY & 1 != 0 { let f = self.fs(t); self.busy_rises.push(f); if self.busy_rises.len() > 4096 { self.busy_rises.drain(..2048); } }
             if ch >> PIN_TE & 1 != 0 { let f = self.fs(t); self.te_log.push((f, v >> PIN_TE & 1 != 0)) }
             // edge interrupts
@@ -1010,6 +1286,17 @@ impl Soc {
         self.gpio_irq();
     }
 
+    /// Registers of the blocks this firmware uses, read without side effects.
+    pub fn peek_registers(&self) -> Vec<(u32, u32)> {
+        let mut v = vec![];
+        for (base, n) in [(CLOCKS, 0x68), (RESETS, 0x0c), (IO_BANK0, 0x100), (PADS, 0x84), (PLL_SYS, 0x10), (PLL_USB, 0x10), (TIMER0, 0x4c), (HSTX_CTRL, 0x2c), (QMI, 0x20), (WATCHDOG, 0x2c)] {
+            v.extend((0..n).step_by(4).map(|o| (base + o, self.apb_peek(base + o))));
+        }
+        v.extend((0..0x440).step_by(4).map(|o| (0x5000_0000 + o, self.dma.peek(o))));
+        for k in 0..3 { v.extend((0..0x188).step_by(4).filter(|o| !(0x10..0x30).contains(o)).map(|o| (0x5020_0000 + k * 0x10_0000 + o, self.pio[k as usize].peek(o)))) }
+        v
+    }
+
     /// (drive mA, fast slew) configured for a pad.
     pub fn pad_drive(&self, g: usize) -> (u32, bool) {
         let p = self.apb[ix(PADS) + 1 + g];
@@ -1030,7 +1317,11 @@ impl Soc {
     pub fn gpioc(&mut self, op: u8, crm: u32, a: u32, b: Option<u32>, t: u64) {
         let reg = if crm & 4 != 0 { &mut self.sio_oe } else { &mut self.sio_out };
         let hi = crm & 1 != 0;
-        if op < 4 {
+        if op >= 8 {
+            // Rt is written to the whole register selected by Rt2; 0 is this bank
+            if b != Some(0) { return }
+            match op { 8 => *reg = a, 9 => *reg ^= a, 10 => *reg |= a, _ => *reg &= !a }
+        } else if op < 4 {
             if hi { return }
             match op { 0 => *reg = a, 1 => *reg ^= a, 2 => *reg |= a, _ => *reg &= !a }
         } else {
@@ -1062,12 +1353,19 @@ impl Soc {
                 self.fifo_irq();
                 v.unwrap_or(0)
             }
-            0x188 => self.doorbell[core],
-            0x180 => self.doorbell[core ^ 1],
+            0x188 | 0x18c => self.doorbell[core],
+            0x180 | 0x184 => self.doorbell[core ^ 1],
             0x1b0 => self.us_now(t) as u32,
             0x1b4 => (self.us_now(t) >> 32) as u32,
-            0x100..=0x17f => 1,
-            _ => 0,
+            0x05c => self.spinlocks,
+            o @ 0x100..=0x17f => {
+                let b = 1 << ((o - 0x100) / 4);
+                let free = self.spinlocks & b == 0;
+                self.spinlocks |= b;
+                if free { b } else { 0 }
+            }
+            0x008 | 0x00c | 0x014..=0x02c | 0x034..=0x04c => 0,
+            _ => { self.unmodelled(a, "read"); 0 }
         }
     }
 
@@ -1079,6 +1377,8 @@ impl Soc {
     }
 
     fn sio_write(&mut self, core: usize, a: u32, v: u32, t: u64) {
+        // RP2350-E2: writes at 0x180-0x1fc also release the spinlock 0x80 below
+        if (0x100..0x200).contains(&(a & 0xfff)) { self.spinlocks &= !(1 << ((a & 0x7f) / 4)) }
         match a & 0xfff {
             0x010 => self.sio_out = v,
             0x018 => self.sio_out |= v,
@@ -1097,8 +1397,11 @@ impl Soc {
                 return;
             }
             0x180 => { self.doorbell[core ^ 1] |= v; let on = self.doorbell[core ^ 1] != 0; self.set_line_core(core ^ 1, 26, on); return }
+            0x184 => { self.doorbell[core ^ 1] &= !v; let on = self.doorbell[core ^ 1] != 0; self.set_line_core(core ^ 1, 26, on); return }
+            0x188 => { self.doorbell[core] |= v; let on = self.doorbell[core] != 0; self.set_line_core(core, 26, on); return }
             0x18c => { self.doorbell[core] &= !v; let on = self.doorbell[core] != 0; self.set_line_core(core, 26, on); return }
-            _ => return,
+            0x100..=0x17f | 0x014 | 0x01c | 0x024 | 0x02c | 0x034 | 0x03c | 0x044 | 0x04c => return,
+            _ => { self.unmodelled(a, "written"); return }
         }
         self.update_pins(t);
     }
@@ -1160,7 +1463,9 @@ impl Soc {
     // ---------------------------------------------------------------- events
 
     pub fn push_host(&mut self, fs: u64, e: HostEv) {
-        self.host_q.push_back((fs, e));
+        // keep time order; a MISO sample may be due before edges already queued
+        let i = self.host_q.iter().rposition(|x| x.0 <= fs).map_or(0, |i| i + 1);
+        self.host_q.insert(i, (fs, e));
         let f = self.host_q.front().unwrap().0;
         let c = self.cyc(f);
         self.sched(E_HOST, c);
@@ -1190,18 +1495,19 @@ impl Soc {
         if self.ev[E_PIO] <= t {
             self.sched(E_PIO, NEVER);
             let pins = self.synced_pins(t);
-            let mut again = false;
+            let mut again = u32::MAX;
             let mut moved = false;
             for k in 0..3 {
                 if self.pio[k].idle() { continue }
-                let (a, irq, out, fifo) = self.pio[k].step(pins);
-                again |= a;
+                let (a, irq, out, fifo) = self.pio[k].step(pins, t);
+                if !self.pio[k].notes.is_empty() { for n in std::mem::take(&mut self.pio[k].notes) { self.warn(n.into()) } }
+                if a != 0 { again = again.min(a) }
                 moved |= fifo;
                 if irq { self.pio_irq(k) }
                 if out { self.update_pins(t) }
             }
-            if moved { self.poke(E_DMA, t + 1) }
-            if again { self.poke(E_PIO, t + 1) }
+            if moved { self.poke(E_DMA, t + self.p.pio_dreq) }
+            if again != u32::MAX { self.poke(E_PIO, t + again as u64) }
             if let Some(&(c, _)) = self.pin_hist.front() { self.poke(E_PIO, c) }
         }
         if self.ev[E_HSTX] <= t {
@@ -1215,8 +1521,9 @@ impl Soc {
             }
         }
         if self.ev[E_DMA] <= t {
+            self.sched(E_DMA, NEVER);
             let nx = crate::dma::step(self, t);
-            self.sched(E_DMA, nx);
+            self.poke(E_DMA, nx);
         }
         if self.ev[E_TIMER] <= t {
             let now = self.us_now(t) as u32;
@@ -1238,7 +1545,7 @@ impl Soc {
         }
         if self.ev[E_MISC] <= t {
             self.sched(E_MISC, NEVER);
-            if self.fs(t) >= self.watchdog_at { self.reboot = true; self.warn("watchdog reboot".into()) }
+            if self.fs(t) >= self.watchdog_at { self.reboot = true; self.reason = 1; self.warn("watchdog reboot".into()) }
         }
     }
 }

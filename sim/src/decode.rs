@@ -165,9 +165,31 @@ pub struct Op {
     pub x: u8,
     pub imm: u32,
     pub imm2: u32,
+    // Timing, from the measurements in the RP2350 datasheet, 3.7.4.9.
+    /// Core registers this instruction needs in its first cycle.
+    pub src: u16,
+    /// Core registers whose new value is one cycle late.
+    pub late: u16,
+    /// Cycles the FPU is occupied; 0 = not an FPU instruction.
+    pub focc: u8,
+    /// Cycles besides memory accesses and branches.
+    pub base: u8,
+    pub fl: u16,
 }
 
-pub const EMPTY: Op = Op { k: K::None, rd: 0, rn: 0, rm: 0, ra: 0, sf: 0, len: 2, x: 0, imm: 0, imm2: 0 };
+pub const EMPTY: Op = Op { k: K::None, rd: 0, rn: 0, rm: 0, ra: 0, sf: 0, len: 2, x: 0, imm: 0, imm2: 0, src: 0, late: 0, focc: 0, base: 0, fl: 0 };
+
+// timing flags
+/// B, B<cond> or BX LR: can be dual-issued with the instruction before it.
+pub const FL_FOLD: u16 = 1;
+pub const FL_COND: u16 = 2;
+pub const FL_SETS: u16 = 4;
+pub const FL_STACK: u16 = 8; // PUSH or POP
+/// NOP or IT directly followed by a 16-bit instruction: takes no time.
+pub const FL_FREE: u16 = 16;
+pub const FL_NOP: u16 = 32;
+/// Multiply-accumulate on the FPU.
+pub const FL_FMAC: u16 = 64;
 
 // memory size codes
 pub const SZ_B: u8 = 0;
@@ -201,11 +223,108 @@ pub fn is32(h: u16) -> bool {
     (h >> 11) >= 0b11101
 }
 
+/// `h2` is the halfword after `h1`, whether or not it belongs to the instruction.
 pub fn decode(h1: u16, h2: u16, pc: u32) -> Op {
-    if is32(h1) {
-        dec32(h1 as u32, h2 as u32, pc)
-    } else {
-        dec16(h1 as u32, pc)
+    let mut o = if is32(h1) { dec32(h1 as u32, h2 as u32, pc) } else { dec16(h1 as u32, pc) };
+    timing(&mut o, !is32(h1) && !is32(h2));
+    o
+}
+
+/// FP registers an FPU instruction reads, and those whose new value is late.
+/// The accumulator of a multiply-accumulate is its destination.
+pub fn fp_regs(o: &Op) -> (u32, u32) {
+    let f = |r: u8| 1u32 << (r & 31);
+    let list = |from: u8, n: u32| (((1u64 << n) - 1) as u32) << (from & 31);
+    match o.k {
+        K::VLdr => (0, list(o.rd, 1 + o.x as u32)),
+        K::VStr => (list(o.rd, 1 + o.x as u32), 0),
+        K::VLdm => (0, if o.imm > 0 { f(o.rd + o.imm as u8 - 1) } else { 0 }),
+        K::VStm => (list(o.rd, o.imm.min(32)), 0),
+        K::VMov2SR => (f(o.rm) | f(o.rm + 1), 0),
+        K::VMov | K::VMovSR => (f(o.rm), 0),
+        K::VAbs | K::VNeg | K::VRint | K::VCvtFromInt | K::VCvtToInt | K::VSqrt => (f(o.rm), f(o.rd)),
+        K::VCvtFix => (f(o.rd), f(o.rd)),
+        K::VCmp => (f(o.rd) | f(o.rm), 0),
+        K::VCmpZ => (f(o.rd), 0),
+        K::VMovRS | K::VMov2RS | K::VMsr | K::VMrs | K::VMovI => (0, 0),
+        _ => (f(o.rn) | f(o.rm), f(o.rd)),
+    }
+}
+
+/// Work out the operands and latencies that decide how long `o` takes.
+fn timing(o: &mut Op, next16: bool) {
+    let g = |r: u8| if r < 15 { 1u16 << r } else { 0 };
+    let (rd, rn, rm, ra) = (g(o.rd), g(o.rn), g(o.rm), g(o.ra));
+    o.base = 1;
+    // A shifted operand other than LSL #0-#3, or a rotated immediate.
+    let complex = match o.k {
+        K::AluRS => !(o.ra == 0 && o.imm <= 3),
+        K::AluI | K::AddI | K::SubI | K::CmpI => o.imm2 != 0,
+        _ => false,
+    };
+    match o.k {
+        K::AluI | K::AddI | K::SubI => { o.src = rn; if complex { o.late = rd } }
+        K::AluR | K::AddR | K::SubR => o.src = rn | rm,
+        K::AluRS => { o.src = rn | rm; if complex { o.late = rd } }
+        K::MovR | K::ShI | K::Clz | K::Rbit | K::Rev | K::Rev16 | K::Revsh => o.src = rm,
+        K::CmpI | K::Ubfx | K::Sbfx | K::Ssat | K::Usat | K::Cbz | K::Cbnz | K::Msr => o.src = rn,
+        K::CmpR | K::ShR | K::SimdAdd8 | K::Tbb | K::Tbh => o.src = rn | rm,
+        K::Sel => { o.src = rn | rm; o.late = rd }
+        K::MovT | K::Bfc => o.src = rd,
+        K::Bfi => o.src = rn | rd,
+        K::Ext => o.src = rm | ra,
+        K::LdI | K::LdWb => { o.src = rn; o.late = rd }
+        K::LdR => { o.src = rn | rm; o.late = rd }
+        K::LdLit => o.late = rd,
+        K::LdD => { o.src = rn; o.late = ra }
+        K::LdEx => { o.src = rn; o.late = rd }
+        K::StI | K::StWb | K::StD | K::StEx | K::Stm => o.src = rn,
+        K::StR => o.src = rn | rm,
+        K::Ldm => { o.src = rn; if o.imm != 0 && o.imm >> 15 == 0 { o.late = 1 << (31 - o.imm.leading_zeros()) } }
+        K::Bx | K::Blx => o.src = rm,
+        // The accumulator is needed a cycle later than the factors, so it
+        // never waits.
+        K::Mul | K::Mla | K::Mls | K::SmulXY | K::SmulWY | K::Smmul => { o.src = rn | rm; o.late = rd }
+        K::Smull | K::Umull | K::Smlal | K::Umlal | K::Umaal => { o.src = rn | rm; o.late = rd | ra }
+        K::Udiv | K::Sdiv => { o.src = rn | rm; o.late = rd }
+        K::Gpioc => o.src = rd | if o.sf == 1 { rn } else { 0 },
+        K::CopNop => if o.x == 1 { o.late = rd } else { o.src = rd },
+        // FPU; its registers: see `fp_regs`
+        K::VLdr | K::VStr | K::VLdm | K::VStm => { o.src = rn; o.focc = 1 }
+        K::VMovRS | K::VMsr => { o.src = rd; o.focc = 1 }
+        K::VMovSR => { o.late = rd; o.focc = 1 }
+        K::VMov2RS => { o.src = rd | rn; o.focc = 2 }
+        K::VMov2SR => { o.focc = 2; o.base = 2 }
+        K::VMrs => { o.focc = 1; if o.rd != 15 { o.late = rd } }
+        K::VMovI | K::VMov | K::VAbs | K::VNeg | K::VRint | K::VCvtFromInt | K::VCvtToInt | K::VCvtFix | K::VAdd | K::VSub | K::VMul | K::VNmul
+            | K::VMaxNm | K::VMinNm | K::VSel | K::VCmp | K::VCmpZ => o.focc = 1,
+        K::VSqrt | K::VDiv => o.focc = 14,
+        K::VMla | K::VMls | K::VNmla | K::VNmls | K::VFma | K::VFms | K::VFnma | K::VFnms => { o.focc = 3; o.fl |= FL_FMAC }
+        K::Dmb => o.base = 3,
+        K::Isb => o.base = 4,
+        K::Mrs => o.base = 2,
+        _ => {}
+    }
+    if o.k == K::Msr { o.base = 2 }
+    // Counted per access or by the branch rules instead.
+    if matches!(o.k, K::LdI | K::LdWb | K::LdR | K::LdLit | K::LdD | K::LdEx | K::StI | K::StWb | K::StR | K::StD | K::StEx | K::Ldm | K::Stm
+        | K::VLdr | K::VStr | K::VLdm | K::VStm | K::B | K::Bcc | K::Bl | K::Bx | K::Blx | K::Cbz | K::Cbnz | K::Tbb | K::Tbh)
+        || matches!(o.k, K::MovR | K::AddR) && o.rd == 15 { o.base = 0 }
+    let sets = matches!(o.k, K::AluI | K::AluR | K::AluRS | K::MovI | K::MovR | K::AddI | K::SubI | K::AddR | K::SubR | K::ShI | K::ShR | K::Mul) && o.sf != 0
+        || matches!(o.k, K::CmpI | K::CmpR);
+    if sets {
+        o.fl |= FL_SETS;
+        // With flags the extra cycle is always taken, so nothing is late.
+        if complex { o.base = 2; o.late = 0 }
+    }
+    match o.k {
+        K::B => o.fl |= FL_FOLD,
+        K::Bcc => o.fl |= FL_FOLD | FL_COND,
+        K::Bx if o.rm == 14 => o.fl |= FL_FOLD,
+        K::Ldm | K::Stm if o.rn == 13 => o.fl |= FL_STACK,
+        K::Nop if o.len == 2 => o.fl |= FL_NOP | if next16 { FL_FREE } else { 0 },
+        K::It if next16 => o.fl |= FL_FREE,
+        _ => {}
     }
 }
 
@@ -550,6 +669,7 @@ fn dec32(a: u32, b: u32, pc: u32) -> Op {
                     4 => { o.k = K::MovI; o.imm = (a & 15) << 12 | i12; }
                     12 => { o.k = K::MovT; o.imm = (a & 15) << 12 | i12; }
                     c @ (16 | 18 | 24 | 26) => {
+                        if c & 2 != 0 && imm3_2 == 0 { return o; } // SSAT16 / USAT16
                         o.k = if c < 20 { K::Ssat } else { K::Usat };
                         o.x = if c & 2 != 0 { 2 } else { 0 };
                         o.imm = imm3_2;
@@ -590,7 +710,7 @@ fn dec32(a: u32, b: u32, pc: u32) -> Op {
                 return o;
             }
             match (a >> 4) & 0x7f {
-                0x38 | 0x39 => { o.k = K::Msr; o.rn = rn; o.imm = b & 0xff; }
+                0x38 | 0x39 => { o.k = K::Msr; o.rn = rn; o.imm = b & 0xff; o.imm2 = b >> 10 & 3; }
                 0x3e | 0x3f => { o.k = K::Mrs; o.rd = rd; o.imm = b & 0xff; }
                 0x3a => {
                     o.k = match b & 0xff { 2 => K::Wfe, 3 => K::Wfi, 4 => K::Sev, _ => K::Nop };
@@ -645,6 +765,7 @@ fn dec32(a: u32, b: u32, pc: u32) -> Op {
                 o.imm = off;
                 if w == 0 {
                     o.k = if l { K::LdI } else { K::StI };
+                    if p == 1 && u == 1 { o.k = K::Undef } // LDRT / STRT
                 } else {
                     o.k = if l { K::LdWb } else { K::StWb };
                     o.sf = p as u8;

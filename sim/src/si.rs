@@ -26,6 +26,14 @@ impl Rng {
     }
 }
 
+/// Output resistance of an RP2350 pin (driving HIGH, driving LOW) for a drive
+/// setting in mA: the slope of the measured curves in the datasheet, figure 154,
+/// for a typical part. The guaranteed limits (table 1683) are 2.5 to 4 times
+/// higher, which `spread` covers.
+pub fn pin_ohms(ma: u32) -> (f64, f64) {
+    match ma { 12 => (22.0, 15.5), 8 => (27.0, 18.5), 4 => (45.0, 30.0), _ => (66.0, 45.0) }
+}
+
 /// Lossless line; `a`/`b` hold the wave travelling towards each end.
 struct Line { z: f64, to_a: VecDeque<f64>, to_b: VecDeque<f64> }
 impl Line {
@@ -49,7 +57,7 @@ impl Line {
 #[derive(Clone, Debug)]
 pub struct TmdsCfg {
     pub bit_ps: f64,
-    pub rout: f64,      // GPIO output resistance
+    pub rout: (f64, f64), // GPIO output resistance, HIGH and LOW
     pub tr_ps: f64,     // unloaded 10-90 % edge at the pad
     pub c_pad: f64,     // pF
     pub r_series: f64,
@@ -69,7 +77,7 @@ pub struct TmdsCfg {
 impl TmdsCfg {
     pub fn new(mbps: f64) -> TmdsCfg {
         TmdsCfg {
-            bit_ps: 1e6 / mbps, rout: 35.0, tr_ps: 900.0, c_pad: 5.0, r_series: 220.0, l_stub_cm: 2.0, l_wire_cm: 3.0, z_wire: 100.0,
+            bit_ps: 1e6 / mbps, rout: pin_ohms(12), tr_ps: 900.0, c_pad: 5.0, r_series: 220.0, l_stub_cm: 2.0, l_wire_cm: 3.0, z_wire: 100.0,
             cable_m: 1.5, r_term: 50.0, c_sink: 3.0, skew_ps: 0.0, coupling: 0.15, rj_ps: 25.0, dcd: 0.01, noise_mv: 5.0,
         }
     }
@@ -79,7 +87,8 @@ impl TmdsCfg {
 pub struct Eye {
     pub height_mv: f64,  // worst inner opening at the best sampling phase
     pub width_ui: f64,   // opening at the receiver threshold, extrapolated to 1e-9
-    pub swing_mv: f64,   // single-ended swing at the sink
+    pub swing_mv: f64,   // single-ended swing at the sink, settled levels
+    pub edge_ps: f64,    // 20-80 % rise time at the sink
     pub errors: usize,
     pub bits: usize,
     pub phase: f64,
@@ -111,7 +120,8 @@ fn tmds_wire(c: &TmdsCfg, bits: &[bool], edge: &[f64], dt: f64, delay: f64) -> V
         let target = if i == 0 { VDD } else if bits[i - 1] { VDD } else { 0.0 };
         src += (target - src).clamp(-ramp, ramp);
         // pad node: driver, pad C, stub
-        let (gd, gc, gs) = (1.0 / c.rout, g(c.c_pad), 1.0 / stub.z);
+        let ohms = c.rout.1 + (c.rout.0 - c.rout.1) * src / VDD;
+        let (gd, gc, gs) = (1.0 / ohms, g(c.c_pad), 1.0 / stub.z);
         va = (src * gd + va * gc + stub.ea() * gs) / (gd + gc + gs);
         // series resistor between stub end (b) and wire start (c)
         let (eb, ec, zb, zc) = (stub.eb(), wire.ea(), stub.z, wire.z);
@@ -135,8 +145,35 @@ fn tmds_wire(c: &TmdsCfg, bits: &[bool], edge: &[f64], dt: f64, delay: f64) -> V
     out
 }
 
+/// How often the differential voltage passed through each cell of an eye
+/// diagram: `W` columns over two bits, `H` rows from +`TOP_MV` down to -`TOP_MV`.
+#[derive(Clone)]
+pub struct Density { pub n: Vec<u32> }
+impl Density {
+    pub const W: usize = 240;
+    pub const H: usize = 160;
+    pub const TOP_MV: f64 = 800.0;
+    fn add(&mut self, ui: f64, mv: f64) {
+        let y = (1.0 - mv / Self::TOP_MV) * 0.5 * Self::H as f64;
+        if y < 0.0 || y >= Self::H as f64 { return }
+        let x = (ui.rem_euclid(2.0) * 0.5 * Self::W as f64) as usize;
+        self.n[y as usize * Self::W + x.min(Self::W - 1)] += 1;
+    }
+}
+
 /// Simulate the four pairs side by side (clock, D0, D1, D2) and measure each eye.
 pub fn tmds_eyes(c: &TmdsCfg, lanes: &[Vec<bool>; 4], seed: u64) -> [Eye; 4] {
+    eyes(c, lanes, seed, None)
+}
+
+/// The same, with a picture of each eye. Bit centres are at 0.5 and 1.5.
+pub fn tmds_eyes_drawn(c: &TmdsCfg, lanes: &[Vec<bool>; 4], seed: u64) -> ([Eye; 4], Vec<Density>) {
+    let mut d = vec![Density { n: vec![0; Density::W * Density::H] }; 4];
+    let e = eyes(c, lanes, seed, Some(&mut d));
+    (e, d)
+}
+
+fn eyes(c: &TmdsCfg, lanes: &[Vec<bool>; 4], seed: u64, mut draw: Option<&mut Vec<Density>>) -> [Eye; 4] {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let nb = lanes[0].len();
     let dt = (c.bit_ps / 100.0).clamp(8.0, 20.0);
@@ -201,6 +238,17 @@ pub fn tmds_eyes(c: &TmdsCfg, lanes: &[Vec<bool>; 4], seed: u64) -> [Eye; 4] {
             }
             *o -= noise;
         }
+        if let Some(d) = &mut draw {
+            // several points per sample, so that steep edges leave no holes
+            for i in (skip as f64 * spb) as usize + bd..((nb - 12) as f64 * spb) as usize + bd {
+                if i + 1 >= diff.len() { break }
+                for q in 0..4 {
+                    let f = q as f64 / 4.0;
+                    let mv = diff[i] * (1.0 - f) + diff[i + 1] * f + c.noise_mv * rng.gauss();
+                    d[p].add((i as f64 + f - bd as f64) / spb + 0.5, mv);
+                }
+            }
+        }
         // random jitter beyond the ~4 sigma this run contains, out to 6 sigma
         let extra = 2.0 * 2.0 * c.rj_ps / c.bit_ps;
         let th = 75.0;
@@ -216,8 +264,20 @@ pub fn tmds_eyes(c: &TmdsCfg, lanes: &[Vec<bool>; 4], seed: u64) -> [Eye; 4] {
             let v = at(i, e.phase) + c.noise_mv * rng.gauss();
             if (v > 0.0) != lanes[p][i] { e.errors += 1 }
         }
-        let (mn, mx) = w[p * 2 + 1][400..].iter().fold((f64::MAX, f64::MIN), |a, v| (a.0.min(*v), a.1.max(*v)));
-        e.swing_mv = (mx - mn) * 1000.0;
+        // Settled levels by Ohm's law; ringing is not part of the swing.
+        let low = VDD * (c.rout.1 + c.r_series) / (c.rout.1 + c.r_series + c.r_term);
+        e.swing_mv = (VDD - low) * 1000.0;
+        // Median time from 20 to 80 % of the swing over all rising edges.
+        let (lo20, hi80) = (low + 0.2 * (VDD - low), low + 0.8 * (VDD - low));
+        let one = &w[p * 2 + 1];
+        let (mut from, mut rises) = (None, vec![]);
+        for s in 400..one.len() {
+            if one[s - 1] < lo20 && one[s] >= lo20 { from = Some(s) }
+            if one[s] < lo20 { from = None }
+            if one[s - 1] < hi80 && one[s] >= hi80 { if let Some(f) = from.take() { rises.push((s - f) as f64 * dt) } }
+        }
+        rises.sort_by(|a, b| a.total_cmp(b));
+        e.edge_ps = rises.get(rises.len() / 2).copied().unwrap_or(0.0);
         res[p] = e;
     }
     res
@@ -262,7 +322,7 @@ pub struct SpiCfg {
     pub z0: f64,        // loose wire over a shared ground return
     pub rout_host: f64, // ESP32 output resistance (falls with drive strength)
     pub tr_host_ns: f64,
-    pub rout_gpu: f64,
+    pub rout_gpu: (f64, f64), // driving HIGH, LOW
     pub tr_gpu_ns: f64,
     pub r_series: f64,  // optional resistor at the driver
     pub c_load: f64,    // pF: pad + header/breadboard
@@ -274,13 +334,16 @@ pub struct SpiCfg {
     pub noise_mv: f64,  // rms, wideband
     /// Process spread of both drivers: 1 = typical, < 1 = stronger.
     pub spread: f64,
+    /// Values given explicitly, which drive settings must not replace.
+    pub fixed_host: Option<(f64, f64)>, // ohms, edge ns
+    pub fixed_gpu: Option<(f64, f64)>,
 }
 
 impl SpiCfg {
     pub fn new(len_cm: f64) -> SpiCfg {
         SpiCfg {
-            len_cm, z0: 150.0, rout_host: 30.0, tr_host_ns: 2.0, rout_gpu: 35.0, tr_gpu_ns: 1.5, r_series: 0.0, c_load: 9.0,
-            couple: 0.12, ground: 0.06, vt_hi: 1.75, vt_lo: 1.35, vt_host: 1.65, noise_mv: 25.0, spread: 1.0,
+            len_cm, z0: 150.0, rout_host: 30.0, tr_host_ns: 2.0, rout_gpu: pin_ohms(4), tr_gpu_ns: 1.5, r_series: 0.0, c_load: 9.0,
+            couple: 0.12, ground: 0.06, vt_hi: 1.75, vt_lo: 1.35, vt_host: 1.65, noise_mv: 25.0, spread: 1.0, fixed_host: None, fixed_gpu: None,
         }
     }
 }
@@ -354,7 +417,7 @@ impl SpiSi {
     pub fn rebuild(&mut self) {
         let c = &self.c;
         let h = |f| step_response(c.rout_host + c.r_series, c.tr_host_ns, c.z0, c.len_cm, c.c_load, f);
-        let g = |f| step_response(c.rout_gpu, c.tr_gpu_ns, c.z0, c.len_cm, c.c_load, f);
+        let g = |f: bool| step_response(if f { c.rout_gpu.1 } else { c.rout_gpu.0 }, c.tr_gpu_ns, c.z0, c.len_cm, c.c_load, f);
         let own = [h(false), h(true), g(false), g(true)];
         let d = |r: &Vec<f64>| -> Vec<f64> { (0..r.len()).map(|i| (r[i] - if i == 0 { 0.0 } else { r[i - 1] }) / DT).collect() };
         self.der = [d(&own[0]), d(&own[1]), d(&own[2]), d(&own[3])];
@@ -366,14 +429,19 @@ impl SpiSi {
         self.c.rout_host = ohm * self.c.spread;
         // weaker drivers also switch more slowly into the same load
         self.c.tr_host_ns = (1.5 + ohm / 45.0) * self.c.spread;
+        if let Some((r, t)) = self.c.fixed_host { self.c.rout_host = r; self.c.tr_host_ns = t }
         self.rebuild();
     }
 
     pub fn set_gpu_drive(&mut self, ma: u32, fast: bool) {
-        let r = match ma { 12 => 25.0, 8 => 35.0, 4 => 65.0, _ => 120.0 } * self.c.spread;
-        if r != self.c.rout_gpu {
+        let (hi, lo) = pin_ohms(ma);
+        let (r, t) = match self.c.fixed_gpu {
+            Some((r, t)) => ((r, r), t),
+            None => ((hi * self.c.spread, lo * self.c.spread), if fast { 1.5 } else { 4.0 } * self.c.spread),
+        };
+        if r != self.c.rout_gpu || t != self.c.tr_gpu_ns {
             self.c.rout_gpu = r;
-            self.c.tr_gpu_ns = if fast { 1.5 } else { 4.0 } * self.c.spread;
+            self.c.tr_gpu_ns = t;
             self.rebuild();
         }
     }
@@ -467,10 +535,15 @@ impl SpiSi {
         out
     }
 
-    /// Level the ESP32 latches on MISO at time `t`.
-    pub fn sample_miso(&mut self, t: f64) -> bool {
+    /// Level the ESP32 reads on a wire the GPU drives (MISO, BUSY) at time `t`.
+    pub fn sample(&mut self, wire: usize, t: f64) -> bool {
+        self.wave(wire, t) + self.rng.gauss() * self.c.noise_mv / 1000.0 > self.c.vt_host
+    }
+
+    /// Voltage at the receiving end of a wire, without noise.
+    pub fn wave(&self, wire: usize, t: f64) -> f64 {
         let hi = self.hist.partition_point(|x| x.0 .0 <= t);
-        self.volts(3, t, hi) + self.rng.gauss() * self.c.noise_mv / 1000.0 > self.c.vt_host
+        self.volts(wire, t, hi)
     }
 }
 
@@ -510,7 +583,7 @@ mod tests {
         let edge: Vec<f64> = (0..80).map(|i| i as f64 * c.bit_ps).collect();
         let w = tmds_wire(&c, &bits, &edge, 20.0, 0.0);
         let at = |bit: f64| w[(bit * c.bit_ps / 20.0) as usize];
-        let low = VDD * (c.rout + c.r_series) / (c.rout + c.r_series + c.r_term);
+        let low = VDD * (c.rout.1 + c.r_series) / (c.rout.1 + c.r_series + c.r_term);
         assert!((at(39.0) - low).abs() < 0.005, "{} vs {}", at(39.0), low);
         assert!((at(79.0) - VDD).abs() < 0.005);
     }
