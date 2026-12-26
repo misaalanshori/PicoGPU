@@ -126,8 +126,8 @@ Crystal (12 MHz)
 ├── pll_sys  → clk_sys   = 432 MHz (CPU_SPEED_FAST=1) or 384 MHz
 │            → clk_usb   = 48 MHz  (pll_sys / 9 or / 8)
 │            → clk_adc   = 48 MHz
-└── pll_usb  → clk_hstx  = 372 MHz  (720p60:  VCO=1488 MHz / 4 / 1)
-                         or 126 MHz  (480p60:  VCO=1512 MHz / 6 / 2)
+└── pll_usb  → clk_hstx  = 126 MHz  (640×480@60:   VCO=1512 MHz / 6 / 2)
+                         to 690 MHz  (1920×1080@60: VCO=1380 MHz / 2 / 1)
 ```
 
 `pll_usb` is reclaimed for the HSTX pixel clock. `clk_usb` is rerouted to derive from `pll_sys` instead. The QMI (QSPI flash) clock divider is set to 4 before raising `pll_sys` to keep flash access at ≤108 MHz.
@@ -140,25 +140,51 @@ The HSTX clock is re-programmed by `SYSTEM_CONFIG` whenever a new output profile
 
 A profile defines the logical render resolution, the physical DVI output timing, the pixel scale factor, the buffering mode, and the bits-per-pixel class. Send `SYSTEM_CONFIG` (opcode `0x10`) to select a profile.
 
-### 8bpp Profiles
+| ID | Constant | Picture | Colors | Buffers | Signal | Framebuffers | VRAM | VRAM + script heap | Sound |
+|---|---|---|---|---|---|---|---|---|---|
+| `0x01` | `GPU_PROFILE_320x240_DOUBLE` | 320×240 | 256 | 2 | 640×480@60, 2× | 2× 75 KB | 278 KB | 222 + 56 KB | yes |
+| `0x02` | `GPU_PROFILE_640x480_SINGLE` | 640×480 | 256 | 1 | 640×480@60 | 300 KB | 128 KB | 76 + 52 KB | yes |
+| `0x03` | `GPU_PROFILE_320x180_DOUBLE` | 320×180 | 256 | 2 | 1280×720@60, 4× | 2× 56.2 KB | 320 KB | 200 + 120 KB | yes |
+| `0x04` | `GPU_PROFILE_640x360_SINGLE` | 640×360 | 256 | 1 | 1280×720@60, 2× | 225 KB | 205 KB | 152 + 60 KB | yes |
+| `0x05` | `GPU_PROFILE_640x360_DOUBLE` | 640×360 | 256 | 2 | 1280×720@60, 2× | 2× 225 KB | 4 KB | – | – |
+| `0x06` | `GPU_PROFILE_848x480_SINGLE` | 848×480 | 256 | 1 | 848×480@60 | 397.5 KB | 36 KB | 0 + 36 KB | yes |
+| `0x07` | `GPU_PROFILE_400x300_DOUBLE` | 400×300 | 256 | 2 | 800×600@60, 2× | 2× 117.2 KB | 190 KB | 130 + 60 KB | yes |
+| `0x08` | `GPU_PROFILE_512x384_DOUBLE` | 512×384 | 256 | 2 | 1024×768@60, 2× | 2× 192 KB | 40 KB | 0 + 40 KB | yes |
+| `0x11` | `GPU_PROFILE_320x240_16BPP` | 320×240 | 65,536 | 2 | 640×480@60, 2× | 2× 150 KB | 128 KB | 80 + 56 KB | yes |
+| `0x12` | `GPU_PROFILE_320x180_16BPP` | 320×180 | 65,536 | 2 | 1280×720@60, 4× | 2× 112.5 KB | 205 KB | 152 + 60 KB | yes |
+| `0x13` | `GPU_PROFILE_640x360_16BPP` | 640×360 | 65,536 | 1 | 1280×720@60, 2× | 450 KB | 4 KB | – | – |
+| `0x14` | `GPU_PROFILE_400x300_16BPP` | 400×300 | 65,536 | 1 | 800×600@60, 2× | 234.4 KB | 190 KB | 130 + 60 KB | yes |
+| `0x15` | `GPU_PROFILE_512x384_16BPP` | 512×384 | 65,536 | 1 | 1024×768@60, 2× | 384 KB | 40 KB | 0 + 40 KB | yes |
+| `0x16` | `GPU_PROFILE_424x240_16BPP` | 424×240 | 65,536 | 2 | 848×480@60, 2× | 2× 198.8 KB | 36 KB | 0 + 36 KB | yes |
+| `0x17` | `GPU_PROFILE_480x270_16BPP` | 480×270 | 65,536 | 1 | 1920×1080@30, 4× | 253.1 KB | 160 KB | 100 + 60 KB | yes |
+| `0x21` | `GPU_PROFILE_640x480_4BPP` | 640×480 | 16 | 2 | 640×480@60 | 2× 150 KB | 128 KB | 80 + 48 KB | yes |
+| `0x22` | `GPU_PROFILE_800x600_4BPP` | 800×600 | 16 | 1 | 800×600@60 | 234.4 KB | 180 KB | 120 + 60 KB | yes |
+| `0x23` | `GPU_PROFILE_1024x768_4BPP` | 1024×768 | 16 | 1 | 1024×768@60 | 384 KB | 32 KB | 0 + 32 KB | yes |
+| `0x24` | `GPU_PROFILE_1280x720_4BPP` | 1280×720 | 16 | 1 | 1280×720@60 | 450 KB | 1 KB | – | – |
+| `0x51` | `GPU_PROFILE_1280x720_2BPP` | 1280×720 | 4 | 1 | 1280×720@60 | 225 KB | 190 KB | 130 + 60 KB | yes |
+| `0x52` | `GPU_PROFILE_1280x720_2BPP_DOUBLE` | 1280×720 | 4 | 2 | 1280×720@60 | 2× 225 KB | 1 KB | – | – |
+| `0x53` | `GPU_PROFILE_1024x768_2BPP` | 1024×768 | 4 | 2 | 1024×768@60 | 2× 192 KB | 32 KB | 0 + 32 KB | yes |
+| `0x54` | `GPU_PROFILE_1600x900_2BPP` | 1600×900 | 4 | 1 | 1600×900@60 | 351.6 KB | 50 KB | 0 + 50 KB | yes |
+| `0x55` | `GPU_PROFILE_1680x1050_2BPP` | 1680×1050 | 4 | 1 | 1680×1050@60 | 430.7 KB | 16 KB | 0 + 16 KB | – |
+| `0x61` | `GPU_PROFILE_1920x1080_1BPP` | 1920×1080 | 2 | 1 | 1920×1080@60 | 253.1 KB | 155 KB | 95 + 60 KB | yes |
+| `0x62` | `GPU_PROFILE_1920x1080_1BPP_30HZ` | 1920×1080 | 2 | 1 | 1920×1080@30 | 253.1 KB | 155 KB | 95 + 60 KB | yes |
+| `0x63` | `GPU_PROFILE_1280x720_1BPP` | 1280×720 | 2 | 2 | 1280×720@60 | 2× 112.5 KB | 190 KB | 130 + 60 KB | yes |
+| `0x64` | `GPU_PROFILE_2560x1440_1BPP` | 2560×1440 | 2 | 1 | 2560×1440@30 | 450 KB | 2 KB | – | – |
 
-| Profile ID | Const | Render Res | Output | Scale | Buffering | FB Size | VRAM (no VM) |
-|---|---|---|---|---|---|---|---|
-| `0x01` | `GPU_PROFILE_320x240_DOUBLE` | 320×240 | 640×480@60 | 2× | Double | 2× 75 KB | 278 KB |
-| `0x02` | `GPU_PROFILE_640x480_SINGLE` | 640×480 | 640×480@60 | 1× | Single | 300 KB | 128 KB |
-| `0x03` | `GPU_PROFILE_320x180_DOUBLE` | 320×180 | 1280×720@60 | 4× | Double | 2× 56 KB | 320 KB |
-| `0x04` | `GPU_PROFILE_640x360_SINGLE` | 640×360 | 1280×720@60 | 2× | Single | 225 KB | 205 KB |
+Profiles other than `0x01` to `0x04`, `0x11` and `0x12` need firmware 1.4.0 or newer; older ones answer with `ERR_UNSUPPORTED_PROFILE`.
 
-### 16bpp Profiles (RP2350 + `FEATURE_RGB565`)
+Which one to take:
 
-| Profile ID | Const | Render Res | Output | Scale | Buffering | FB Size | VRAM (no VM) |
-|---|---|---|---|---|---|---|---|
-| `0x11` | `GPU_PROFILE_320x240_16BPP` | 320×240 | 640×480@60 | 2× | Double | 2× 150 KB | 128 KB |
-| `0x12` | `GPU_PROFILE_320x180_16BPP` | 320×180 | 1280×720@60 | 4× | Double | 2× 112.5 KB | 205 KB |
+- **65,536 colors**: `0x11` and `0x12` draw off-screen first, `0x13` (640×360) has the most pixels, `0x14` and `0x17` leave the most memory.
+- **256 colors**: RGB332, or any 256 of the 65,536 with [a palette](host_sdk/DOCS.md#101-pixel-format--gpu_set_pixel_formatformat). `0x05` is the largest without tearing, `0x06` the largest of all.
+- **16 colors**: from a palette they are enough for user interfaces and, with dithering, for pictures. `0x24` fills a 1280×720 screen pixel by pixel.
+- **4 or 2 colors**: text and diagrams. `0x61` is 1920×1080 at 60 Hz, `0x64` 2560×1440 at 30 Hz.
 
-IDs `0x05` (640×360 double, 8bpp) and `0x13` (640×360, 16bpp) are reserved: their 450 KB framebuffers do not fit.
+Every pixel of a profile without a scale is one on the screen. The profiles without sound and scripts use nearly all memory for the picture.
 
-**VRAM is the sprite/asset cache** — all remaining SRAM after framebuffer(s) and system overhead (~80 KB). Numbers above assume no VM heap reserved.
+> The faster the signal, the further HSTX runs beyond its specification. On the board that all of them were tried on, the clock works up to 744 MHz and fails from 750 MHz on, and `0x61` needs 690 MHz. A chip or a cable that cannot do it shows no picture, or a flickering one; nothing else happens. `0x62` is the same picture with 372 MHz, as for 1280×720.
+
+**VRAM is the sprite/asset cache** — the SRAM that is left after framebuffers, the lists of the video output and the system.
 
 ---
 
@@ -238,12 +264,14 @@ With sound switched on (`AUDIO_CONFIG`) the signal is HDMI. `hdmi_audio.c` puts 
 
 ```
 SRAM total:         520 KB
-System overhead:    ~80 KB  (24 KB scanout list, 8 KB SPI ring, USB, stacks)
+System overhead:    57 KB   (8 KB SPI ring, 8 KB for drawing, USB, stacks)
 ──────────────────────────
-Arena:              ~440 KB
+Arena:              463 KB
   Framebuffer A:    75 KB   (320×240×1)
   Framebuffer B:    75 KB   (back buffer)
-  VRAM:             ~290 KB (sprite cache, bump-allocated)
+  Scan-out lists:   16 KB
+  VRAM:             278 KB  (sprite cache, bump-allocated)
+  Sound:            the rest, if it is switched on
 ```
 
 ---

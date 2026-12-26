@@ -93,6 +93,14 @@ void gpu_batch_end(void);
 // System control commands
 // =============================================================================
 void gpu_system_config(uint8_t profile_id, uint8_t reserve_vm);
+
+// What a profile is, without asking the GPU. Returns false for unknown ones.
+typedef struct {
+    uint16_t width, height;
+    uint8_t  bits;      // per pixel: 1, 2, 4, 8 or 16
+    uint8_t  buffers;   // 2: draw off-screen, then gpu_swap_buffers()
+} gpu_profile_info_t;
+bool gpu_profile_info(uint8_t profile_id, gpu_profile_info_t *info);
 void gpu_soft_reset(void);
 void gpu_enable_frame_stats(bool enable);
 void gpu_set_dither_mode(uint8_t mode);
@@ -258,6 +266,11 @@ void gpu_pop_clip_rect(void);
 // SET_PIXEL_FORMAT (0x14): switch format within active bpp_class
 // format: PIXEL_FORMAT_* from gpu_opcodes.h (e.g. GPU_PIXEL_FORMAT_RGB332)
 void gpu_set_pixel_format(uint8_t format);
+
+// SET_PALETTE (0x18): colours of the INDEX formats, as RGB565, from number `first`
+// on. Shown from the next frame on, whatever has been drawn already. Each of these
+// formats starts with a palette of its own: SET_PIXEL_FORMAT comes first.
+void gpu_set_palette(uint8_t first, const uint16_t *colors, uint16_t count);
 
 // BEGIN_FRAME (0x12): mark start of frame (resets ring peak counter, starts timer)
 void gpu_begin_frame(void);

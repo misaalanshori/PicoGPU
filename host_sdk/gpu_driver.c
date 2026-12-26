@@ -661,6 +661,45 @@ uint8_t gpu_get_status(void) {
     return gpu_query(GPU_OP_GET_STATUS, NULL, 0, &r, 1) ? r : 0xFFu;
 }
 
+bool gpu_profile_info(uint8_t profile_id, gpu_profile_info_t *info) {
+    static const struct { uint8_t id; gpu_profile_info_t info; } profiles[] = {
+        { 0x01, {  320,  240,  8, 2 } },
+        { 0x02, {  640,  480,  8, 1 } },
+        { 0x03, {  320,  180,  8, 2 } },
+        { 0x04, {  640,  360,  8, 1 } },
+        { 0x05, {  640,  360,  8, 2 } },
+        { 0x06, {  848,  480,  8, 1 } },
+        { 0x07, {  400,  300,  8, 2 } },
+        { 0x08, {  512,  384,  8, 2 } },
+        { 0x11, {  320,  240, 16, 2 } },
+        { 0x12, {  320,  180, 16, 2 } },
+        { 0x13, {  640,  360, 16, 1 } },
+        { 0x14, {  400,  300, 16, 1 } },
+        { 0x15, {  512,  384, 16, 1 } },
+        { 0x16, {  424,  240, 16, 2 } },
+        { 0x17, {  480,  270, 16, 1 } },
+        { 0x21, {  640,  480,  4, 2 } },
+        { 0x22, {  800,  600,  4, 1 } },
+        { 0x23, { 1024,  768,  4, 1 } },
+        { 0x24, { 1280,  720,  4, 1 } },
+        { 0x51, { 1280,  720,  2, 1 } },
+        { 0x52, { 1280,  720,  2, 2 } },
+        { 0x53, { 1024,  768,  2, 2 } },
+        { 0x54, { 1600,  900,  2, 1 } },
+        { 0x55, { 1680, 1050,  2, 1 } },
+        { 0x61, { 1920, 1080,  1, 1 } },
+        { 0x62, { 1920, 1080,  1, 1 } },
+        { 0x63, { 1280,  720,  1, 2 } },
+        { 0x64, { 2560, 1440,  1, 1 } },
+    };
+    for (uint32_t i = 0; i < sizeof(profiles) / sizeof(profiles[0]); i++) {
+        if (profiles[i].id != profile_id) continue;
+        *info = profiles[i].info;
+        return true;
+    }
+    return false;
+}
+
 uint8_t gpu_get_profile(void) {
     uint8_t r;
     return gpu_query(GPU_OP_GET_PROFILE, NULL, 0, &r, 1) ? r : 0xFFu;
@@ -737,6 +776,20 @@ void gpu_pop_clip_rect(void) {
 void gpu_set_pixel_format(uint8_t format) {
     // Payload: format_enum(1B)
     gpu_send_command(GPU_OP_SET_PIXEL_FORMAT, &format, 1);
+}
+
+void gpu_set_palette(uint8_t first, const uint16_t *colors, uint16_t count) {
+    // Payload: first(1) colours(2 each, LE)
+    uint8_t p[1 + 2 * 64];
+    while (count > 0) {
+        const uint16_t n = count < 64u ? count : 64u;
+        p[0] = first;
+        for (uint16_t i = 0; i < n; i++) { p[1 + 2 * i] = (uint8_t)colors[i]; p[2 + 2 * i] = (uint8_t)(colors[i] >> 8); }
+        gpu_send_command(GPU_OP_SET_PALETTE, p, (uint16_t)(1u + 2u * n));
+        first = (uint8_t)(first + n);
+        colors += n;
+        count = (uint16_t)(count - n);
+    }
 }
 
 void gpu_begin_frame(void) {

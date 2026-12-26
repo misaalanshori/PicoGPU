@@ -13,6 +13,7 @@
 #define GPU_OP_END_FRAME            0x13u
 #define GPU_OP_SET_PIXEL_FORMAT     0x14u
 #define GPU_OP_SET_DITHER_MODE      0x15u
+#define GPU_OP_SET_PALETTE          0x18u
 #define GPU_OP_ENABLE_FRAME_STATS   0x16u
 #define GPU_OP_SET_VM_MODE          0x17u
 
@@ -159,14 +160,20 @@
 // =============================================================================
 // Pixel format constants
 // =============================================================================
+// The high digit is the number of bits per pixel, which the profile decides:
+// 0 = 8, 1 = 16, 2 = 4, 5 = 2, 6 = 1. INDEX: numbers of a palette (SET_PALETTE).
 #define GPU_PIXEL_FORMAT_RGB332     0x00u
 #define GPU_PIXEL_FORMAT_MONO8      0x01u
 #define GPU_PIXEL_FORMAT_INDEX8     0x02u
 #define GPU_PIXEL_FORMAT_RGB565     0x10u
-#define GPU_PIXEL_FORMAT_RGB121     0x20u
+#define GPU_PIXEL_FORMAT_RGB121     0x20u  // red * 8 + green * 2 + blue, green 0-3
 #define GPU_PIXEL_FORMAT_MONO4      0x21u
 #define GPU_PIXEL_FORMAT_INDEX4     0x22u
 #define GPU_PIXEL_FORMAT_RGB888     0x30u
+#define GPU_PIXEL_FORMAT_MONO2      0x51u
+#define GPU_PIXEL_FORMAT_INDEX2     0x52u
+#define GPU_PIXEL_FORMAT_MONO1      0x61u
+#define GPU_PIXEL_FORMAT_INDEX1     0x62u
 
 // =============================================================================
 // Capabilities bitmask (GET_CAPABILITIES response, spec §12.2)

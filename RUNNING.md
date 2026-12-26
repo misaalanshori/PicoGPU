@@ -153,8 +153,8 @@ gives the same result. Only needed after changes to the simulator.
 ## 3. Run it on the boards
 
 > Tested on a Pico 2 and an ESP32-S3 on 26 December 2026, with the picture recorded
-> by a USB capture card: all six profiles including 720p, and ten minutes of the demo
-> without an error or a lost picture. Mode switches take the card about 0.6 s.
+> by a USB capture card: all 28 profiles up to 1920×1080@60 and 2560×1440@30, pixel for
+> pixel, and the demos for a quarter of an hour without an error or a lost picture. Mode switches take the card about 0.6 s.
 
 ### Wire them
 
@@ -241,7 +241,7 @@ power-up before it starts.
 GPU log, once it is ready (parts of the log can be missing, it never waits for the PC):
 
 ```
-[GPU]  v1.3.0  GPU_LOGGING=ON
+[GPU]  v1.4.0  GPU_LOGGING=ON
 [GPU] [main] Core 1 launched. GPU state = UNINITIALIZED. Waiting for SYSTEM_CONFIG.
 ```
 
@@ -251,7 +251,7 @@ ESP32 log:
 [DEMO] RESET complete, GPU ready: YES
 [DEMO] [LINK] Fastest error-free: write 40.0 MHz, read 26.7 MHz
 [DEMO] [LINK] Using: write 20.0 MHz, read 8.0 MHz
-[DEMO] Firmware version: 1.3.0
+[DEMO] Firmware version: 1.4.0
 [DEMO] Capabilities: 0x003DF867
 ```
 
@@ -259,7 +259,7 @@ The fastest clocks depend on your wires. 20 MHz or more for writing is good.
 
 On the monitor, 18 scenes run in a loop of a bit over two minutes:
 
-- **Scene 1** steps through the display profiles. The monitor goes dark for a
+- **Scene 1** steps through six of the display profiles. The monitor goes dark for a
   moment at each step while it syncs again. `0x01`, `0x02` and `0x11` are 640×480;
   `0x03`, `0x04` and `0x12` are 1280×720.
 - **Scene 15** causes errors on purpose. Its log must end with `Error tests: 10/10 passed`.

@@ -266,7 +266,13 @@ The GPU operates in exactly one of three states at all times.
 - DVI is running. Drawing commands are accepted.
 - A new `SYSTEM_CONFIG` triggers a fresh INITIALIZING cycle — the GPU re-enters safe mode, resets all state, and comes back up with the new profile. The monitor loses sync briefly.
 
-### 5.5 What RESET Clears
+### 5.5 If a Command Never Ends
+
+No command takes longer than a fraction of a second. If one runs for four seconds, the GPU restarts itself: the picture disappears, BUSY is HIGH until it is ready again, and `gpu_get_profile()` returns `0xFF` as after a RESET. The log on its USB port then names the command. This is for faults that nobody knows of yet; none is known.
+
+A host that runs for a long time should ask `gpu_get_profile()` about once per second and start over if it gets `0xFF`. That also covers a GPU that lost its power.
+
+### 5.6 What RESET Clears
 
 Both hardware RESET (GP7 active LOW) and `SOFT_RESET` (opcode `0x11`) return the GPU to UNINITIALIZED and clear:
 
@@ -277,7 +283,7 @@ Both hardware RESET (GP7 active LOW) and `SOFT_RESET` (opcode `0x11`) return the
 - Dither mode → NONE
 - Blend mode → OVERWRITE
 - Scissor stack → empty (full screen)
-- Pixel format → bpp_class default (8bpp→RGB332, 16bpp→RGB565, 4bpp→RGB121, 24bpp→RGB888)
+- Pixel format → bpp_class default (see §10.1)
 - Protocol parser state
 - Display list recording session (if any)
 - Scheduled VM procedures (if any)
@@ -294,32 +300,60 @@ Both hardware RESET (GP7 active LOW) and `SOFT_RESET` (opcode `0x11`) return the
 
 A profile defines:
 - **Logical resolution** — the pixel grid the host draws into (framebuffer dimensions).
-- **Physical output timing** — the DVI signal (always 640×480@60 or 1280×720@60).
+- **Physical output timing** — the DVI signal, from 640×480@60 to 1920×1080@60 and 2560×1440@30.
 - **Pixel scale** — integer duplication factor (e.g. 2×2 means each logical pixel becomes a 2×2 block on screen).
-- **Buffering mode** — single, double, or single-deferred.
-- **bpp class** — bytes per pixel (4bpp, 8bpp, 16bpp, or 24bpp).
+- **Buffering mode** — single or double.
+- **bpp class** — bits per pixel: 1, 2, 4, 8 or 16, and with that the number of colors.
 
 The bpp class determines framebuffer byte size. The actual pixel *encoding* (RGB332, MONO8, RGB565, etc.) is selected separately with `SET_PIXEL_FORMAT`.
 
 ### 6.2 Profile ID Table
 
-#### 8bpp Profiles
+| ID | Constant | Picture | Colors | Buffers | Signal | Framebuffers | VRAM | VRAM + script heap | Sound |
+|---|---|---|---|---|---|---|---|---|---|
+| `0x01` | `GPU_PROFILE_320x240_DOUBLE` | 320×240 | 256 | 2 | 640×480@60, 2× | 2× 75 KB | 278 KB | 222 + 56 KB | yes |
+| `0x02` | `GPU_PROFILE_640x480_SINGLE` | 640×480 | 256 | 1 | 640×480@60 | 300 KB | 128 KB | 76 + 52 KB | yes |
+| `0x03` | `GPU_PROFILE_320x180_DOUBLE` | 320×180 | 256 | 2 | 1280×720@60, 4× | 2× 56.2 KB | 320 KB | 200 + 120 KB | yes |
+| `0x04` | `GPU_PROFILE_640x360_SINGLE` | 640×360 | 256 | 1 | 1280×720@60, 2× | 225 KB | 205 KB | 152 + 60 KB | yes |
+| `0x05` | `GPU_PROFILE_640x360_DOUBLE` | 640×360 | 256 | 2 | 1280×720@60, 2× | 2× 225 KB | 4 KB | – | – |
+| `0x06` | `GPU_PROFILE_848x480_SINGLE` | 848×480 | 256 | 1 | 848×480@60 | 397.5 KB | 36 KB | 0 + 36 KB | yes |
+| `0x07` | `GPU_PROFILE_400x300_DOUBLE` | 400×300 | 256 | 2 | 800×600@60, 2× | 2× 117.2 KB | 190 KB | 130 + 60 KB | yes |
+| `0x08` | `GPU_PROFILE_512x384_DOUBLE` | 512×384 | 256 | 2 | 1024×768@60, 2× | 2× 192 KB | 40 KB | 0 + 40 KB | yes |
+| `0x11` | `GPU_PROFILE_320x240_16BPP` | 320×240 | 65,536 | 2 | 640×480@60, 2× | 2× 150 KB | 128 KB | 80 + 56 KB | yes |
+| `0x12` | `GPU_PROFILE_320x180_16BPP` | 320×180 | 65,536 | 2 | 1280×720@60, 4× | 2× 112.5 KB | 205 KB | 152 + 60 KB | yes |
+| `0x13` | `GPU_PROFILE_640x360_16BPP` | 640×360 | 65,536 | 1 | 1280×720@60, 2× | 450 KB | 4 KB | – | – |
+| `0x14` | `GPU_PROFILE_400x300_16BPP` | 400×300 | 65,536 | 1 | 800×600@60, 2× | 234.4 KB | 190 KB | 130 + 60 KB | yes |
+| `0x15` | `GPU_PROFILE_512x384_16BPP` | 512×384 | 65,536 | 1 | 1024×768@60, 2× | 384 KB | 40 KB | 0 + 40 KB | yes |
+| `0x16` | `GPU_PROFILE_424x240_16BPP` | 424×240 | 65,536 | 2 | 848×480@60, 2× | 2× 198.8 KB | 36 KB | 0 + 36 KB | yes |
+| `0x17` | `GPU_PROFILE_480x270_16BPP` | 480×270 | 65,536 | 1 | 1920×1080@30, 4× | 253.1 KB | 160 KB | 100 + 60 KB | yes |
+| `0x21` | `GPU_PROFILE_640x480_4BPP` | 640×480 | 16 | 2 | 640×480@60 | 2× 150 KB | 128 KB | 80 + 48 KB | yes |
+| `0x22` | `GPU_PROFILE_800x600_4BPP` | 800×600 | 16 | 1 | 800×600@60 | 234.4 KB | 180 KB | 120 + 60 KB | yes |
+| `0x23` | `GPU_PROFILE_1024x768_4BPP` | 1024×768 | 16 | 1 | 1024×768@60 | 384 KB | 32 KB | 0 + 32 KB | yes |
+| `0x24` | `GPU_PROFILE_1280x720_4BPP` | 1280×720 | 16 | 1 | 1280×720@60 | 450 KB | 1 KB | – | – |
+| `0x51` | `GPU_PROFILE_1280x720_2BPP` | 1280×720 | 4 | 1 | 1280×720@60 | 225 KB | 190 KB | 130 + 60 KB | yes |
+| `0x52` | `GPU_PROFILE_1280x720_2BPP_DOUBLE` | 1280×720 | 4 | 2 | 1280×720@60 | 2× 225 KB | 1 KB | – | – |
+| `0x53` | `GPU_PROFILE_1024x768_2BPP` | 1024×768 | 4 | 2 | 1024×768@60 | 2× 192 KB | 32 KB | 0 + 32 KB | yes |
+| `0x54` | `GPU_PROFILE_1600x900_2BPP` | 1600×900 | 4 | 1 | 1600×900@60 | 351.6 KB | 50 KB | 0 + 50 KB | yes |
+| `0x55` | `GPU_PROFILE_1680x1050_2BPP` | 1680×1050 | 4 | 1 | 1680×1050@60 | 430.7 KB | 16 KB | 0 + 16 KB | – |
+| `0x61` | `GPU_PROFILE_1920x1080_1BPP` | 1920×1080 | 2 | 1 | 1920×1080@60 | 253.1 KB | 155 KB | 95 + 60 KB | yes |
+| `0x62` | `GPU_PROFILE_1920x1080_1BPP_30HZ` | 1920×1080 | 2 | 1 | 1920×1080@30 | 253.1 KB | 155 KB | 95 + 60 KB | yes |
+| `0x63` | `GPU_PROFILE_1280x720_1BPP` | 1280×720 | 2 | 2 | 1280×720@60 | 2× 112.5 KB | 190 KB | 130 + 60 KB | yes |
+| `0x64` | `GPU_PROFILE_2560x1440_1BPP` | 2560×1440 | 2 | 1 | 2560×1440@30 | 450 KB | 2 KB | – | – |
 
-| Profile ID | Constant | Logical Res | Output | Scale | Buffering | FB Size | VRAM (VM off) |
-|---|---|---|---|---|---|---|---|
-| `0x01` | `GPU_PROFILE_320x240_DOUBLE` | 320×240 | 640×480@60 | 2×2 | Double | 2× 75 KB | 278 KB |
-| `0x02` | `GPU_PROFILE_640x480_SINGLE` | 640×480 | 640×480@60 | 1×1 | Single | 300 KB | 128 KB |
-| `0x03` | `GPU_PROFILE_320x180_DOUBLE` | 320×180 | 1280×720@60 | 4×4 | Double | 2× 56 KB | 320 KB |
-| `0x04` | `GPU_PROFILE_640x360_SINGLE` | 640×360 | 1280×720@60 | 2×2 | Single | 225 KB | 205 KB |
+Profiles other than `0x01` to `0x04`, `0x11` and `0x12` need firmware 1.4.0 or newer; older ones answer with `ERR_UNSUPPORTED_PROFILE`.
 
-#### 16bpp Profiles (RP2350 only, requires `FEATURE_RGB565`)
+Which one to take:
 
-| Profile ID | Constant | Logical Res | Output | Scale | Buffering | FB Size | VRAM (VM off) |
-|---|---|---|---|---|---|---|---|
-| `0x11` | `GPU_PROFILE_320x240_16BPP` | 320×240 | 640×480@60 | 2×2 | Double | 2× 150 KB | 128 KB |
-| `0x12` | `GPU_PROFILE_320x180_16BPP` | 320×180 | 1280×720@60 | 4×4 | Double | 2× 112.5 KB | 205 KB |
+- **65,536 colors**: `0x11` and `0x12` draw off-screen first, `0x13` (640×360) has the most pixels, `0x14` and `0x17` leave the most memory.
+- **256 colors**: RGB332, or any 256 of the 65,536 with [a palette](#101-pixel-format--gpu_set_pixel_formatformat). `0x05` is the largest without tearing, `0x06` the largest of all.
+- **16 colors**: from a palette they are enough for user interfaces and, with dithering, for pictures. `0x24` fills a 1280×720 screen pixel by pixel.
+- **4 or 2 colors**: text and diagrams. `0x61` is 1920×1080 at 60 Hz, `0x64` 2560×1440 at 30 Hz.
 
-> `0x05` (640×360 double, 8bpp) and `0x13` (640×360, 16bpp) are reserved: their framebuffers need 450 KB, more than the SRAM left after system use.
+Every pixel of a profile without a scale is one on the screen. The profiles without sound and scripts use nearly all memory for the picture.
+
+> The faster the signal, the further HSTX runs beyond its specification. On the board that all of them were tried on, the clock works up to 744 MHz and fails from 750 MHz on, and `0x61` needs 690 MHz. A chip or a cable that cannot do it shows no picture, or a flickering one; nothing else happens. `0x62` is the same picture with 372 MHz, as for 1280×720.
+
+`gpu_profile_info(id, &info)` gives size, bits per pixel and buffers without asking the GPU.
 
 > `0xFF` — returned by `GET_PROFILE` when UNINITIALIZED. Not a valid `SYSTEM_CONFIG` argument.
 
@@ -350,14 +384,7 @@ Sending an unknown profile ID returns `ERR_UNSUPPORTED_PROFILE` and the GPU stay
 
 The sprite cache (VRAM) is a flat byte array in SRAM, sized by the profile and whether the VM heap is reserved. It persists for the lifetime of a profile session. It is zeroed on every `SYSTEM_CONFIG` or RESET.
 
-| Profile | VRAM available (VM reserved) | VRAM available (VM not reserved) |
-|---|---|---|
-| `0x01` 320×240 Double 8bpp | 222 KB | 278 KB |
-| `0x02` 640×480 Single 8bpp | 76 KB | 128 KB |
-| `0x03` 320×180 Double 8bpp | 200 KB | 320 KB |
-| `0x04` 640×360 Single 8bpp | 152 KB | 205 KB |
-| `0x11` 320×240 Double 16bpp | 80 KB | 128 KB |
-| `0x12` 320×180 Double 16bpp | 152 KB | 205 KB |
+Section 6.2 lists how much each profile has, and how much of it is left next to a script heap.
 
 Sprite capacity examples:
 
@@ -513,7 +540,7 @@ Initializes the GPU with the specified profile. Triggers INITIALIZING. Blocks un
 void gpu_soft_reset(void);
 ```
 
-Returns the GPU to UNINITIALIZED. Clears all state (see §5.5). Equivalent to a hardware RESET when the SPI link is healthy. BUSY stays HIGH until it is done, so the next command waits automatically.
+Returns the GPU to UNINITIALIZED. Clears all state (see §5.6). Equivalent to a hardware RESET when the SPI link is healthy. BUSY stays HIGH until it is done, so the next command waits automatically.
 
 ### 9.3 `gpu_begin_frame()` / `gpu_end_frame()`
 
@@ -553,28 +580,58 @@ These settings are global and apply to **all subsequent pixel writes** until cha
 void gpu_set_pixel_format(uint8_t format);
 ```
 
-Switches the active pixel encoding within the current profile's bpp class. Does not resize the framebuffer — only updates the HSTX color expansion registers.
+Switches the active pixel encoding within the current profile's bpp class. The framebuffer keeps its size and its content, which then means something else.
 
 | Constant | Value | bpp class | Description |
 |---|---|---|---|
 | `GPU_PIXEL_FORMAT_RGB332` | `0x00` | 8bpp | 3R 3G 2B packed in 1 byte |
 | `GPU_PIXEL_FORMAT_MONO8` | `0x01` | 8bpp | 8-bit greyscale |
-| `GPU_PIXEL_FORMAT_INDEX8` | `0x02` | 8bpp | Palette index (palette lookup Phase 4) |
+| `GPU_PIXEL_FORMAT_INDEX8` | `0x02` | 8bpp | Number of a color in a palette of 256 |
 | `GPU_PIXEL_FORMAT_RGB565` | `0x10` | 16bpp | 5R 6G 5B packed in 2 bytes (LE) |
-| `GPU_PIXEL_FORMAT_RGB121` | `0x20` | 4bpp | 1R 2G 1B packed nibble |
-| `GPU_PIXEL_FORMAT_MONO4` | `0x21` | 4bpp | 4-bit greyscale nibble |
-| `GPU_PIXEL_FORMAT_INDEX4` | `0x22` | 4bpp | 4-bit palette index |
-| `GPU_PIXEL_FORMAT_RGB888` | `0x30` | 24bpp | 8R 8G 8B, 3 bytes per pixel |
+| `GPU_PIXEL_FORMAT_RGB121` | `0x20` | 4bpp | 16 fixed colors: 1R 2G 1B |
+| `GPU_PIXEL_FORMAT_MONO4` | `0x21` | 4bpp | 16 shades of grey |
+| `GPU_PIXEL_FORMAT_INDEX4` | `0x22` | 4bpp | Palette of 16 |
+| `GPU_PIXEL_FORMAT_MONO2` | `0x51` | 2bpp | 4 shades of grey |
+| `GPU_PIXEL_FORMAT_INDEX2` | `0x52` | 2bpp | Palette of 4 |
+| `GPU_PIXEL_FORMAT_MONO1` | `0x61` | 1bpp | Black and white |
+| `GPU_PIXEL_FORMAT_INDEX1` | `0x62` | 1bpp | Palette of 2 |
+| `GPU_PIXEL_FORMAT_RGB888` | `0x30` | 24bpp | 8R 8G 8B, 3 bytes per pixel. No profile has it. |
 
 The format's upper nibble must match the profile's bpp class:
 - `0x0X` → 8bpp profile required
 - `0x1X` → 16bpp profile required
 - `0x2X` → 4bpp profile required
-- `0x3X` → 24bpp profile required
+- `0x5X` → 2bpp profile required
+- `0x6X` → 1bpp profile required
 
 Mismatch returns `ERR_INVALID_PARAM`. Takes effect immediately on the next frame.
 
-**Default after SYSTEM_CONFIG:** bpp class default (8bpp→RGB332, 16bpp→RGB565, 4bpp→RGB121, 24bpp→RGB888).
+**Default after SYSTEM_CONFIG:** 16bpp→RGB565, 8bpp→RGB332, 4bpp→RGB121, 2bpp→MONO2, 1bpp→MONO1.
+
+Between `INDEX8` and the other two 8bpp formats the video output starts anew, so the monitor may go dark for a moment. On the 1280×720 profiles `0x03` and `0x04` that change fails with `ERR_UNSUPPORTED` while sound is on: its packets and the rows with a palette do not fit into memory together.
+
+#### Palettes — `gpu_set_palette(first, colors, count)`
+
+*Firmware 1.4.0 or newer.*
+
+```c
+gpu_system_config(GPU_PROFILE_1280x720_4BPP, GPU_RESERVE_VM_NO);
+gpu_set_pixel_format(GPU_PIXEL_FORMAT_INDEX4);
+const uint16_t mine[3] = { 0x0000, 0xFFFF, 0xFD20 };   // RGB565: black, white, orange
+gpu_set_palette(0, mine, 3);                            // numbers 0 to 2, the others stay
+gpu_rect_filled(0, 0, 200, 100, 2);                     // orange
+```
+
+- The colors of the `INDEX` formats are any of the 65,536 of RGB565. Colors in drawing commands are numbers.
+- Setting a palette changes what is on the screen already, from the next frame on. That is the cheapest animation there is.
+- Each `INDEX` format starts with a palette: the colors of RGB332 and RGB121, or shades of grey. `gpu_set_pixel_format()` brings it back, so it comes first.
+- With two colors that are not both grey the output has 3 bits of red and green and 2 of blue.
+- `DRAW_IMAGE`, `BLEND_RECT` and letters with smooth edges look for the closest color in the palette, or mix two with `gpu_set_dither_mode()`.
+- Sprites (`BLIT_SPRITE`, `DRAW_VRAM_SPRITE`, tiles) have one byte per pixel on all profiles with 8 bits or fewer. Only the framebuffer is packed.
+- Gradients and blend modes calculate with the numbers. They make sense if the palette is a ramp.
+
+Core 1 looks up the colors a few rows ahead of the picture. That takes 10 to 65 % of its time, depending on the profile, which scripts in parallel mode (`SET_VM_MODE` 2) then do not get.
+
 
 ### 10.2 Dither Mode — `gpu_set_dither_mode(mode)`
 
@@ -1573,15 +1630,14 @@ Common constants:
 | Format | Notes |
 |---|---|
 | `MONO8` | 8-bit greyscale; luminance stored in 1 byte; all 3 HSTX channels receive the same value |
-| `INDEX8` | 8-bit palette index; palette lookup not yet implemented — stored as-is |
-| `RGB121` | 4bpp nibble: bits `[3:2]` = G (0–3), `[1]` = R (0–1), `[0]` = B (0–1) |
-| `MONO4` | 4bpp greyscale nibble; replicated to all channels |
-| `INDEX4` | 4bpp palette index |
+| `RGB121` | bit 3 = R (0–1), bits 2 and 1 = G (0–3), bit 0 = B (0–1) |
+| `MONO4`, `MONO2`, `MONO1` | shades of grey from 0, black, to 15, 3 or 1, white |
+| `INDEX8` to `INDEX1` | number of a color in the palette, see §10.1 |
 | `RGB888` | 3 bytes per pixel: `[R][G][B]` |
 
 ### 20.4 Color in Firmware
 
-All colors are passed on the wire as `uint16_t` (2 bytes, little-endian). For 8bpp profiles, only the low 8 bits are used. For 4bpp profiles, only the low 4 bits. The firmware does **no color-space conversion** — the host is responsible for encoding colors in the active pixel format.
+All colors are passed on the wire as `uint16_t` (2 bytes, little-endian). For 8bpp profiles, only the low 8 bits are used. For smaller formats as many bits as a pixel has. The firmware does **no color-space conversion** — the host is responsible for encoding colors in the active pixel format.
 
 The chroma key is always stored as 16-bit RGB565 internally; on 8bpp profiles, only the low 8 bits are compared.
 
@@ -1897,7 +1953,7 @@ A script has its own clip rectangle, blend mode, dithering and transparency sett
 | `0x01`, `0x11` | 56 KB |
 | `0x02` | 52 KB |
 | `0x03` | 120 KB |
-| `0x04`, `0x12` | 60 KB |
+| `0x04`, `0x12`, and most others | 60 KB, see section 6.2 |
 
 About 4 KB of that is reserved. The rest holds the bytecode, the script's variables, and its stack and heap, 16 KB unless `#pragma dynamic` says otherwise.
 
@@ -2307,6 +2363,7 @@ All multi-byte integers are little-endian. All coordinates are signed 16-bit. Op
 | `0x15` | SET_DITHER_MODE | 1 | `[mode(1)]` |
 | `0x16` | ENABLE_FRAME_STATS | 1 | `[enable(1)]` |
 | `0x17` | SET_VM_MODE | 1 | `[mode(1)]` |
+| `0x18` | SET_PALETTE | 3–513 | `[first(1)][RGB565(2)]…` |
 | `0x20` | PUSH_CLIP_RECT | 8 | `[x(2)][y(2)][w(2)][h(2)]` |
 | `0x21` | POP_CLIP_RECT | 0 | *(empty)* |
 | `0x22` | SET_BLEND_MODE | 1 | `[mode(1)]` |
@@ -2440,7 +2497,7 @@ for (;;) {                                         // at least every 10 ms or so
 - `queued` and `capacity` are in samples per channel; the `count` of `gpu_audio_write()` includes both channels, which alternate.
 - What does not fit in the buffer is lost, so ask first.
 - Playing starts when a quarter of the capacity is queued. When the buffer runs empty there is silence until a quarter is queued again, and `underruns` goes up.
-- The buffer takes memory that the profile left over, up to 16 KB. On profile `0x02` there is room for 43 ms of mono at 48 kHz, on `0x03` with 32 kHz for only 16 ms. `gpu_audio_config()` fails with `ERR_OUT_OF_MEMORY` if there is no room at all, which happens if a script heap takes the rest.
+- The buffer takes memory that the profile left over, up to 16 KB. On profile `0x02` there is room for 43 ms of mono at 48 kHz, on `0x03` with 32 kHz for only 16 ms. The profiles marked with a dash in section 6.2 have no sound. `gpu_audio_config()` fails with `ERR_OUT_OF_MEMORY` if there is no room at all, which happens if a script heap takes the rest.
 - `gpu_audio_config_in_vram()` puts the buffer into VRAM instead: `bytes` is a power of two from 1024 to 65536. Do not use that part of VRAM for anything else. Samples wait in line behind all drawing that was sent before them, so the buffer has to last longer than your slowest picture takes to draw. 8 KB are 85 ms of mono at 48 kHz.
 - The answer of `gpu_audio_get_state()` waits for all drawing that was sent before. If that takes too long, ask once a second and compute the rest from the time. Round so that you never send more than fits: a lost sample is a click.
 - Without sound the signal is DVI, with it HDMI. The monitor may go dark for a moment at the change.
