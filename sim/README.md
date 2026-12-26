@@ -7,6 +7,7 @@ demo and host SDK**, and measures what a monitor would see. No hardware needed.
 python sim/run.py             # build everything and run all tests (about two minutes)
 python sim/run.py --shots     # also save monitor captures to sim/out/shots
 python sim/run.py --seeds 100 # more random stress
+python sim/calibrate.py       # compare with firmware that ran on the board
 ```
 
 Needs PlatformIO, Rust and Zig on Windows, and next to `PicoGPU`: `PicoGPU_Demo`
@@ -89,10 +90,33 @@ cd sim
 
 Every module was checked against the RP2350 datasheet (RP-008373-DS-4), the
 Armv8-M manual (DDI0553A.d), the Cortex-M33 manual, the pico-sdk and the DVI
-specification. The only comparison with real hardware so far: run against the
-firmware from before the video fix (`25818a1`), it does what the board did,
-`0x00000000` capabilities, 1 of 10 error tests, and a stable picture only on
-profile `0x02`.
+specification. When the documents and the board disagree with the simulator, the
+simulator is wrong: fix it, never the firmware.
+
+**Compared with the board.** `calibrate.py` rebuilds firmware from the git history
+that ran on the hardware and checks that the outcome is the same here:
+
+| Firmware | Board | Simulator |
+|---|---|---|
+| hagl demos: 320x180 and 640x360 at 720p, 640x480 | picture | picture |
+| Original PicoGPU, TE scene on profile `0x02` | picture (photo) | picture |
+| Original PicoGPU, scenes on profile `0x01` | mostly "No Signal" | no picture |
+| Original PicoGPU, queries | `0x00000000`, 1 of 10 error tests | the same |
+
+These do not match, or cannot be checked:
+
+- The hagl demo made a real monitor lose sync during scene changes, while a USB
+  capture card was fine. Here the data stream has no gap in 21 s with four scene
+  changes, so the cause is probably electrical, which is not modelled.
+- A photo of the original firmware shows `0x02` in the profile parade, right after
+  `0x01`. Here that switch fails, because aborting two chained DMA channels starts
+  them again (erratum RP2350-E5). With `--no-e5` it works in every run. Either the
+  board escaped the erratum, or `0x01` still had a picture before the switch.
+  Today's firmware does not abort running channels.
+- `HANDOFF.md` lists 720p profiles of the original firmware as visible. Counted
+  by the datasheet's own rules, its scaling loop needs 28 us for every 22 us line
+  at 720p, so that cannot have been a correct signal.
+- No firmware with DMA scan-out has run on the board yet.
 
 **Checked against numbers or an independent reference:**
 
@@ -165,6 +189,7 @@ measure your board, and monitor quirks are not modelled at all.
 | `isa.py`, `host/isa.c` | Instruction check against this PC |
 | `src/host.rs`, `host/` | ESP32 side: SPI waveforms and the Arduino shim |
 | `src/main.rs`, `vmtest.rs`, `run.py` | Test scenarios and runner |
+| `calibrate.py` | Comparison with firmware that ran on the board |
 | `scripts/` | Pawn scripts used by the tests |
 
 An instruction or peripheral that is not modelled stops the run with an error

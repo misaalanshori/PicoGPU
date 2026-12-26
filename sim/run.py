@@ -39,7 +39,7 @@ def build_sim():
     return run(["cargo", "build", "--release"], cwd=SIM)
 
 
-def build_demo(demo, dll="demo.dll", link_packets=6):
+def build_demo(demo, dll="demo.dll", link_packets=6, extra=()):
     """Compile the ESP32 demo and host SDK natively, as a DLL the simulator loads.
 
     The boot link test is shortened, since every demo test goes through it; one
@@ -48,7 +48,7 @@ def build_demo(demo, dll="demo.dll", link_packets=6):
     shutil.rmtree(obj, ignore_errors=True)
     obj.mkdir(parents=True)
     host, src, sdk = SIM / "host", demo / "src", demo / "lib/host_sdk"
-    flags = ["-target", "x86_64-windows-gnu", "-O2", "-w", f"-DLINK_TEST_PACKETS={link_packets}", f"-I{host}", f"-I{src}", f"-I{sdk}"]
+    flags = ["-target", "x86_64-windows-gnu", "-O2", "-w", f"-DLINK_TEST_PACKETS={link_packets}", f"-I{host}", f"-I{src}", f"-I{sdk}", *extra]
     cpp = ["-x", "c++", "-nostdinc++", "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics"]
     app = [f for f in sorted(src.glob("*.cpp")) if f.name != "main.cpp"]  # hooks.cpp includes main.cpp
     files = [host / "hooks.cpp", *app, *sorted((src / "scenes").glob("*.cpp"))]

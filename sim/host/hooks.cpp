@@ -41,6 +41,8 @@ EXPORT int sdk_ready(uint32_t ms) { return gpu_wait_ready(ms); }
 #endif
 EXPORT void sdk_hal_init() { gpu_hal_init(); }
 
+#ifndef OLD_SDK
+
 // Scripts (`picogpu-sim vm`)
 EXPORT int vm_load(const uint8_t *d, uint32_t n) { return gpu_load_procedure(0, d, n); }
 EXPORT void vm_exec(const char *name, const int32_t *a, uint8_t n) { gpu_exec_procedure(name, a, n); }
@@ -105,3 +107,4 @@ EXPORT void vm_reference(int blits) {
     gpu_replace_color(0x55, 0x99);
     gpu_scroll_screen(3, -2, 0, 0);
 }
+#endif
