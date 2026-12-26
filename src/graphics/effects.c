@@ -3,9 +3,10 @@
 //   1. Bounds check
 //   2. Scissor test  ← Phase 2
 //   3. Chroma key
-//   4. Dithering     ← Phase 2  (H2 fix: per-channel, not raw packed-byte)
-//   5. Blend mode    ← Phase 2
-//   6. Framebuffer write
+//   4. Blend mode    ← Phase 2
+//   5. Framebuffer write
+// Dithering spreads rounding errors, so it happens where a colour is rounded: in
+// effect_pack(), which gradients use. A colour that arrives packed is exact.
 
 #include "effects.h"
 #include "scissor.h"
@@ -40,48 +41,41 @@ static const uint8_t s_bayer4[4][4] = {
 };
 
 // =============================================================================
-// Dithering helpers — per-channel (H2 fix)
+// Colours with a fraction, for gradients
 // =============================================================================
-// Bias a single channel value, clamping to max_val.
-static inline uint8_t _channel_bias(uint8_t ch_val, uint8_t max_val, uint8_t bias) {
-    uint16_t v = (uint16_t)ch_val + (uint16_t)bias;
-    return (v >= (uint16_t)max_val) ? max_val : (uint8_t)v;
+// Highest value of each channel in the active format. Formats other than RGB
+// have one channel.
+static void channel_max(int max[3]) {
+    if (g_fb_bpp == 16) { max[0] = 31; max[1] = 63; max[2] = 31; }
+    else if (g_state.active_pixel_format == PIXEL_FORMAT_RGB332) { max[0] = 7; max[1] = 7; max[2] = 3; }
+    else { max[0] = 255; max[1] = 0; max[2] = 0; }
 }
 
-// Apply Bayer dither to a packed RGB332 byte.
-// RGB332: R[7:5]=3b, G[4:2]=3b, B[1:0]=2b
-// bayer_val must be normalised to 0-15.
-static inline uint8_t dither_rgb332(uint8_t val, uint8_t bayer_val) {
-    uint8_t r = (val >> 5) & 0x07u;  // 3-bit [0..7]
-    uint8_t g = (val >> 2) & 0x07u;  // 3-bit [0..7]
-    uint8_t b =  val       & 0x03u;  // 2-bit [0..3]
-    // Scale bayer_val (0-15) into per-channel biases:
-    //   3-bit channel: bias = bayer_val >> 1  (0-7)
-    //   2-bit channel: threshold at 8/16      (0 or 1)
-    uint8_t bias3 = bayer_val >> 1;
-    uint8_t bias2 = (bayer_val >= 8u) ? 1u : 0u;
-    r = _channel_bias(r, 7u,  bias3);
-    g = _channel_bias(g, 7u,  bias3);
-    b = _channel_bias(b, 3u,  bias2);
-    return (uint8_t)((r << 5) | (g << 2) | b);
+void effect_unpack(uint16_t color, float ch[3]) {
+    int max[3];
+    channel_max(max);
+    ch[0] = ch[1] = ch[2] = 0.0f;
+    if (g_fb_bpp == 16) { ch[0] = (float)(color >> 11); ch[1] = (float)((color >> 5) & 63u); ch[2] = (float)(color & 31u); }
+    else if (max[1])    { ch[0] = (float)((color >> 5) & 7u); ch[1] = (float)((color >> 2) & 7u); ch[2] = (float)(color & 3u); }
+    else                { ch[0] = (float)(color & 0xFFu); }
 }
 
-// Apply Bayer dither to a packed RGB565 16-bit pixel.
-// RGB565: R[15:11]=5b, G[10:5]=6b, B[4:0]=5b
-// bayer_val must be normalised to 0-15.
-static inline uint16_t dither_rgb565(uint16_t val, uint8_t bayer_val) {
-    uint8_t r = (uint8_t)((val >> 11) & 0x1Fu); // 5-bit [0..31]
-    uint8_t g = (uint8_t)((val >>  5) & 0x3Fu); // 6-bit [0..63]
-    uint8_t b = (uint8_t)( val        & 0x1Fu); // 5-bit [0..31]
-    // Scale bayer_val (0-15) into per-channel biases:
-    //   5-bit: bayer >> 3 (0-1)
-    //   6-bit: bayer >> 2 (0-3)
-    uint8_t bias5 = bayer_val >> 3;
-    uint8_t bias6 = bayer_val >> 2;
-    r = _channel_bias(r, 31u, bias5);
-    g = _channel_bias(g, 63u, bias6);
-    b = _channel_bias(b, 31u, bias5);
-    return (uint16_t)(((uint16_t)r << 11) | ((uint16_t)g << 5) | b);
+// What a channel loses when it is cut to a whole number is what dithering
+// spreads over neighbouring pixels: the matrix decides who rounds up.
+uint16_t effect_pack(const float ch[3], int x, int y) {
+    float round_up = 0.5f;
+    if (g_state.dither_mode == DITHER_BAYER2)      round_up = ((float)s_bayer2[y & 1][x & 1] + 0.5f) / 4.0f;
+    else if (g_state.dither_mode == DITHER_BAYER4) round_up = ((float)s_bayer4[y & 3][x & 3] + 0.5f) / 16.0f;
+
+    int max[3], v[3];
+    channel_max(max);
+    for (int i = 0; i < 3; i++) {
+        v[i] = ch[i] > 0.0f ? (int)(ch[i] + round_up) : 0;
+        if (v[i] > max[i]) v[i] = max[i];
+    }
+    if (g_fb_bpp == 16) return (uint16_t)((v[0] << 11) | (v[1] << 5) | v[2]);
+    if (max[1])         return (uint16_t)((v[0] << 5) | (v[1] << 2) | v[2]);
+    return (uint16_t)v[0];
 }
 
 // =============================================================================
@@ -112,24 +106,7 @@ void effect_write_pixel(int16_t x, int16_t y, uint16_t color) {
         if (g_fb_bpp == 16 && color == g_state.chroma_key_color) return;
     }
 
-    // 4. Dithering (Phase 2, spec §6.4) — per-channel to avoid cross-field bleed
-    if (g_state.dither_mode != DITHER_NONE) {
-        // Normalise bayer value to 0-15 for both matrix sizes.
-        // BAYER2 values are 0-3; multiply ×4 to bring into 0-15 range.
-        uint8_t bv;
-        if (g_state.dither_mode == DITHER_BAYER2) {
-            bv = (uint8_t)(s_bayer2[(uint8_t)y & 1u][(uint8_t)x & 1u] << 2u);
-        } else { // DITHER_BAYER4
-            bv = s_bayer4[(uint8_t)y & 3u][(uint8_t)x & 3u];
-        }
-        if (g_fb_bpp == 8) {
-            color = (uint16_t)dither_rgb332((uint8_t)(color & 0xFF), bv);
-        } else {
-            color = dither_rgb565(color, bv);
-        }
-    }
-
-    // 5. Blend mode (spec §6.5) and framebuffer write
+    // 4. Blend mode (spec §6.5) and framebuffer write
     if (g_fb_bpp == 8) {
         uint8_t *px = g_fb_back + (uint32_t)y * g_fb_stride + (uint32_t)x;
         *px = (uint8_t)blend(color, *px);
@@ -170,5 +147,20 @@ void effect_fill_hspan(int16_t x0, int16_t x1, int16_t y, uint16_t color) {
     } else { // 16bpp
         uint16_t *row = (uint16_t *)g_fb_back + (uint32_t)y * g_fb_width;
         for (int x = x0; x <= x1; x++) row[x] = blend(color, row[x]);
+    }
+}
+
+void effect_write_row(int x0, int x1, int y, const uint16_t *color, unsigned mask) {
+    if (y < 0 || y >= g_fb_height || x1 < 0 || x0 >= g_fb_width) return;
+    int16_t from = (int16_t)(x0 < 0 ? 0 : x0), to = (int16_t)(x1 < g_fb_width ? x1 : g_fb_width - 1);
+    if (!clip_span(&from, &to, (int16_t)y)) return;
+    if (g_state.chroma_key_enabled || g_state.blend_mode != BLEND_OVERWRITE) {
+        for (int x = from; x <= to; x++) effect_write_pixel((int16_t)x, (int16_t)y, color[(unsigned)x & mask]);
+    } else if (g_fb_bpp == 8) {
+        uint8_t *row = g_fb_back + (uint32_t)y * g_fb_stride;
+        for (int x = from; x <= to; x++) row[x] = (uint8_t)color[(unsigned)x & mask];
+    } else {
+        uint16_t *row = (uint16_t *)g_fb_back + (uint32_t)y * g_fb_width;
+        for (int x = from; x <= to; x++) row[x] = color[(unsigned)x & mask];
     }
 }

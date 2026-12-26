@@ -88,16 +88,6 @@ void prim_bezier_cubic(const uint8_t *payload, uint16_t len) {
 // PRIM_GRADIENT_RECT (0x13)
 // ---------------------------------------------------------------------------
 
-// Lerp a 16-bit color component-wise (RGB565)
-static inline uint16_t lerp_color_rgb565(uint16_t c0, uint16_t c1, float t) {
-    uint8_t r0 = (c0 >> 11) & 0x1F, g0 = (c0 >> 5) & 0x3F, b0 = c0 & 0x1F;
-    uint8_t r1 = (c1 >> 11) & 0x1F, g1 = (c1 >> 5) & 0x3F, b1 = c1 & 0x1F;
-    uint8_t r  = (uint8_t)((float)r0 + ((float)r1 - (float)r0) * t + 0.5f);
-    uint8_t g  = (uint8_t)((float)g0 + ((float)g1 - (float)g0) * t + 0.5f);
-    uint8_t b  = (uint8_t)((float)b0 + ((float)b1 - (float)b0) * t + 0.5f);
-    return (uint16_t)(((uint16_t)r << 11) | ((uint16_t)g << 5) | b);
-}
-
 void prim_gradient_rect(const uint8_t *payload, uint16_t len) {
     if (len < 14) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
     int16_t  rx  = rd16s_fpu(payload + 1);
@@ -109,26 +99,30 @@ void prim_gradient_rect(const uint8_t *payload, uint16_t len) {
     uint8_t  dir = payload[13];
     if (rw <= 0 || rh <= 0) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
 
-    if (dir == 1) {
-        // Vertical: each row gets a uniform color
-        const int first = ry < 0 ? -ry : 0, last = g_fb_height - ry;
-        for (int dy = first; dy < rh && dy < last; dy++) {
-            float t = (rh > 1) ? (float)dy / (float)(rh - 1) : 0.0f;
-            uint16_t col = lerp_color_rgb565(c0, c1, t);
-            const int right = rx + rw - 1;
-            effect_fill_hspan(rx, (int16_t)(right < g_fb_width ? right : g_fb_width - 1), (int16_t)(ry + dy), col);
+    float from[3], to[3];
+    effect_unpack(c0, from);
+    effect_unpack(c1, to);
+    const int steps = (dir == 1 ? rh : rw) - 1;
+    const int top  = ry < 0 ? -ry : 0, bottom = rh < g_fb_height - ry ? rh : g_fb_height - ry;
+    const int left = rx < 0 ? -rx : 0, right  = rw < g_fb_width  - rx ? rw : g_fb_width  - rx;
+
+    // Across the gradient the dither matrix repeats every 4 pixels
+    uint16_t (*const rows)[640] = (void *)g_draw_scratch;  // sideways: 4 rows of the widest profile
+    _Static_assert(4 * sizeof(*rows) <= sizeof(g_draw_scratch), "4 rows");
+    const int first = dir == 1 ? top : left, last = dir == 1 ? bottom : right;
+    for (int i = first; i < last; i++) {
+        const float t = steps > 0 ? (float)i / (float)steps : 0.0f;
+        const float ch[3] = { from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t, from[2] + (to[2] - from[2]) * t };
+        if (dir == 1) {
+            uint16_t color[4];
+            for (int x = 0; x < 4; x++) color[x] = effect_pack(ch, x, ry + i);
+            effect_write_row(rx, rx + rw - 1, ry + i, color, 3);
+        } else {
+            for (int y = 0; y < 4; y++) rows[y][rx + i] = effect_pack(ch, rx + i, y);
         }
-    } else {
-        // Horizontal: each column gets a uniform color, iterate rows per column
-        const int top = ry < 0 ? -ry : 0, bottom = g_fb_height - ry;
-        const int first = rx < 0 ? -rx : 0, last = g_fb_width - rx;
-        for (int dx = first; dx < rw && dx < last; dx++) {
-            float t = (rw > 1) ? (float)dx / (float)(rw - 1) : 0.0f;
-            uint16_t col = lerp_color_rgb565(c0, c1, t);
-            for (int dy = top; dy < rh && dy < bottom; dy++) {
-                effect_write_pixel((int16_t)(rx + dx), (int16_t)(ry + dy), col);
-            }
-        }
+    }
+    if (dir != 1) {
+        for (int y = ry + top; y < ry + bottom; y++) effect_write_row(rx, rx + rw - 1, y, rows[y & 3], ~0u);
     }
     coprocessor_set_error(ERR_OK);
 }
@@ -153,16 +147,10 @@ void prim_triangle_gradient(const uint8_t *payload, uint16_t len) {
     float denom = (float)((int64_t)(y1 - y2) * (x0 - x2) + (int64_t)(x2 - x1) * (y0 - y2));
     if (denom == 0.0f) { coprocessor_set_error(ERR_OK); return; } // degenerate triangle
 
-    // Decompose vertex colors into RGB565 channels
-    float r0 = (float)((c0 >> 11) & 0x1F);
-    float g0 = (float)((c0 >>  5) & 0x3F);
-    float b0 = (float)( c0        & 0x1F);
-    float r1 = (float)((c1 >> 11) & 0x1F);
-    float g1 = (float)((c1 >>  5) & 0x3F);
-    float b1 = (float)( c1        & 0x1F);
-    float r2 = (float)((c2 >> 11) & 0x1F);
-    float g2 = (float)((c2 >>  5) & 0x3F);
-    float b2 = (float)( c2        & 0x1F);
+    float v0[3], v1[3], v2[3];
+    effect_unpack(c0, v0);
+    effect_unpack(c1, v1);
+    effect_unpack(c2, v2);
 
     // Compute bounding box
     int16_t xmin = x0 < x1 ? (x0 < x2 ? x0 : x2) : (x1 < x2 ? x1 : x2);
@@ -185,11 +173,9 @@ void prim_triangle_gradient(const uint8_t *payload, uint16_t len) {
             float w1 = (float)n1 / denom;
             float w2 = 1.0f - w0 - w1;
             if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
-            uint8_t r = (uint8_t)(w0 * r0 + w1 * r1 + w2 * r2 + 0.5f);
-            uint8_t g = (uint8_t)(w0 * g0 + w1 * g1 + w2 * g2 + 0.5f);
-            uint8_t b = (uint8_t)(w0 * b0 + w1 * b1 + w2 * b2 + 0.5f);
-            uint16_t col = (uint16_t)(((uint16_t)r << 11) | ((uint16_t)g << 5) | b);
-            effect_write_pixel((int16_t)px, (int16_t)py, col);
+            float ch[3];
+            for (int i = 0; i < 3; i++) ch[i] = w0 * v0[i] + w1 * v1[i] + w2 * v2[i];
+            effect_write_pixel((int16_t)px, (int16_t)py, effect_pack(ch, px, py));
         }
     }
     coprocessor_set_error(ERR_OK);
