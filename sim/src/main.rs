@@ -202,6 +202,7 @@ fn cmd_run(o: Opts) {
     for e in m.events.iter().take(8) { println!("  {:8.1} ms: {}", e.t as f64 / FS_PER_MS as f64, e.what) }
     for w in s.soc.warnings.iter().take(8) { println!("  warn: {}", w) }
     if let Some(f) = s.fault() { println!("  FAULT: {}", f) }
+    if o.serial { print!("{}", String::from_utf8_lossy(&s.soc.usb.log)) }
     println!("{}", if m.locked && q.bad_cmds + q.underruns == 0 { "PICTURE" } else { "NO PICTURE" });
 }
 
