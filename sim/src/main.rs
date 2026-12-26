@@ -163,7 +163,7 @@ fn serial_matches(h: &mut Host) -> Result<usize, String> {
 fn video_line(h: &Host, from: (u64, u64, u64)) -> String {
     let m = &h.sim.soc.hstx.mon;
     let mode = m.mode.map_or("-", |m| m.name);
-    format!("{} frames ok {} bad {} underruns {} {}", mode, m.ok - from.0, m.bad - from.1, h.sim.soc.hstx.underruns - from.2, if m.locked { "LOCKED" } else { "NO SIGNAL" })
+    format!("{} frames ok {} bad {} underruns {} {}{}", mode, m.ok - from.0, m.bad - from.1, h.sim.soc.hstx.underruns - from.2, if m.locked { "LOCKED" } else { "NO SIGNAL" }, m.deviation.as_ref().map_or(String::new(), |d| format!("  DEVIATION: {}", d)))
 }
 
 fn counters(h: &Host) -> (u64, u64, u64) {
@@ -405,6 +405,7 @@ fn cmd_stress(o: Opts) {
     let _ = bad0;
     if h.sim.soc.contention_pins != 0 { errs.push(format!("pins driven from both ends: {:#x}", h.sim.soc.contention_pins)) }
     if h.undriven_reads != 0 { errs.push(format!("{} MISO bits read while the GPU was not driving", h.undriven_reads)) }
+    if let Some(d) = &h.sim.soc.hstx.mon.deviation { errs.push(d.clone()) }
     if h.sim.reboots != 0 { errs.push(format!("{} reboots", h.sim.reboots)) }
     if let Some(f) = h.sim.fault() { errs.push(f.clone()) }
     for w in h.sim.soc.warnings.iter().take(5) { errs.push(format!("warning: {}", w)) }

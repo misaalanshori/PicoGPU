@@ -157,7 +157,7 @@ def judge(name, code, text):
         good = bool(rows) and all(int(ok) > 10 and bad == under == "0" and lock == "LOCKED" for ok, bad, under, lock in rows)
         if name.startswith("profile") and "correct lines" not in text:
             return False
-        return good and "FAIL" not in text and "FAULT" not in text and "warn:" not in text
+        return good and "DEVIATION" not in text and "FAIL" not in text and "FAULT" not in text and "warn:" not in text
     return "PASS" in text
 
 
