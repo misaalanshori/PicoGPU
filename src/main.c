@@ -15,9 +15,9 @@
 //   to keep XIP at ≤108 MHz.
 //
 // USB serial logging:
-//   stdio_usb_init() is called before hw_init_all() at default clocks.
-//   clk_usb remains at 48 MHz after hw_init_all() (sourced from pll_sys,
-//   not pll_usb — pll_usb is repurposed for HSTX). USB CDC survives.
+//   stdio_usb_init() is called after hw_init_clocks(): a USB controller whose
+//   clock is switched while a computer talks to it can stop answering for good.
+//   clk_usb comes from pll_sys, as pll_usb is repurposed for HSTX.
 //   Boot waits up to 6 s for a serial monitor and continues once one connects.
 //   All GPU_LOG() calls are on Core 0, outside interrupt context.
 
@@ -91,7 +91,7 @@ static void core1_entry(void) {
 }
 
 // =============================================================================
-// hw_init_all — full hardware init in the mandated order (TIP §6.1)
+// hw_init_clocks, hw_init_all — full hardware init in the mandated order (TIP §6.1)
 //
 // CRITICAL ORDER:
 //   1. VREG voltage set BEFORE raising frequency.
@@ -99,13 +99,13 @@ static void core1_entry(void) {
 //   3. pll_sys to target frequency.
 //   4. clk_usb / clk_adc re-routed to keep 48 MHz (from pll_sys, not pll_usb).
 //   5. clk_hstx stopped; pll_usb is now free for SYSTEM_CONFIG to tune.
+//   6. USB serial starts (main); nothing changes its clock from here on.
 //   7. DMA bus priority elevated (must precede DMA channel configuration).
 //   8. GPU peripheral init (display HAL → SPI slave → protocol).
 // =============================================================================
-static void hw_init_all(void) {
+static void hw_init_clocks(void) {
 
     // ── Step 1: Voltage ─────────────────────────────────────────────────────
-    GPU_LOG("[hw_init] Step 1: VREG voltage");
 #if CPU_SPEED_FAST
     // 432 MHz @ 1.40 V — user-validated overclock.
     // NOTE: vreg_disable_voltage_limit() bypasses the SDK guardrail that
@@ -119,11 +119,9 @@ static void hw_init_all(void) {
     // If spec compliance is required, set CPU_SPEED_FAST=0 instead.
     vreg_disable_voltage_limit();
     vreg_set_voltage(VREG_VOLTAGE_1_40);
-    GPU_LOG("[hw_init] VREG = 1.40V (432MHz overclock mode)");
 #else
     // 384 MHz @ 1.30 V (spec §2.1 maximum — within documented safe envelope)
     vreg_set_voltage(VREG_VOLTAGE_1_30);
-    GPU_LOG("[hw_init] VREG = 1.30V (384MHz spec mode)");
 #endif
     sleep_ms(20);  // allow VREG to settle
 
@@ -131,7 +129,6 @@ static void hw_init_all(void) {
     // Must be done BEFORE pll_sys is raised above ~200 MHz.
     // Divider 4 → flash sees sys_clk/4 = 432/4 = 108 MHz (below 150 MHz limit).
     // The "read once to force cache fill" is required to safely modify QMI timing.
-    GPU_LOG("[hw_init] Step 2: QMI divider = 4");
     qmi_hw->m[0].timing = (qmi_hw->m[0].timing & ~(uint32_t)0xFF) | 4u;
 
     // Force a flash read to bring the modified XIP config into effect
@@ -139,20 +136,15 @@ static void hw_init_all(void) {
     (void)*flash_ptr;
 
     // ── Step 3: pll_sys → clk_sys ───────────────────────────────────────────
-    GPU_LOG("[hw_init] Step 3: set_sys_clock_khz");
 #if CPU_SPEED_FAST
     set_sys_clock_khz(432000, true);   // 432 MHz
-    GPU_LOG("[hw_init] clk_sys = 432 MHz");
 #else
     set_sys_clock_khz(384000, true);   // 384 MHz
-    GPU_LOG("[hw_init] clk_sys = 384 MHz");
 #endif
 
     // ── Step 4: clk_usb and clk_adc from pll_sys (48 MHz each) ─────────────
     // pll_usb will be repurposed for HSTX, so USB/ADC must derive from pll_sys.
     // 432 / 9 = 48 MHz; 384 / 8 = 48 MHz.
-    // USB CDC remains alive: clk_usb source is changed BEFORE pll_usb is touched.
-    GPU_LOG("[hw_init] Step 4: clk_usb + clk_adc → pll_sys (48MHz)");
 #if CPU_SPEED_FAST
     clock_configure(clk_usb, 0,
         CLOCKS_CLK_USB_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,
@@ -172,8 +164,15 @@ static void hw_init_all(void) {
     // ── Step 5: park clk_hstx ───────────────────────────────────────────────
     // pll_usb is now free. SYSTEM_CONFIG tunes it for the selected profile and
     // starts clk_hstx (display_rp2350_apply_profile).
-    GPU_LOG("[hw_init] Step 5: clk_hstx stopped until SYSTEM_CONFIG");
     clock_stop(clk_hstx);
+}
+
+static void hw_init_all(void) {
+#if CPU_SPEED_FAST
+    GPU_LOG("[hw_init] Steps 1-6: VREG = 1.40V, clk_sys = 432 MHz (overclock mode), clk_usb from pll_sys");
+#else
+    GPU_LOG("[hw_init] Steps 1-6: VREG = 1.30V, clk_sys = 384 MHz (spec mode), clk_usb from pll_sys");
+#endif
 
     // ── Step 7: DMA bus priority (before ANY DMA channel is configured) ─────
     // Prevents HSTX timing glitches when Core 0 hammers SRAM with pixel writes.
@@ -223,10 +222,11 @@ int main(void) {
     gpio_put(PIN_BUSY, 1);
     gpio_set_dir(PIN_BUSY, GPIO_OUT);
 
-    // ── USB CDC serial init (at default ~150 MHz boot clocks) ───────────────
-    // Must be before hw_init_all() so that the wait below and all boot logs
-    // are visible. clk_usb will be kept at 48 MHz throughout hw_init_all()
-    // (rerouted from pll_sys before pll_usb is repurposed for HSTX).
+    hw_init_clocks();
+
+    // ── USB CDC serial init ─────────────────────────────────────────────────
+    // After the clocks, which it would not survive changing, and before
+    // hw_init_all(), so that the wait below and all boot logs are visible.
     stdio_usb_init();
 
 #ifdef GPU_LOGGING_ENABLED
