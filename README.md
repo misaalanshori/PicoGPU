@@ -191,7 +191,7 @@ main.c
 │   │   ├── graphics/primitives_fpu.c  — FPU: Bézier, gradient, Gouraud
 │   │   ├── graphics/blit.c            — BLIT_SPRITE, DRAW_VRAM_SPRITE
 │   │   ├── graphics/text.c            — Bitmap font rendering
-│   │   ├── graphics/effects.c         — Pixel write pipeline (dither, blend, scissor)
+│   │   ├── graphics/effects.c         — Pixel write pipeline (scissor, blend), dithering
 │   │   ├── graphics/scissor.c         — Clip rect stack (depth 8)
 │   │   ├── graphics/region.c          — Copy, scroll, replace, tilemap
 │   │   ├── graphics/nine_patch.c      — 9-slice scalable panels
@@ -214,12 +214,13 @@ Every pixel written by a drawing command passes through this gate order in `effe
 1. Bounds check    — clip to framebuffer extents
 2. Scissor test    — clip to active clip rect
 3. Chroma key      — skip if pixel matches chroma key color (transparency)
-4. Dithering       — per-channel Bayer bias (if DITHER_BAYER2/4 active)
-5. Blend mode      — XOR / OR / AND / OVERWRITE
-6. Framebuffer write
+4. Blend mode      — XOR / OR / AND / OVERWRITE
+5. Framebuffer write
 ```
 
-**Fast path:** filled primitives and `FILL_SCREEN` use `effect_fill_hspan()` — scissor-clipped `memset`. Dithering, blend mode, and chroma key are **not** applied to span fills.
+Dithering comes earlier: gradients compute colors with a fraction, and `effect_pack()` spreads the rounding error over a Bayer pattern. A color sent by the host is exact and is never changed.
+
+**Fast path:** filled primitives write whole rows with `effect_fill_hspan()`, clipped and with the blend mode, but without chroma key. `FILL_SCREEN` overwrites everything.
 
 ### Video Output
 

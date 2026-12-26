@@ -561,7 +561,7 @@ void gpu_set_dither_mode(uint8_t mode);
 | `0x01` | DITHER_BAYER2 | 2×2 Bayer ordered dither |
 | `0x02` | DITHER_BAYER4 | 4×4 Bayer ordered dither |
 
-Applied transparently to all pixel writes. Dramatically improves perceived color depth at 8bpp and sub-byte formats. Zero extra SRAM. See §21.
+Applies where the GPU rounds a color to the framebuffer format: `GRADIENT_RECT` and `TRIANGLE_GRADIENT`. Colors you pass in are already exact and never change. Zero extra SRAM. See §21.
 
 ### 10.3 Blend Mode — `gpu_set_blend_mode(mode)`
 
@@ -576,7 +576,9 @@ void gpu_set_blend_mode(uint8_t mode);
 | `0x02` | BLEND_OR | Destination = Destination OR Source |
 | `0x03` | BLEND_AND | Destination = Destination AND Source |
 
-Applied to all pixel writes. Default: OVERWRITE. Chroma key check happens before blend; transparent pixels are not written regardless of blend mode.
+Applied to all pixel writes, filled shapes included. Only `FILL_SCREEN` and the strip uncovered by `SCROLL_SCREEN` always overwrite. Default: OVERWRITE. Chroma key check happens before blend; transparent pixels are not written regardless of blend mode.
+
+Filled shapes, rectangles, triangles, lines and text write each of their pixels once, so drawing the same shape twice with XOR restores what was there. The outlines of circles, ellipses and rounded rectangles, and curves that cross themselves, touch some pixels twice and leave small gaps in XOR mode.
 
 ---
 
@@ -766,7 +768,7 @@ void gpu_bezier_quad(int16_t x0, int16_t y0,   // start point
                      uint16_t color);
 ```
 
-Higher `steps` = smoother curve, more GPU computation. For a 320×240 display, 16–32 steps gives smooth results for typical UI curves.
+The curve is drawn as `steps` connected lines. Higher `steps` = smoother curve, more GPU computation. For a 320×240 display, 16–32 steps gives smooth results for typical UI curves.
 
 **Payload:** `[0x11][x0(2)][y0(2)][cx(2)][cy(2)][x1(2)][y1(2)][steps(1)][color(2)]` — 16 bytes.
 
@@ -790,7 +792,7 @@ void gpu_gradient_rect(int16_t x, int16_t y, int16_t w, int16_t h,
                        uint8_t direction);   // GPU_GRADIENT_HORIZONTAL (0) or GPU_GRADIENT_VERTICAL (1)
 ```
 
-Linear gradient fill. `c0` = start color, `c1` = end color. Colors are interpolated per-pixel using FPU. In RGB565, each channel is interpolated independently.
+Linear gradient fill. `c0` = start color, `c1` = end color. Both are colors of the active pixel format. Each channel is interpolated independently using the FPU, then rounded to the framebuffer format; set a dither mode (§21) to hide the steps between the few colors of an 8bpp profile.
 
 **Payload:** `[0x13][x(2)][y(2)][w(2)][h(2)][c0(2)][c1(2)][direction(1)]` — 14 bytes.
 
@@ -818,7 +820,7 @@ void gpu_fill_screen(uint16_t color);
 
 Fills the **entire framebuffer** with `color`, **ignoring the active scissor rect**. The fastest way to clear the screen. Use this instead of drawing a fullscreen rectangle when you want absolute fill speed.
 
-> **Pipeline note:** `FILL_SCREEN` calls `effect_fill_hspan()` internally, which performs a scissor-clipped `memset`. Unlike `effect_write_pixel()`, it **bypasses dithering and blend mode** — the write is always a raw overwrite regardless of the active dither and blend settings. This makes it faster but means dither/blend are not applied to the fill color.
+> **Pipeline note:** `FILL_SCREEN` is a plain `memset` of the whole framebuffer: clip rect, chroma key and blend mode do not apply. The 640×480 profile is cleared in well under a millisecond.
 
 ### 12.2 `BLIT_SPRITE` — Stream Pixel Data Directly
 
@@ -842,7 +844,7 @@ Streams raw pixel data from the host directly to the framebuffer. The GPU does n
 - 8bpp: ≈ 63×63 pixels per packet (but the SDK row-chunks so the total sprite can be any size)
 - 16bpp: ≈ 45×45 pixels per packet
 
-Because `BLIT_SPRITE` has **no byte_offset field** in its wire format, the SDK works around this by sending multiple packets with different `y` values (row-based chunking). This works for sprites of any height, but any single row of pixel data must still fit in one packet. For sprites wider than ≈4089 pixels at 8bpp (or ≈2044 pixels at 16bpp), use `UPLOAD_VRAM` + `DRAW_VRAM_SPRITE` instead.
+Because `BLIT_SPRITE` has **no byte_offset field** in its wire format, the SDK works around this by sending multiple packets with different `y` values (row-based chunking). This works for uncompressed sprites of any height, but any single row of pixel data must still fit in one packet. For sprites wider than ≈4089 pixels at 8bpp (or ≈2044 pixels at 16bpp), use `UPLOAD_VRAM` + `DRAW_VRAM_SPRITE` instead.
 
 **The clip rect applies.** Pixels outside the current clip rect are silently discarded.
 
@@ -859,7 +861,8 @@ Writes `byte_count` bytes of data into the GPU's VRAM (sprite cache) starting at
 
 - `byte_offset` — byte position within VRAM (0 = start of sprite cache). Use `gpu_get_vram_used()` to find the current end of allocated data.
 - `rle_flag` — `GPU_BLIT_RAW` or `GPU_BLIT_RLE`.
-- Data is automatically chunked by the SDK (4087 bytes per chunk maximum).
+- `byte_count` — size of `data`. For RLE this is the compressed size; the SDK works out how much VRAM it fills. `gpu_get_vram_used()` counts the unpacked bytes.
+- Data is automatically chunked by the SDK (4087 bytes per chunk maximum, RLE data between two tokens).
 - Multiple chunks may be sent to fill large sprites — the GPU writes each chunk at `byte_offset + chunk_start`.
 
 ```c
@@ -1210,7 +1213,9 @@ void gpu_copy_region(int16_t src_x, int16_t src_y, int16_t w, int16_t h,
 
 Copies a rectangular region of the framebuffer from `(src_x, src_y)` to `(dst_x, dst_y)`. `flags = GPU_REGION_FLAGS_WRAP` enables wrapping at framebuffer edges. `flags = GPU_REGION_FLAGS_NONE` for a plain copy.
 
-Overlapping regions: behavior is defined (row-order copy). Copy from bottom-right to avoid corruption when moving a region down or right.
+Source and destination may overlap: the destination always receives what the source held before the copy.
+
+> `GPU_REGION_FLAGS_WRAP` is accepted but not implemented yet; the copy is cut off at the edges. `SCROLL_SCREEN` does wrap.
 
 ### 17.2 Scroll Screen
 
@@ -1453,7 +1458,9 @@ The chroma key is always stored as 16-bit RGB565 internally; on 8bpp profiles, o
 
 ## 21. Dithering
 
-Bayer ordered dithering is applied **transparently to all pixel writes** when enabled. It improves apparent color depth by spatially distributing quantization error.
+With dithering enabled, gradients use a Bayer pattern of the two nearest colors instead of rounding to one of them. It improves apparent color depth by spatially distributing quantization error.
+
+A color that you pass to a command is already in the framebuffer format. It has no error to distribute and appears exactly as given, with or without dithering.
 
 ```c
 gpu_set_dither_mode(0x01);  // 2×2 Bayer (4 threshold levels)
@@ -1461,9 +1468,9 @@ gpu_set_dither_mode(0x02);  // 4×4 Bayer (16 threshold levels — recommended)
 gpu_set_dither_mode(0x00);  // Off (default)
 ```
 
-**Effect:** A gradient that would show obvious banding at 8bpp (256 colors) appears smooth and continuous with 4×4 dithering. Most effective on gradients and large flat-color areas. Has no effect on 24bpp (no quantization).
+**Effect:** A gradient that would show obvious banding at 8bpp (256 colors) appears smooth and continuous with 4×4 dithering. It affects `GRADIENT_RECT` and `TRIANGLE_GRADIENT`. Has no effect on 24bpp (no quantization).
 
-**Cost:** Zero extra SRAM. Minimal CPU overhead (one lookup per pixel write). No per-frame configuration needed — set it once and forget it.
+**Cost:** Zero extra SRAM. Minimal CPU overhead (one lookup per pixel of a gradient). No per-frame configuration needed — set it once and forget it.
 
 **Recommendation:** Use `DITHER_BAYER4` by default in all 8bpp sessions.
 
@@ -1474,8 +1481,9 @@ gpu_set_dither_mode(0x00);  // Off (default)
 The GPU maintains a global chroma key color and enable flag.
 
 ```c
-// Set the transparent color (default: 0xF81F = magenta in RGB565)
-gpu_set_chroma_key(0xF81F);
+// Set the transparent color, in the active pixel format
+gpu_set_chroma_key(0xF81F);   // 16bpp: magenta in RGB565 (the default)
+gpu_set_chroma_key(0xE3);     // 8bpp:  magenta in RGB332
 
 // Enable transparency check (default: DISABLED after every RESET)
 gpu_enable_transparency(true);
@@ -1489,7 +1497,7 @@ gpu_enable_transparency(false);
 **Behavior when enabled:**
 - During any pixel write (primitive, blit, text), if the source pixel exactly matches the chroma key color, the pixel is **not written** — the destination pixel is unchanged.
 - Comparison is bitwise — no color-space awareness, no tolerance.
-- On 8bpp profiles, only the low 8 bits of the 16-bit key are compared.
+- On 8bpp profiles, only the low 8 bits of the 16-bit key are compared. The default `0xF81F` then means `0x1F`, a cyan, **not** magenta: set the key yourself.
 - Applies to `BLIT_SPRITE`, `DRAW_VRAM_SPRITE`, all primitives, and text.
 - Does **not** apply to `FILL_SCREEN` (which always fills unconditionally).
 
@@ -1497,7 +1505,7 @@ gpu_enable_transparency(false);
 
 ```c
 // Use magenta as the transparent color in your sprite sheets
-gpu_set_chroma_key(GPU_CHROMA_KEY_DEFAULT);  // 0xF81F
+gpu_set_chroma_key(0xE3);  // exactly the value your 8bpp sprites use; 0xF81F at 16bpp
 gpu_enable_transparency(true);
 
 // Blit sprite with magenta pixels left transparent:
@@ -1578,7 +1586,9 @@ Emits `COUNT` copies of `color`. `COUNT` is 1–255.
 00 03 F0 07 20  → F0, 07, 20
 ```
 
-**Important:** The decoder used by `BLIT_SPRITE` and `UPLOAD_VRAM` is identical (`rle_state_t` in `blit.c`). However, `UPLOAD_VRAM` passes the decoded pixels to VRAM storage, while `BLIT_SPRITE` passes them directly to `effect_write_pixel()` (the full pixel pipeline applies).
+**Important:** `BLIT_SPRITE` and `UPLOAD_VRAM` use the same format. `UPLOAD_VRAM` stores the decoded pixels in VRAM, while `BLIT_SPRITE` passes them directly to `effect_write_pixel()` (the full pixel pipeline applies).
+
+A compressed `BLIT_SPRITE` has to fit one packet: at most 4089 bytes of RLE data. `gpu_blit_sprite()` sends nothing if it is longer; use `gpu_upload_vram()`, which can split it.
 
 ### 24.2 When to Use RLE
 
@@ -1602,25 +1612,21 @@ All pixel writes from primitives, blits, and text go through `effect_write_pixel
 1. Bounds check      — (x,y) must be within framebuffer dimensions
 2. Scissor test      — (x,y) must be inside the current clip rect
 3. Chroma key check  — if transparency enabled and pixel == chroma_key_color: skip
-4. Dithering         — bayer bias applied per-channel to the source color
-5. Blend mode        — source combined with destination (XOR/OR/AND/OVERWRITE)
-6. Framebuffer write — final value stored to g_fb_back
+4. Blend mode        — source combined with destination (XOR/OR/AND/OVERWRITE)
+5. Framebuffer write — final value stored to g_fb_back
 ```
 
 ### 25.1 Fill Operations — Fast Path
 
-`FILL_SCREEN` and all **filled primitive** span-fills use `effect_fill_hspan()` instead of `effect_write_pixel()`. This fast path:
-- **Does apply:** bounds check, scissor clipping.
-- **Does NOT apply:** chroma key, dithering, blend mode. Span fills are always raw overwrites.
+**Filled primitives** write whole rows with `effect_fill_hspan()` instead of `effect_write_pixel()`. This fast path:
+- **Does apply:** bounds check, scissor clipping, blend mode.
+- **Does NOT apply:** chroma key. A filled shape in the key color is drawn.
 
-**Implication:** `gpu_fill_screen()` and `gpu_rect_filled()` are unconditional overwrites regardless of the active chroma key, dither mode, or blend mode. Only per-pixel primitives (`SET_PIXEL`, outlines, etc.) and blit operations use the full gate pipeline.
+`FILL_SCREEN` ignores all of them and overwrites the whole framebuffer.
 
 ### 25.2 Dithering Implementation Details
 
-Bayer dithering applies a per-channel bias derived from the spatial position `(x mod 2, y mod 2)` for BAYER2 and `(x mod 4, y mod 4)` for BAYER4. The bias is added to each channel independently and clamped to the channel's maximum value. This prevents "color bleeding" between packed-byte channels.
-
-- **RGB332** (8bpp): 3-bit channels get a 0–7 bias; the 2-bit blue channel gets a 0/1 bias at the 50% Bayer threshold.
-- **RGB565** (16bpp): 5-bit R/B channels get a 0/1 bias (threshold at 1/16); 6-bit G gets a 0/1/2/3 bias.
+Gradients compute each channel with a fraction, for example 4.3 of 7. `effect_pack()` turns it into a whole step: without dithering the nearest one, with dithering the next lower or higher one, depending on a threshold from the Bayer matrix at `(x mod 2, y mod 2)` for BAYER2 or `(x mod 4, y mod 4)` for BAYER4. Of 16 pixels at 4.3, five become 5 and eleven become 4, so the average is right. No channel ever moves by a whole step or more.
 
 ---
 
@@ -2140,9 +2146,9 @@ The firmware supports an optional 432 MHz / 1.40 V overclock via `CPU_SPEED_FAST
 
 The hardware RESET handler (`GPIO_IRQ_EDGE_FALL` on GP7) sets a flag that is polled by the main loop. If Core 0 is stuck in an infinite loop inside a command handler (e.g. a pathological flood fill), the RESET flag will not be processed until the handler returns. The watchdog timer is not yet implemented. For stuck scenarios, power-cycle the GPU.
 
-### 30.13 Filled Primitives Bypass Dither and Blend
+### 30.13 COPY_REGION Does Not Wrap
 
-As detailed in §25.1, `FILL_SCREEN` and all span-filled primitives (`RECT_FILLED`, `CIRCLE_FILLED`, `ELLIPSE_FILLED`, `TRIANGLE_FILLED`, `POLYGON_FILLED`, `RECT_ROUNDED_FILLED`) use `effect_fill_hspan()` internally. This path **does not apply dithering or blend mode**. If you need dithering on a filled region, use `effect_write_pixel()`-based commands (outlines, or `GRADIENT_RECT`) instead.
+The wrap flag of `COPY_REGION` is accepted but ignored: the part of the destination beyond an edge is cut off. `SCROLL_SCREEN` with `GPU_SCROLL_WRAP` works.
 
 ### 30.14 Deferred Queue Fixed at 8 KB
 
