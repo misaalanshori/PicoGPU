@@ -28,4 +28,7 @@ EXPORT void sdk_config(uint8_t id, uint8_t vm) { gpu_system_config(id, vm); }
 EXPORT void sdk_upload(uint32_t off, const uint8_t *d, uint32_t n) { gpu_upload_vram(off, 0, d, n); }
 EXPORT int sdk_events(gpu_event_record_t *e, uint8_t n) { return gpu_get_events(e, n); }
 EXPORT void sdk_reset_pin() { gpu_hal_hardware_reset(); }
+#ifndef OLD_SDK
+EXPORT int sdk_ready(uint32_t ms) { return gpu_wait_ready(ms); }
+#endif
 EXPORT void sdk_hal_init() { gpu_hal_init(); }

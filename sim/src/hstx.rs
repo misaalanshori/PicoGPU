@@ -12,6 +12,10 @@ enum St { Cmd, RepeatWord(bool, u32), Raw(u32), Tmds(u32) }
 
 pub struct Hstx {
     pub fifo: VecDeque<u32>,
+    pushed: VecDeque<u64>,
+    /// Shortest time any word sat in the FIFO before the serialiser needed it:
+    /// the distance to an underrun.
+    pub min_slack: u64,
     seen: VecDeque<u64>, // cycles at which popped slots become visible to DREQ
     pub wof: bool,
     pub en: bool,
@@ -37,7 +41,7 @@ pub struct Hstx {
 impl Hstx {
     pub fn new() -> Hstx {
         Hstx {
-            fifo: VecDeque::new(), seen: VecDeque::new(), wof: false, en: false, csr: 0x1005_0600, bit: [0; 8],
+            fifo: VecDeque::new(), pushed: VecDeque::new(), min_slack: u64::MAX, seen: VecDeque::new(), wof: false, en: false, csr: 0x1005_0600, bit: [0; 8],
             expand_shift: 0x0100_0100, expand_tmds: 0, st: St::Cmd, t_fs: NEVER, waiting: true, pix_fs: 0, hz: 0,
             ever: false, underruns: 0, underrun_log: vec![], bad_cmds: 0, overflows: 0, words: 0, min_level: 8,
             mon: Monitor::new(),
@@ -46,6 +50,7 @@ impl Hstx {
 
     pub fn reset(&mut self, fs: u64) {
         self.fifo.clear();
+        self.pushed.clear();
         self.seen.clear();
         self.csr = 0x1005_0600;
         self.bit = [0; 8];
@@ -61,7 +66,7 @@ impl Hstx {
         self.waiting = true;
         self.t_fs = NEVER;
         self.st = St::Cmd;
-        if flush { self.fifo.clear() }
+        if flush { self.fifo.clear(); self.pushed.clear() }
     }
 
     pub fn set_clock(&mut self, hz: u64, fs: u64) {
@@ -126,6 +131,7 @@ impl Hstx {
     pub fn push(&mut self, v: u32, fs: u64) {
         if self.fifo.len() >= 8 { self.wof = true; self.overflows += 1; return }
         self.fifo.push_back(v);
+        self.pushed.push_back(fs);
         self.words += 1;
         if self.waiting && self.en && self.pix_fs != 0 {
             // Data arrives after the shifter ran dry.
@@ -158,6 +164,9 @@ impl Hstx {
 
     fn pop(&mut self) -> Option<u32> {
         let v = self.fifo.pop_front();
+        if let Some(p) = self.pushed.pop_front() {
+            if self.ever { self.min_slack = self.min_slack.min(self.t_fs.saturating_sub(p)) }
+        }
         if v.is_some() {
             self.seen.push_back(NEVER);
             if self.ever { self.min_level = self.min_level.min(self.fifo.len()) }
@@ -193,7 +202,9 @@ impl Hstx {
                 break;
             };
             any = true;
-            self.ever = true;
+            // Output has begun once pixels are shifting; before that an empty
+            // FIFO is just start-up, not a gap.
+            if self.st != St::Cmd { self.ever = true }
             match self.st {
                 St::Cmd => {
                     let n = match w & 0xfff { 0 => 4096, n => n };

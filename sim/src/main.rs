@@ -31,13 +31,16 @@ pub struct Opts {
     pub verbose: bool,
     pub shots: bool,
     pub list: Vec<usize>,
+    pub hz: (u32, u32),
+    pub miso_ns: i64,
+    pub toggle: bool,
 }
 
 fn parse() -> (String, Opts) {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut o = Opts {
         elf: "../.pio/build/rp2350_fast/firmware.elf".into(), dll: "out/demo.dll".into(), out: "out".into(), p: Params::default(),
-        tm: Timing::default(), serial: true, overhead: 100, seed: 1, ms: 1000.0, verbose: false, shots: false, list: vec![],
+        tm: Timing::default(), serial: true, overhead: 100, seed: 1, ms: 1000.0, verbose: false, shots: false, list: vec![], hz: (0, 0), miso_ns: 0, toggle: false,
     };
     let mut i = 1;
     while i < a.len() {
@@ -55,6 +58,10 @@ fn parse() -> (String, Opts) {
             "--chain" => { o.p.chain_latency = v().parse().unwrap(); i += 1 }
             "--wire" => { o.p.wire_delay = v().parse::<u64>().unwrap() * 1_000_000; i += 1 }
             "--scenes" => { o.list = v().split(',').map(|x| x.parse().unwrap()).collect(); i += 1 }
+            "--spi-mhz" => { o.hz.0 = (v().parse::<f64>().unwrap() * 1e6) as u32; i += 1 }
+            "--read-mhz" => { o.hz.1 = (v().parse::<f64>().unwrap() * 1e6) as u32; i += 1 }
+            "--miso-ns" => { o.miso_ns = v().parse().unwrap(); i += 1 }
+            "--toggle-serial" => o.toggle = true,
             "--no-e5" => o.p.erratum_e5 = false,
             "--fifo-flush" => o.p.hstx_en0_flushes_fifo = true,
             "--no-serial" => o.serial = false,
@@ -81,6 +88,8 @@ fn boot(o: &Opts) -> Host {
     let mut h = Host::new(s);
     h.seed(o.seed);
     h.overhead_pct = o.overhead;
+    h.hz = o.hz;
+    h.miso_sample_delay = o.miso_ns * 1_000_000;
     h.attach();
     h.echo = o.verbose;
     h
@@ -114,6 +123,7 @@ fn counters(h: &Host) -> (u64, u64, u64) {
 fn dump(h: &Host, n: usize) {
     for w in h.sim.soc.warnings.iter().take(n) { println!("    warn: {}", w) }
     for e in h.sim.soc.hstx.mon.events.iter().rev().take(n).rev() { println!("    video {:9.3} ms: {}", e.t as f64 / FS_PER_MS as f64, e.what) }
+    for (t, g) in h.sim.soc.hstx.underrun_log.iter().take(n) { println!("    underrun at {:.3} ms, gap {:.3} us", *t as f64 / FS_PER_MS as f64, *g as f64 / 1e9) }
     if let Some(f) = h.sim.fault() { println!("    FAULT: {}", f) }
 }
 
@@ -210,12 +220,246 @@ fn cmd_profiles(o: Opts) {
     dump(&h, if o.verbose { 40 } else { 0 });
 }
 
+/// SDK entry points for scripted tests.
+struct Sdk {
+    query: extern "C" fn(u8, *const u8, u16, *mut u8, u32) -> i32,
+    send: extern "C" fn(u8, *const u8, u16),
+    config: extern "C" fn(u8, u8),
+    upload: extern "C" fn(u32, *const u8, u32),
+    reset_pin: extern "C" fn(),
+    wait: extern "C" fn(u32) -> i32,
+}
+
+impl Sdk {
+    fn new(d: &Demo) -> Sdk {
+        Sdk { query: d.sym("sdk_query"), send: d.sym("sdk_send"), config: d.sym("sdk_config"), upload: d.sym("sdk_upload"), reset_pin: d.sym("sdk_reset_pin"), wait: d.sym("sdk_wait") }
+    }
+    fn q<const N: usize>(&self, op: u8) -> Option<[u8; N]> {
+        let mut r = [0u8; N];
+        if (self.query)(op, std::ptr::null(), 0, r.as_mut_ptr(), N as u32) != 0 { Some(r) } else { None }
+    }
+    fn cmd(&self, op: u8, p: &[u8]) { (self.send)(op, p.as_ptr(), p.len() as u16) }
+}
+
+struct Rng(u64);
+impl Rng {
+    fn n(&mut self, m: u64) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 % m }
+}
+
+/// Compare what the monitor shows with the framebuffer being scanned out.
+fn picture_matches(h: &mut Host, w: u32, hgt: u32, bpp: u32, mono: bool) -> Result<(), String> {
+    let im = shot(h, "").ok_or("no picture")?;
+    if !im.valid { return Err("captured frame was invalid".into()) }
+    let fb = h.sim.var32("g_fb_front").unwrap() - 0x2000_0000;
+    let (sx, sy) = (im.w / w, im.h / hgt);
+    let exp = |v: u32, n: u32| { let v = v << (8 - n); let mut o = v; let mut s = n; while s < 8 { o |= v >> s; s *= 2 } o & 255 };
+    for y in 0..im.h {
+        for x in 0..im.w {
+            let i = (y / sy) * w + x / sx;
+            let c = if bpp == 8 {
+                let v = h.sim.soc.ram[(fb + i) as usize] as u32;
+                if mono { v << 16 | v << 8 | v } else { exp(v >> 5, 3) << 16 | exp(v >> 2 & 7, 3) << 8 | exp(v & 3, 2) }
+            } else {
+                let o = (fb + i * 2) as usize;
+                let v = h.sim.soc.ram[o] as u32 | (h.sim.soc.ram[o + 1] as u32) << 8;
+                exp(v >> 11, 5) << 16 | exp(v >> 5 & 63, 6) << 8 | exp(v & 31, 5)
+            };
+            let got = im.px[(y * im.w + x) as usize];
+            if got != c { return Err(format!("pixel {},{} shows {:06x}, framebuffer has {:06x}", x, y, got, c)) }
+        }
+    }
+    Ok(())
+}
+
+const PROFILES: [(u8, u32, u32, u32); 6] = [(0x01, 320, 240, 8), (0x02, 640, 480, 8), (0x03, 320, 180, 8), (0x04, 640, 360, 8), (0x11, 320, 240, 16), (0x12, 320, 180, 16)];
+
+/// Random profile switches, heavy drawing, uploads, queries with known
+/// answers, RESET pulses and wire noise. Every check must hold throughout.
+fn cmd_stress(o: Opts) {
+    let t0 = std::time::Instant::now();
+    let mut h = boot(&o);
+    let d = Demo::load(&o.dll);
+    let api = h.api();
+    d.sym::<extern "C" fn(*const host::HostApi)>("demo_bind")(&api);
+    d.sym::<extern "C" fn()>("sdk_hal_init")();
+    let k = Sdk::new(&d);
+    let mut r = Rng(o.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let mut errs: Vec<String> = vec![];
+    let (mut switches, mut queries, mut pics, mut resets, mut frames) = (0, 0u32, 0, 0, 0);
+    let end = h.t + (o.ms * FS_PER_MS as f64) as u64;
+    let mut bad0 = 0;
+    'run: while h.t < end {
+        let (id, w, hgt, bpp) = PROFILES[r.n(6) as usize];
+        (k.config)(id, 0);
+        switches += 1;
+        let mono = bpp == 8 && r.n(4) == 0;
+        k.cmd(0x14, &[if bpp == 16 { 0x10 } else { mono as u8 }]);
+        // settle: 3 good frames to lock
+        h.delay_us(70_000);
+        if !h.sim.soc.hstx.mon.locked { errs.push(format!("profile {:#x}: no lock 70 ms after switch", id)) }
+        let c0 = counters(&h);
+        for _ in 0..2 + r.n(6) {
+            frames += 1;
+            if o.toggle && r.n(2) == 0 { let on = r.n(2) == 0; h.sim.soc.usb.set_monitor(on) }
+            k.cmd(0x12, &[]);
+            for _ in 0..1 + r.n(25) {
+                let c = r.n(65536) as u16;
+                let (x, y) = (r.n(w as u64) as i16, r.n(hgt as u64) as i16);
+                let (x2, y2) = (r.n(w as u64) as i16, r.n(hgt as u64) as i16);
+                let mut p = vec![];
+                let put = |p: &mut Vec<u8>, v: &[i16]| for q in v { p.extend(q.to_le_bytes()) };
+                match r.n(9) {
+                    0 => k.cmd(0x31, &c.to_le_bytes()),
+                    1 => { p.push(0x02); put(&mut p, &[x, y, x2, y2]); p.push(1 + r.n(5) as u8); p.extend(c.to_le_bytes()); k.cmd(0x30, &p) }
+                    2 => { p.push(0x09); put(&mut p, &[x, y, r.n(120) as i16]); p.extend(c.to_le_bytes()); k.cmd(0x30, &p) }
+                    3 => { put(&mut p, &[x / 2, y]); p.push(0); p.extend(c.to_le_bytes()); p.push(1 + r.n(3) as u8); p.extend(b"The quick brown fox 0123456789\0"); k.cmd(0x60, &p) }
+                    4 => { p.push(0x05); put(&mut p, &[x, y, x2, y2]); p.extend(c.to_le_bytes()); k.cmd(0x30, &p) }
+                    5 => { let n = 1 + r.n(9000) as usize; let b: Vec<u8> = (0..n).map(|i| (i as u64 ^ c as u64) as u8).collect(); (k.upload)(r.n(50_000) as u32, b.as_ptr(), n as u32) }
+                    6 => { queries += 1; if k.q::<1>(0xE1) != Some([id]) { errs.push(format!("GET_PROFILE wrong on {:#x}", id)) } }
+                    7 => { queries += 1; let v = k.q::<4>(0xE7).map(u32::from_le_bytes); if v != Some(0x1f807) { errs.push(format!("GET_CAPABILITIES -> {:x?}", v)) } }
+                    _ => { queries += 1; k.cmd(0xFE, &[]); if k.q::<1>(0xE0) != Some([1]) { errs.push("status after bad opcode wrong".into()) } }
+                }
+            }
+            k.cmd(0x13, &[]);
+            if h.hang.is_some() || errs.len() > 10 { break 'run }
+        }
+        let c1 = counters(&h);
+        if c1.1 != c0.1 || c1.2 != c0.2 { errs.push(format!("profile {:#x}: {} bad frames, {} underruns while drawing", id, c1.1 - c0.1, c1.2 - c0.2)) }
+        // let the last flip land, then compare the picture with memory
+        if k.q::<1>(0xE1).is_none() { errs.push("no answer before picture check".into()) }
+        h.delay_us(20_000);
+        pics += 1;
+        if let Err(e) = picture_matches(&mut h, w, hgt, bpp, mono) { errs.push(format!("profile {:#x} ({}): {}", id, if mono { "mono" } else { "colour" }, e)) }
+        if r.n(4) == 0 {
+            resets += 1;
+            // RESET with work still queued
+            for _ in 0..r.n(6) { k.cmd(0x31, &[r.n(256) as u8, 0]) }
+            (k.reset_pin)();
+            if (k.wait)(2000) == 0 { errs.push("BUSY stuck after RESET".into()) }
+            let p = k.q::<1>(0xE1);
+            if p != Some([0xff]) { errs.push(format!("profile after RESET: {:x?}", p)) }
+        }
+        bad0 = h.sim.soc.hstx.mon.bad;
+    }
+    let _ = bad0;
+    if h.sim.soc.contention_pins != 0 { errs.push(format!("pins driven from both ends: {:#x}", h.sim.soc.contention_pins)) }
+    if h.undriven_reads != 0 { errs.push(format!("{} MISO bits read while the GPU was not driving", h.undriven_reads)) }
+    if h.sim.reboots != 0 { errs.push(format!("{} reboots", h.sim.reboots)) }
+    if let Some(f) = h.sim.fault() { errs.push(f.clone()) }
+    for w in h.sim.soc.warnings.iter().take(5) { errs.push(format!("warning: {}", w)) }
+    println!("{} seed {:3}: {} switches, {} frames drawn, {} queries, {} pictures, {} resets | underrun slack {:.0} ns, stack {}/{} B | sim {:.1} s wall {:.1} s",
+        if errs.is_empty() { "PASS" } else { "FAIL" }, o.seed, switches, frames, queries, pics, resets, h.sim.soc.hstx.min_slack as f64 / 1e6, 0x2008_2000 - h.sim.cpu[0].sp_min, 0x2008_1000 - h.sim.cpu[1].sp_min,
+        h.sim.now_fs as f64 / 1e15, t0.elapsed().as_secs_f64());
+    for e in errs.iter().take(8) { println!("    {}", e) }
+    if !errs.is_empty() { std::process::exit(1) }
+}
+
+/// Scripted fault scenarios; `--scenes N` picks one.
+fn cmd_faults(o: Opts) {
+    let which = o.list.first().copied().unwrap_or(0);
+    let name = ["power-up together, serial open", "power-up together, serial closed", "MOSI bit errors", "extra SCK edges", "GPU core 0 frozen", "host ignores responses"][which];
+    let mut errs: Vec<String> = vec![];
+    let mut info = String::new();
+    let mut h = if which < 2 {
+        let elf = load_elf(&o.elf);
+        let mut s = Sim::new(&elf, o.p.clone(), o.tm);
+        s.soc.usb.attached = true;
+        s.soc.usb.monitor_open = which == 0;
+        s.run_ms(1.0);
+        let mut h = Host::new(s);
+        h.seed(o.seed);
+        h.attach();
+        h
+    } else { boot(&o) };
+    h.echo = o.verbose;
+    let d = Demo::load(&o.dll);
+    let api = h.api();
+    d.sym::<extern "C" fn(*const host::HostApi)>("demo_bind")(&api);
+    let k = Sdk::new(&d);
+    let mut r = Rng(o.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    if which < 2 {
+        d.sym::<extern "C" fn()>("demo_setup")();
+        for _ in 0..20 { d.sym::<extern "C" fn()>("demo_loop")() }
+        for want in ["Firmware version: 1.", "Capabilities: 0x0001F807", "Active profile: 0x01"] {
+            if !h.log.iter().any(|l| l.1.contains(want)) { errs.push(format!("log lacks '{}'", want)) }
+        }
+        info = format!("up after {:.0} ms", h.log.iter().find(|l| l.1.contains("ready")).map_or(0.0, |l| l.0 as f64 / FS_PER_MS as f64));
+    } else {
+        d.sym::<extern "C" fn()>("sdk_hal_init")();
+        (k.config)(1, 0);
+        h.delay_us(80_000);
+    }
+    let c0 = counters(&h);
+    let text = b"\x0a\0\x0a\0\0\xff\0\x01noise test\0";
+    match which {
+        2 => {
+            // one flipped bit in ~2000: most larger packets arrive damaged
+            let mut g = Rng(o.seed | 1);
+            h.glitch = Some(Box::new(move |_| g.n(2000) == 0));
+            let (mut good, mut n) = (0, 0);
+            for i in 0..400u32 {
+                k.cmd(0x31, &[i as u8, 0]);
+                k.cmd(0x60, text);
+                if i % 20 == 0 { let b = vec![i as u8; 3000]; (k.upload)(0, b.as_ptr(), 3000) }
+                n += 1;
+                if k.q::<4>(0xE7).map(u32::from_le_bytes) == Some(0x1f807) { good += 1 }
+                if h.hang.is_some() { break }
+            }
+            h.glitch = None;
+            info = format!("{} of {} queries answered correctly during noise", good, n);
+            if good < n * 9 / 10 { errs.push("queries not recovering".into()) }
+        }
+        3 => for i in 0..200u32 {
+            // stray clock edges, deselected and mid-packet
+            let sel = i % 2 == 0;
+            if sel { h.dwrite(10, false) }
+            for _ in 0..1 + r.n(7) { h.dwrite(12, true); h.dwrite(12, false) }
+            if sel { h.dwrite(10, true) }
+            h.delay_us(30);
+            k.cmd(0x31, &[i as u8, 0]);
+            if k.q::<4>(0xE7).map(u32::from_le_bytes) != Some(0x1f807) { errs.push(format!("query {} wrong after glitch (selected: {})", i, sel)) }
+            if errs.len() > 4 { break }
+        },
+        4 => {
+            // Trap Core 0 in "b ." with interrupts still working.
+            h.sim.soc.ram_poke32(0x2007_fff0, 0xe7fe_e7fe);
+            h.sim.cpu[0].r[15] = 0x2007_fff0;
+            h.sim.cpu[0].it = 0;
+            let t = h.t;
+            (k.reset_pin)();
+            let ready = d.sym::<extern "C" fn(u32) -> i32>("sdk_ready")(15000);
+            info = format!("recovered in {:.0} ms with {} reboot(s)", (h.t - t) as f64 / FS_PER_MS as f64, h.sim.reboots);
+            if ready == 0 { errs.push("GPU never came back".into()) }
+            if h.sim.reboots != 1 { errs.push("expected exactly one watchdog reboot".into()) }
+            (k.config)(1, 0);
+            h.delay_us(80_000);
+        }
+        5 => for i in 0..200u32 {
+            k.cmd(0xE7, &[]); // ask, never read the answer
+            k.cmd(0x31, &[i as u8, 0]);
+            if i % 10 == 0 && k.q::<1>(0xE1) != Some([1]) { errs.push(format!("query {} wrong", i)) }
+        },
+        _ => {}
+    }
+    for _ in 0..50 { if k.q::<4>(0xE7).map(u32::from_le_bytes) != Some(0x1f807) { errs.push("link not clean afterwards".into()); break } }
+    h.delay_us(60_000);
+    let c1 = counters(&h);
+    if which != 4 && which > 1 && (c1.1 != c0.1 || c1.2 != c0.2) { errs.push(format!("{} bad frames, {} underruns", c1.1 - c0.1, c1.2 - c0.2)) }
+    if !h.sim.soc.hstx.mon.locked { errs.push("no video".into()) }
+    if let Some(f) = h.sim.fault() { errs.push(f.clone()) }
+    println!("{} {:34} {}", if errs.is_empty() { "PASS" } else { "FAIL" }, name, info);
+    for e in errs.iter().take(6) { println!("    {}", e) }
+    if !errs.is_empty() { std::process::exit(1) }
+}
+
 fn main() {
     let (c, o) = parse();
     match c.as_str() {
         "boot" => cmd_boot(o),
         "demo" => cmd_demo(o),
         "profiles" => cmd_profiles(o),
+        "stress" => cmd_stress(o),
+        "faults" => cmd_faults(o),
         _ => println!("usage: picogpu-sim boot|demo [options]"),
     }
 }

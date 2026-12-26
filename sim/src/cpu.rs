@@ -72,6 +72,7 @@ pub struct Cpu {
     pub tpos: usize,
     pub idle_cycles: u64,
     pub sleep_from: u64,
+    pub sp_min: u32,
 }
 
 #[inline(always)]
@@ -113,7 +114,7 @@ impl Cpu {
             vtor: 0, nvic_en: 0, nvic_pend: 0, nvic_active: 0, prio: [0; 64], active_stack: vec![], event: false,
             sleeping: false, halted: true, t: NEVER, tm: Timing::default(), frac: 0, last_line: !0,
             sysregs: Default::default(), instrs: 0, irq_count: [0; 64], isr_cyc: [0; 64], isr_max: [0; 64], isr_t0: vec![], fault: None, cyccnt_base: 0,
-            trace: [0; 64], tpos: 0, idle_cycles: 0, sleep_from: 0,
+            trace: [0; 64], tpos: 0, idle_cycles: 0, sleep_from: 0, sp_min: !0,
         }
     }
 
@@ -390,6 +391,7 @@ impl Cpu {
         self.tpos = (self.tpos + 1) & 63;
         self.instrs += 1;
         self.r[15] = pc + o.len as u32;
+        if self.r[13] < self.sp_min { self.sp_min = self.r[13] }
         let in_it = self.it & 15 != 0;
         if in_it {
             let c = self.it >> 4;

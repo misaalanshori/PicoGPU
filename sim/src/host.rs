@@ -45,6 +45,8 @@ pub struct Host {
     pub glitch: Option<Box<dyn FnMut(u64) -> bool>>,
     pub bitno: u64,
     pub undriven_reads: u64,
+    /// Override the SPI clock the demo asks for (write, read), Hz.
+    pub hz: (u32, u32),
 }
 
 // ESP32 GPIO numbers used by the demo -> RP2350 GPIOs
@@ -57,7 +59,7 @@ impl Host {
         Host {
             t: sim.now_fs, sim, overhead_pct: 100, rng: 0x9e37_79b9_7f4a_7c15, jitter: true, te_isr: None, te_seen: 0, te_missed_short: 0,
             te_isr_calls: 0, log: vec![], linebuf: String::new(), echo: false, t0: 0, spi_bytes: 0, hang: None, deadline: u64::MAX,
-            miso_sample_delay: 0, glitch: None, bitno: 0, undriven_reads: 0,
+            miso_sample_delay: 0, glitch: None, bitno: 0, undriven_reads: 0, hz: (0, 0),
         }
     }
 
@@ -123,6 +125,7 @@ impl Host {
     /// Mode-0, MSB-first transfer the way Arduino-ESP32 does it: a transaction
     /// preamble, then the 64-byte hardware FIFO refilled by software.
     pub fn spi(&mut self, tx: Option<&[u8]>, mut rx: Option<&mut [u8]>, len: usize, hz: u32, per_byte: bool) {
+        let hz = match if rx.is_some() { self.hz.1 } else { self.hz.0 } { 0 => hz, f => f };
         let half = 1_000_000_000_000_000 / hz as u64 / 2;
         let w = self.sim.soc.p.wire_delay;
         self.spend(900);
