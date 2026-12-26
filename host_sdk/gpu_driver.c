@@ -606,6 +606,12 @@ void gpu_audio_config(uint16_t rate, uint8_t channels) {
     gpu_send_command(GPU_OP_AUDIO_CONFIG, p, 3);
 }
 
+void gpu_audio_config_in_vram(uint16_t rate, uint8_t channels, uint32_t offset, uint32_t bytes) {
+    uint8_t p[11] = { (uint8_t)rate, (uint8_t)(rate >> 8), channels };
+    put32(p + 3, offset); put32(p + 7, bytes);
+    gpu_send_command(GPU_OP_AUDIO_CONFIG, p, 11);
+}
+
 void gpu_audio_write(const int16_t *samples, uint32_t count) {
     enum { PER_PACKET = 480 };  // fits a batch
     while (count > 0) {

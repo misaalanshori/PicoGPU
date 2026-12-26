@@ -96,14 +96,14 @@ static void start(const profile_t *prof, uint32_t tmds) {
             prof->logical_h, cfg.mode->h_active_pixels, cfg.mode->v_active_lines, ok ? "running" : "FAILED");
 }
 
-bool display_rp2350_set_audio(uint32_t rate, uint32_t channels) {
+bool display_rp2350_set_audio(uint32_t rate, uint32_t channels, void *ring, uint32_t ring_bytes) {
     const profile_t *prof = profile_lookup(g_state.active_profile_id);
     if (!prof) return false;
     // DVI or HDMI is a property of the whole signal: start it anew
     display_rp2350_wait_swap();
     display_rp2350_stop();
     const bool ok = rate == 0 ? (hdmi_audio_off(), true)
-                              : hdmi_audio_configure(rate, channels, mode_of(prof), prof->clk_hstx_hz / 5u);
+                              : hdmi_audio_configure(rate, channels, ring, ring_bytes, mode_of(prof), prof->clk_hstx_hz / 5u);
     start(prof, tmds_for_format(g_state.active_pixel_format));
     return ok;
 }

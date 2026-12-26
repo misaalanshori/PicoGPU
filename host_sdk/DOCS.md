@@ -2385,7 +2385,7 @@ All multi-byte integers are little-endian. All coordinates are signed 16-bit. Op
 
 | Opcode | Name | Payload bytes | Format |
 |---|---|---|---|
-| `0xB0` | AUDIO_CONFIG | 3 | `[rate(2)][channels(1)]`; rate 0 = off |
+| `0xB0` | AUDIO_CONFIG | 3 or 11 | `[rate(2)][channels(1)]`, for a buffer in VRAM + `[offset(4)][bytes(4)]`; rate 0 = off |
 | `0xB1` | AUDIO_WRITE | n×2 | `[sample(2)]×n` |
 
 ### Query Responses (MISO)
@@ -2414,6 +2414,7 @@ All multi-byte integers are little-endian. All coordinates are signed 16-bit. Op
 
 ```c
 void gpu_audio_config(uint16_t rate, uint8_t channels);
+void gpu_audio_config_in_vram(uint16_t rate, uint8_t channels, uint32_t offset, uint32_t bytes);
 void gpu_audio_write(const int16_t *samples, uint32_t count);
 bool gpu_audio_get_state(uint16_t *queued, uint16_t *capacity, uint32_t *underruns);
 ```
@@ -2440,6 +2441,7 @@ for (;;) {                                         // at least every 10 ms or so
 - What does not fit in the buffer is lost, so ask first.
 - Playing starts when a quarter of the capacity is queued. When the buffer runs empty there is silence until a quarter is queued again, and `underruns` goes up.
 - The buffer takes memory that the profile left over, up to 16 KB. On profile `0x02` there is room for 43 ms of mono at 48 kHz, on `0x03` with 32 kHz for only 16 ms. `gpu_audio_config()` fails with `ERR_OUT_OF_MEMORY` if there is no room at all, which happens if a script heap takes the rest.
+- `gpu_audio_config_in_vram()` puts the buffer into VRAM instead: `bytes` is a power of two from 1024 to 65536. Do not use that part of VRAM for anything else. Samples wait in line behind all drawing that was sent before them, so the buffer has to last longer than your slowest picture takes to draw. 8 KB are 85 ms of mono at 48 kHz.
 - The answer of `gpu_audio_get_state()` waits for all drawing that was sent before. If that takes too long, ask once a second and compute the rest from the time. Round so that you never send more than fits: a lost sample is a click.
 - Without sound the signal is DVI, with it HDMI. The monitor may go dark for a moment at the change.
 

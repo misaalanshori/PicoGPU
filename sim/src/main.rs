@@ -417,7 +417,15 @@ fn cmd_audio(o: Opts) {
         let mut errs: Vec<String> = vec![];
         (k.config)(id, 0);
         h.sim.soc.hstx.mon.hdmi = true;
-        k.cmd(0xB0, &[rate as u8, (rate >> 8) as u8, ch]);
+        // Every other case has its buffer in VRAM
+        let vram = u32::from_le_bytes(k.q::<4>(0xE2).unwrap_or_default());
+        let bytes = if i % 2 == 1 { 2048u32 << (i / 2) } else { 0 };
+        let audio_in = |offset: u32, bytes: u32| { let mut p = vec![rate as u8, (rate >> 8) as u8, ch]; p.extend(offset.to_le_bytes()); p.extend(bytes.to_le_bytes()); p };
+        for (offset, bytes) in [(vram - 1020, 1024), (2, 1024), (0, 3000), (0, 512), (0, 131072), (u32::MAX - 1023, 1024), (0, 0)] {
+            k.cmd(0xB0, &audio_in(offset, bytes));
+            if k.q::<1>(0xE0) == Some([0]) { errs.push(format!("AUDIO_CONFIG accepts {} bytes at {} of {}", bytes, offset, vram)) }
+        }
+        if bytes != 0 { k.cmd(0xB0, &audio_in(vram - bytes, bytes)) } else { k.cmd(0xB0, &[rate as u8, (rate >> 8) as u8, ch]) }
         if k.q::<1>(0xE0) != Some([0]) { errs.push("AUDIO_CONFIG failed".into()) }
         h.delay_us(80_000);
         if !h.sim.soc.hstx.mon.locked { errs.push("no lock 80 ms after AUDIO_CONFIG".into()) }
@@ -427,6 +435,7 @@ fn cmd_audio(o: Opts) {
 
         let state = |k: &Sdk| k.q::<8>(0xEC).map(|r| (u16::from_le_bytes([r[0], r[1]]) as usize, u16::from_le_bytes([r[2], r[3]]) as usize, u32::from_le_bytes([r[4], r[5], r[6], r[7]]))).unwrap_or((0, 0, 99));
         let capacity = state(&k).1;
+        if bytes != 0 && capacity != bytes as usize / 2 / ch as usize { errs.push(format!("buffer for {} samples in {} bytes", capacity, bytes)) }
         let mut sent: Vec<[i16; 2]> = vec![];
         let mut r = Rng(o.seed | 1);
         let end = h.t + (o.ms.min(400.0) * FS_PER_MS as f64) as u64;

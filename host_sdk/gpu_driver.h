@@ -207,6 +207,10 @@ void gpu_draw_glyphs(uint16_t color, uint8_t opacity, uint8_t format, const gpu_
 // Rate 0 switches the sound off. gpu_system_config() does too.
 void gpu_audio_config(uint16_t rate, uint8_t channels);
 
+// The same with a sample buffer in VRAM instead of what the profile left over: for
+// more time between two writes. offset: a multiple of 4; bytes: 1024, 2048 ... 65536.
+void gpu_audio_config_in_vram(uint16_t rate, uint8_t channels, uint32_t offset, uint32_t bytes);
+
 // AUDIO_WRITE (0xB1): append samples to the GPU's buffer; `count` counts both
 // channels, which alternate. What does not fit is lost: ask for the state first.
 void gpu_audio_write(const int16_t *samples, uint32_t count);
