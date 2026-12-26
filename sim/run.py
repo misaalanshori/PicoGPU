@@ -84,7 +84,7 @@ def tests(a):
         yield f"profile {p:#04x}", ["profiles", "--scenes", p, "--ms", 400, *shots]
     for s in range(18):
         yield f"scene {s}", ["demo", "--scenes", s, "--ms", 3500 if s == 17 else 700, *shots]
-    for f in range(6):
+    for f in range(7):
         yield f"fault {f}", ["faults", "--scenes", f]
     for s in range(1, a.seeds + 1):
         serial = (["--no-serial"], ["--toggle-serial"], [])[s % 3]
@@ -92,9 +92,12 @@ def tests(a):
     # The parts of the chip whose timing is estimated, pushed far past plausible.
     margins = {
         "cpu 2x slower": ["--slow", 100], "cpu 4x slower": ["--slow", 300], "flash +500 cycles": ["--flash-extra", 500],
-        "dreq 8x slower": ["--dreq", 40], "chain 8x slower": ["--chain", 30], "fifo flush on EN=0": ["--fifo-flush"],
+        "dreq 10x slower": ["--dreq", 40], "30 more cycles per DMA start": ["--chain", 30], "fifo flush on EN=0": ["--fifo-flush"],
         "host 5x faster": ["--overhead", 20], "host 4x slower": ["--overhead", 400], "wire 20 ns": ["--wire", 20],
         "SM_RESTART leaves OSR full": ["--osr-full"], "spi 24 MHz": ["--spi-mhz", 24], "read 20 MHz": ["--read-mhz", 20],
+        # GPIO matrix and input delay make the ESP32 sample MISO early
+        "MISO sampled 5 ns early": ["--miso-ns", -5], "MISO sampled 15 ns early": ["--miso-ns", -15],
+        "other cache evictions": ["--cache-seed", 99], "no floating-input erratum": ["--no-e9"], "serial port stuck": ["--serial-stuck"],
     }
     for i, (n, o) in enumerate(margins.items()):
         yield f"margin: {n}", ["stress", "--seed", 7 + i, "--ms", 900, *o]
@@ -116,7 +119,7 @@ def tests(a):
     # Analog wires: ringing, crosstalk and part-to-part spread (see si.rs).
     strong, bundle = "spread=0.65", "couple=0.3,ground=0.15"
     high, low = "vhi=2.0,vlo=1.8", "vhi=1.0,vlo=0.8"
-    corners = {"typical": "spread=1", "weak, high": f"spread=1.4,{high}", "strong, high": f"{strong},{high}",
+    corners = {"typical": "spread=1", "weakest pins": "spread=2.5", "ESP32 threshold high": "vhost=2.47", "ESP32 threshold low": "vhost=0.83", "weak, high": f"spread=1.4,{high}", "strong, high": f"{strong},{high}",
                "strong, low": f"{strong},{low}", "bundle": bundle, "bundle, strong, high": f"{bundle},{strong},{high}",
                "bundle, strong, low": f"{bundle},{strong},{low}"}
     for cm in (10, 20, 30):
@@ -147,10 +150,12 @@ def judge(name, code, text):
         rows = text.splitlines()
         p480 = [r for r in rows if r.startswith("480p")]
         real = [r for r in rows if r.startswith(("480p nominal", "480p bad build", "720p nominal"))]
-        return len(p480) > 10 and not any("FAILS" in r for r in p480) and len(real) == 3 and all(r.endswith(" ok") for r in real)
+        return len(p480) > 10 and not any("FAILS" in r for r in p480) and len(real) == 3 and all(re.search(r"  ok(  \[|$)", r) for r in real)
     if name.startswith(("profile", "scene")):
         rows = re.findall(r"frames ok (\d+) bad (\d+) underruns (\d+) (LOCKED|NO SIGNAL)", text)
         good = bool(rows) and all(int(ok) > 10 and bad == under == "0" and lock == "LOCKED" for ok, bad, under, lock in rows)
+        if name.startswith("profile") and "correct lines" not in text:
+            return False
         return good and "FAIL" not in text and "FAULT" not in text and "warn:" not in text
     return "PASS" in text
 
@@ -174,6 +179,9 @@ def main():
     code, text = run(["cargo", "test", "--release"], cwd=SIM)
     if code:
         sys.exit(f"simulator self-tests failed:\n{text[-3000:]}")
+    code, text = run([sys.executable, SIM / "isa.py"])
+    if code:
+        sys.exit(f"the simulated core computes differently from this PC:\n{text[-3000:]}")
     print(f"built in {time.time() - t0:.0f} s")
     failed = n = 0
     slack = []
@@ -183,7 +191,7 @@ def main():
             (name, args), (code, text) = jobs[f], f.result()
             n += 1
             m = re.search(r"slack (\d+) ns", text)
-            if m and not name.startswith("margin"):
+            if m and "margin" not in name:
                 slack.append(int(m[1]))
             if not judge(name, code, text):
                 failed += 1
