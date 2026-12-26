@@ -932,7 +932,9 @@ impl Cpu {
     #[cold]
     fn split(&mut self, soc: &Soc, addr: u32, sz: u8, what: u8, cy: &mut u32) -> bool {
         if self.ccr >> 3 & 1 != 0 || !matches!(addr >> 28, 0 | 1 | 2) { self.fault(6, UNALIGNED, addr); return false }
-        *cy += if sz == SZ_W && addr & 1 != 0 { 2 } else { 1 };
+        // Measured on the chip: a load fetches the one or two words it touches; a
+        // store becomes aligned bytes and halfwords.
+        *cy += match (what, sz == SZ_W && addr & 1 != 0) { (0, _) => (addr & 3 != 1 || sz == SZ_W) as u32, (_, odd) => 1 + odd as u32 };
         let last = addr.wrapping_add(if sz == SZ_W { 3 } else { 1 });
         !(self.npriv || self.mpu_ctrl != 0) || self.allowed(soc, last, what)
     }
