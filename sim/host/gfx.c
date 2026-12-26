@@ -398,12 +398,12 @@ static int ref_sample(const ref_img_t *m, int64_t u, int64_t v, bool smooth, boo
     const uint16_t c = ref_color(m, x, y);
     const int a = ref_alpha(m, x, y);
     *color = c;
-    if (!smooth) return a;
     int fx = ups_x & 255, fy = ups_y & 255, nx, ny;
     if (fx < 128) { nx = x - 1; fx = (127 - fx) * 2; } else { nx = x + 1; fx = (fx - 128) * 2; }
     if (fy < 128) { ny = y - 1; fy = (127 - fy) * 2; } else { ny = y + 1; fy = (fy - 128) * 2; }
     if (fade && (nx < 0 || nx >= m->w)) return a * (255 - fx) >> 8;
     if (fade && (ny < 0 || ny >= m->h)) return a * (255 - fy) >> 8;
+    if (!smooth) return a;
     nx = inside(nx, m->w); ny = inside(ny, m->h);
     const uint16_t ver = lv_mix(ref_color(m, x, ny), c, (uint8_t)fy), hor = lv_mix(ref_color(m, nx, y), c, (uint8_t)fx);
     *color = lv_mix(hor, ver, 128);

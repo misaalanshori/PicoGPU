@@ -207,12 +207,12 @@ static void fetch(const image_t *m, bool smooth, int32_t u, int32_t v, int32_t u
         const uint32_t c = color_at(m, x.at, y.at), a = alpha_at(m, x.at, y.at);
         color[i] = (uint16_t)c;
         alpha[i] = (uint8_t)a;
-        if (!smooth) continue;
         const bool edge_x = x.next < 0 || x.next >= m->w, edge_y = y.next < 0 || y.next >= m->h;
         if (m->soft_edges && (edge_x || edge_y)) {
             alpha[i] = (uint8_t)(a * (0xFFu - (edge_x ? x.part : y.part)) >> 8);
             continue;
         }
+        if (!smooth) continue;
         if (edge_x) x.next = x.at;
         if (edge_y) y.next = y.at;
         const uint32_t s = spread(c);
