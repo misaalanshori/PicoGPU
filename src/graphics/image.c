@@ -338,7 +338,8 @@ void handle_draw_image(const uint8_t *p, uint16_t len) {
         if (to > from && sv.at >= 0 && sv.at < m.h && sv.next >= 0 && sv.next < m.h) {
             uint16_t *const out = g_fb_bpp == 16 && opa == 255u ? (uint16_t *)(g_fb_back + (uint32_t)dy * g_fb_stride) + b.x0 + from : s_rows.color;
             smooth_row(&m, u + ux * from, v, ux, to - from, out);
-            if (out == s_rows.color) put_row(b.x0 + from, dy, to - from, out, 0, NULL, opa);
+            // With soft edges the image counts as one with alpha, like in fetch(): 255 times opa
+            if (out == s_rows.color) put_row(b.x0 + from, dy, to - from, out, 0, NULL, m.soft_edges && opa != 255u ? 255u * opa >> 8 : opa);
             left  = from;
             right = to;
         }
