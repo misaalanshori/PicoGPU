@@ -29,7 +29,15 @@ static inline uint32_t rd32(const uint8_t *p)  { return (uint32_t)p[0] | (uint32
 // ---------------------------------------------------------------------------
 // Colours
 // ---------------------------------------------------------------------------
-#define SPREAD 0x07E0F81Fu  // green in the upper half, red and blue in the lower
+// Green in the upper half, red and blue in the lower: 0x07E0F81F. If the compiler
+// knows the value it clears the other bits with three instructions, each time. So it
+// gets a register, and the same one for a whole loop.
+static inline uint32_t spread_mask(void) {
+    uint32_t mask;
+    __asm__("" : "=r"(mask) : "0"(0x07E0F81Fu));
+    return mask;
+}
+#define SPREAD spread_mask()
 
 static inline uint32_t spread(uint32_t c) { return (c | c << 16) & SPREAD; }
 static inline uint16_t pack(uint32_t s)   { return (uint16_t)(s >> 16 | s); }
@@ -38,12 +46,30 @@ static inline uint32_t weight(uint32_t alpha) { return (alpha + 4u) >> 3; }  // 
 // Both colours spread, w = 0-32 parts of a
 static inline uint32_t mix(uint32_t a, uint32_t b, uint32_t w) { return (((a - b) * w >> 5) + b) & SPREAD; }
 
+// A word with two RGB565 pixels is the spread form of red and blue of the first and
+// green of the second; turned around by 16 bits it is that of the rest. So the same
+// two multiplications mix two pixels. No channel can run into the next one.
+typedef uint32_t __attribute__((may_alias))             word_t;
+typedef uint32_t __attribute__((may_alias, aligned(1))) uword_t;
+static inline uint32_t turned(uint32_t x) { return x >> 16 | x << 16; }
+static inline uint32_t join(uint32_t a, uint32_t b) { return (a >> 5 & SPREAD) | turned(b >> 5 & SPREAD); }
+
 static inline uint32_t from332(uint32_t c) {
     const uint32_t r = c >> 5 & 7u, g = c >> 2 & 7u, b = c & 3u;
     return (r << 2 | r >> 1) << 11 | (g << 3 | g) << 5 | (b << 3 | b << 1 | b >> 1);
 }
 // Does the screen show numbers of a palette? Targets in VRAM never do.
 static inline bool numbered(void) { return g_fb_bpp < 8u || (g_fb_bpp == 8u && g_target_is_screen && g_state.active_pixel_format == PIXEL_FORMAT_INDEX8); }
+
+// spread(from332(c)) of all 256 colours, from the upper and lower half of the number
+#define S332(c) (((((c) >> 5 & 7u) << 2 | ((c) >> 5 & 7u) >> 1) << 11 | (((c) & 3u) << 3 | ((c) & 3u) << 1 | ((c) & 3u) >> 1)) | (((c) >> 2 & 7u) << 3 | ((c) >> 2 & 7u)) << 21)
+#define S332_16(c) S332(c), S332(c + 1u), S332(c + 2u), S332(c + 3u), S332(c + 4u), S332(c + 5u), S332(c + 6u), S332(c + 7u), \
+                   S332(c + 8u), S332(c + 9u), S332(c + 10u), S332(c + 11u), S332(c + 12u), S332(c + 13u), S332(c + 14u), S332(c + 15u)
+static const uint32_t k_spread332[256] = {
+    S332_16(0x00u), S332_16(0x10u), S332_16(0x20u), S332_16(0x30u), S332_16(0x40u), S332_16(0x50u), S332_16(0x60u), S332_16(0x70u),
+    S332_16(0x80u), S332_16(0x90u), S332_16(0xA0u), S332_16(0xB0u), S332_16(0xC0u), S332_16(0xD0u), S332_16(0xE0u), S332_16(0xF0u),
+};
+static inline uint8_t spread_to332(uint32_t s) { return (uint8_t)((s >> 8 & 0xE0u) | (s >> 22 & 0x1Cu) | (s >> 3 & 3u)); }
 
 static inline uint32_t to332(uint32_t c) { return (c >> 8 & 0xE0u) | (c >> 6 & 0x1Cu) | (c >> 3 & 3u); }
 
@@ -99,15 +125,24 @@ static void put_numbers(int x, int y, int n, const uint16_t *c, uint32_t solid, 
     for (int i = 0; i < 4; i++) {
         round_up[i] = g_state.dither_mode == DITHER_NONE ? 8 : g_state.dither_mode == DITHER_BAYER2 ? (uint8_t)((bayer[y & 3][i] & 12) + 2) : bayer[y & 3][i];
     }
-    if (!c && !a && g_fb_bpp < 8 && n > 64 && weight(opa) - 1u < 31u) {
-        // One color over few others: there are not many results in a row
-        uint8_t result[4][16];
-        const uint32_t s = spread(solid), w = weight(opa);
-        for (uint32_t k = 0; k <= packed_mask(); k++) {
-            const uint32_t mixed = pack(mix(s, spread(g_palette[k]), w));
-            for (int i = 0; i < 4; i++) result[i][k] = (uint8_t)palette_number(mixed, round_up[i]);
+    if (c && !a && opa == 255u) {
+        // Without looking at the kind of palette for each pixel
+        const palette_map_t *const m = &g_palette_map;
+        uint8_t part[64];
+        for (int from = 0; from < n; from += (int)sizeof(part)) {
+            const int count = n - from < (int)sizeof(part) ? n - from : (int)sizeof(part);
+            uint8_t *const to = g_fb_bpp == 8 ? row + x + from : part;
+            #define EACH(number) for (int i = 0; i < count; i++) { \
+                    const uint32_t color = c[from + i], t = round_up[(x + from + i) & 3]; \
+                    const uint32_t r = m->r[color >> 11], g = m->g[color >> 5 & 63u], b = m->b[color & 31u]; \
+                    to[i] = (uint8_t)(number); \
+                }
+            if (m->kind == MAP_RGB121)    EACH((r + t) >> 4 << 3 | (g + t) >> 4 << 1 | (b + t) >> 4)
+            else if (m->kind == MAP_MONO) EACH((((r + g + b + 8u) >> 4) + t) >> 4)
+            else                          EACH(m->nearest[(r + t) >> 4 << 6 | (g + t) >> 4 << 3 | (b + t) >> 4])
+            #undef EACH
+            if (g_fb_bpp < 8) packed_store(row, (uint32_t)(x + from), part, (uint32_t)count);
         }
-        for (uint32_t at = (uint32_t)x; at < (uint32_t)(x + n); at++) packed_put(row, at, result[at & 3u][packed_get(row, at)]);
         return;
     }
     for (int i = 0; i < n; i++) {
@@ -123,38 +158,145 @@ static void put_numbers(int x, int y, int n, const uint16_t *c, uint32_t solid, 
     }
 }
 
+// n pixels at d, whose alpha is the same for all: w = 1-31 parts of 32. Colours: c,
+// or solid if c is NULL.
+static void mix_row16(uint16_t *d, int n, const uint16_t *c, uint32_t solid, uint32_t w) {
+    const uint32_t rest = 32u - w, s = spread(solid) * w;
+    #define ONE() do { const uint32_t v = (c ? spread(*c++) * w : s) + spread(*d) * rest; *d++ = pack(v >> 5 & SPREAD); n--; } while (0)
+    if (n > 0 && ((uintptr_t)d & 2u)) ONE();
+    if (c) {
+        for (; n >= 2; n -= 2, d += 2, c += 2) {
+            const uint32_t was = *(const word_t *)(const void *)d, now = *(const uword_t *)(const void *)c;
+            *(word_t *)(void *)d = join((now & SPREAD) * w + (was & SPREAD) * rest, (turned(now) & SPREAD) * w + (turned(was) & SPREAD) * rest);
+        }
+    } else {
+        for (; n >= 2; n -= 2, d += 2) {
+            const uint32_t was = *(const word_t *)(const void *)d;
+            *(word_t *)(void *)d = join(s + (was & SPREAD) * rest, s + (turned(was) & SPREAD) * rest);
+        }
+    }
+    if (n > 0) ONE();
+    #undef ONE
+}
+
 // n pixels at (x, y), all inside the target and the clip rectangle. Colours: c,
 // or solid if c is NULL. Alpha: a (NULL: opaque) times opa.
 static void put_row(int x, int y, int n, const uint16_t *c, uint32_t solid, const uint8_t *a, uint32_t opa) {
     if (numbered()) { put_numbers(x, y, n, c, solid, a, opa); return; }
     const uint32_t s = spread(solid);
+    // Most pixels of a mask are completely clear or opaque: four of them at a time
+    #define FOUR(value) (i + 4 <= n && *(const uword_t *)(a + i) == (value))
     if (g_fb_bpp == 16) {
         uint16_t *d = (uint16_t *)(g_fb_back + (uint32_t)y * g_fb_stride) + x;
-        if (!a && opa == 255u) {
+        if (!a) {
+            const uint32_t w = weight(opa);
+            if (w == 0) return;
+            if (w < 32u) { mix_row16(d, n, c, solid, w); return; }
             if (c) memcpy(d, c, (uint32_t)n * 2u);
             else   for (int i = 0; i < n; i++) d[i] = (uint16_t)solid;
-        } else if (!a) {
-            const uint32_t w = weight(opa);
-            if (c) for (int i = 0; i < n; i++) d[i] = pack(mix(spread(c[i]), spread(d[i]), w));
-            else   for (int i = 0; i < n; i++) d[i] = pack(mix(s, spread(d[i]), w));
-        } else {
-            for (int i = 0; i < n; i++) {
-                const uint32_t t = opa == 255u ? a[i] : a[i] * opa >> 8;
-                if (t != 0) d[i] = pack(mix(c ? spread(c[i]) : s, spread(d[i]), weight(t)));
+            return;
+        }
+        for (int i = 0; i < n;) {
+            const uint32_t t = a[i];
+            if (t == 0) { for (i++; FOUR(0u); i += 4) {} continue; }
+            if (t == 255u && opa == 255u) {
+                if (c) d[i] = c[i]; else d[i] = (uint16_t)solid;
+                for (i++; FOUR(~0u); i += 4) {
+                    if (c) { d[i] = c[i]; d[i + 1] = c[i + 1]; d[i + 2] = c[i + 2]; d[i + 3] = c[i + 3]; }
+                    else   { d[i] = d[i + 1] = d[i + 2] = d[i + 3] = (uint16_t)solid; }
+                }
+                continue;
             }
+            d[i] = pack(mix(c ? spread(c[i]) : s, spread(d[i]), weight(opa == 255u ? t : t * opa >> 8)));
+            i++;
         }
         return;
     }
     uint8_t *d = g_fb_back + (uint32_t)y * g_fb_stride + x;
-    if (!a && opa == 255u) {
-        if (c) copy_to332(d, c, n, x);
-        else   memset(d, (int)to332(solid), (size_t)n);
+    if (!a) {
+        const uint32_t w = weight(opa);
+        if (w == 0) return;
+        if (!c && w == 32u) {
+            memset(d, (int)to332(solid), (size_t)n);
+        } else if (opa == 255u) {
+            copy_to332(d, c, n, x);  // only this one dithers
+        } else if (c) {
+            for (int i = 0; i < n; i++) d[i] = spread_to332(mix(spread(c[i]), k_spread332[d[i]], w));
+        } else {
+            for (int i = 0; i < n; i++) d[i] = spread_to332(mix(s, k_spread332[d[i]], w));
+        }
         return;
     }
-    for (int i = 0; i < n; i++) {
-        const uint32_t t = !a ? opa : opa == 255u ? a[i] : a[i] * opa >> 8;
-        if (t != 0) d[i] = (uint8_t)to332(pack(mix(c ? spread(c[i]) : s, spread(from332(d[i])), weight(t))));
+    const uint8_t solid8 = (uint8_t)to332(solid);
+    for (int i = 0; i < n;) {
+        const uint32_t t = a[i];
+        if (t == 0) { for (i++; FOUR(0u); i += 4) {} continue; }
+        if (t == 255u && opa == 255u && !c) {
+            d[i] = solid8;
+            for (i++; FOUR(~0u); i += 4) *(uword_t *)(d + i) = solid8 * 0x01010101u;
+            continue;
+        }
+        d[i] = spread_to332(mix(c ? spread(c[i]) : s, k_spread332[d[i]], weight(opa == 255u ? t : t * opa >> 8)));
+        i++;
     }
+    #undef FOUR
+}
+
+// One color with the same alpha everywhere has few possible results. For large
+// areas of a screen with at most 256 colors they are looked up.
+//   8 bits per pixel: number = table[row & 3][column & 3][what was there]
+//   fewer: byte = table[row & 3][byte & 1][what was there]
+static bool mix_by_table(const box_t *b, uint32_t solid, uint32_t w) {
+    static const uint8_t bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+    const int pixels = (b->x1 - b->x0) * (b->y1 - b->y0);
+    const uint32_t s = spread(solid);
+    uint8_t *const table = (uint8_t *)g_draw_scratch;
+    if (g_fb_bpp == 8 && !numbered()) {
+        if (pixels < 300) return false;
+        for (uint32_t k = 0; k < 256; k++) table[k] = spread_to332(mix(s, k_spread332[k], w));
+        for (int y = b->y0; y < b->y1; y++) {
+            uint8_t *d = g_fb_back + (uint32_t)y * g_fb_stride + b->x0;
+            for (int n = b->x1 - b->x0; n > 0; n--, d++) *d = table[*d];
+        }
+        return true;
+    }
+    if (g_fb_bpp > 4 || pixels < 4000) return false;
+    const bool dither = g_state.dither_mode != DITHER_NONE;
+    const uint32_t kinds = dither ? 4 : 1, mask = packed_mask();
+    for (uint32_t y = 0; y < kinds; y++) {
+        uint8_t result[4][16];  // for one pixel
+        for (uint32_t k = 0; k <= mask; k++) {
+            const uint32_t mixed = pack(mix(s, spread(g_palette[k]), w));
+            for (uint32_t x = 0; x < 4; x++) {
+                const uint32_t t = !dither ? 8u : g_state.dither_mode == DITHER_BAYER2 ? (bayer[y][x] & 12u) + 2u : bayer[y][x];
+                result[x][k] = (uint8_t)palette_number(mixed, t);
+            }
+        }
+        const uint32_t per = 8u / g_fb_bpp;
+        for (uint32_t odd = 0; odd < 2; odd++) {
+            for (uint32_t k = 0; k < 256; k++) {
+                uint32_t v = 0;
+                for (uint32_t i = 0; i < per; i++) v = v << g_fb_bpp | result[(odd * per + i) & 3u][k >> (8u - g_fb_bpp * (i + 1u)) & mask];
+                table[(y * 2u + odd) * 256u + k] = (uint8_t)v;
+            }
+        }
+    }
+    for (int y = b->y0; y < b->y1; y++) {
+        const uint8_t *const t = table + (dither ? (uint32_t)(y & 3) * 512u : 0u);
+        uint8_t *const row = g_fb_back + (uint32_t)y * g_fb_stride;
+        const uint32_t from = (uint32_t)b->x0 * g_fb_bpp, to = (uint32_t)b->x1 * g_fb_bpp;  // bits
+        uint32_t at = from >> 3;
+        const uint32_t last = to >> 3, left = 0xFFu >> (from & 7u), right = 0xFF00u >> (to & 7u) & 0xFFu;
+        #define PUT(m) row[at] = (uint8_t)((row[at] & ~(m)) | (t[(at & 1u) * 256u + row[at]] & (m)))
+        if (at == last) { PUT(left & right); continue; }
+        if (from & 7u) { PUT(left); at++; }
+        if ((at & 1u) && at < last) { PUT(0xFFu); at++; }
+        for (; at + 2u <= last; at += 2) { row[at] = t[row[at]]; row[at + 1u] = t[256u + row[at + 1u]]; }
+        if (at < last) { PUT(0xFFu); at++; }
+        if (right) PUT(right);
+        #undef PUT
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -174,6 +316,9 @@ void handle_blend_rect(const uint8_t *p, uint16_t len) {
     box_t b;
     coprocessor_set_error(ERR_OK);
     if (p[10] == 0 || !clip_box(rd16s(p), rd16s(p + 2), rd16(p + 4), rd16(p + 6), &b)) return;
+    const uint32_t w = weight(p[10]);
+    if (w == 0) return;
+    if (w < 32u && mix_by_table(&b, c, w)) return;
     for (int y = b.y0; y < b.y1; y++) put_row(b.x0, y, b.x1 - b.x0, NULL, c, NULL, p[10]);
 }
 
@@ -190,7 +335,7 @@ typedef struct {
 
 // Working memory: rows of at most this many pixels. Wider ones are drawn in parts.
 #define ROW_PIXELS 640u
-#define MAX_COLUMNS 512  // of the image, for the fast way of smoothing
+#define MAX_COLUMNS 512  // of the image, for the fast way of smoothing: see COLUMN()
 typedef struct {
     uint16_t color[ROW_PIXELS];
     uint8_t  alpha[ROW_PIXELS];
@@ -229,9 +374,29 @@ static inline source_t locate(int32_t pos) {
     return f < 0x80u ? (source_t){ at, at - 1, (0x7Fu - f) * 2u } : (source_t){ at, at + 1, (f - 0x80u) * 2u };
 }
 
+// weight(part) of the nearer neighbour of a position, and on which side it is
+static inline uint32_t neighbour(int32_t pos, int *side) {
+    const uint32_t f = (uint32_t)pos >> 8 & 0xFFu;
+    if (f < 0x80u) { *side = -1; return (0x81u - f) >> 2; }
+    *side = 1;
+    return (f - 0x7Eu) >> 2;
+}
+
 // Pixels from, from + 1, ... of a row that starts at (u, v) in the image
 static void fetch(const image_t *m, bool smooth, int32_t u, int32_t v, int32_t ux, int32_t vx, int n, uint16_t *color, uint8_t *alpha) {
+    const bool plain = smooth && m->format == PIXEL_FORMAT_RGB565;
     for (int i = 0; i < n; i++, u = advance(u, ux, 1), v = advance(v, vx, 1)) {
+        if (plain && (uint32_t)((u >> 16) - 1) < (uint32_t)(m->w - 2) && (uint32_t)((v >> 16) - 1) < (uint32_t)(m->h - 2) && m->w > 2 && m->h > 2) {
+            // Not at the edge: the usual case
+            int side_x, side_y;
+            const uint32_t wx = neighbour(u, &side_x), wy = neighbour(v, &side_y);
+            const uint16_t *const px = (const uint16_t *)(const void *)(m->px + (uint32_t)(v >> 16) * m->stride) + (u >> 16);
+            const uint32_t s = spread(px[0]);
+            const uint32_t h = mix(spread(px[side_x]), s, wx), d = mix(spread(*(const uint16_t *)(const void *)((const uint8_t *)px + side_y * (int)m->stride)), s, wy);
+            color[i] = pack((h + d) >> 1 & SPREAD);
+            alpha[i] = 255;
+            continue;
+        }
         source_t x = locate(u), y = locate(v);
         if (x.at < 0 || x.at >= m->w || y.at < 0 || y.at >= m->h) { alpha[i] = 0; color[i] = 0; continue; }
         const uint32_t c = color_at(m, x.at, y.at), a = alpha_at(m, x.at, y.at);
@@ -258,31 +423,62 @@ static void fetch(const image_t *m, bool smooth, int32_t u, int32_t v, int32_t u
     }
 }
 
+// Another common case: no smoothing, no rotation, and s_rows.column says which pixel of
+// the image belongs to each column. All of them lie inside of it.
+static void pick_row(const image_t *m, int row, int n) {
+    const uint8_t  *line   = m->px + (uint32_t)row * m->stride;
+    const uint16_t *column = s_rows.column;
+    switch (m->format) {
+        case PIXEL_FORMAT_RGB332: for (int i = 0; i < n; i++) s_rows.color[i] = (uint16_t)from332(line[column[i]]); return;
+        case IMAGE_FORMAT_A8:     for (int i = 0; i < n; i++) s_rows.alpha[i] = line[column[i]]; return;
+        case IMAGE_FORMAT_A4:     for (int i = 0; i < n; i++) s_rows.alpha[i] = (uint8_t)((line[column[i] >> 1] >> (column[i] & 1 ? 0 : 4) & 15u) * 17u); return;
+        default: break;
+    }
+    const uint16_t *color = (const uint16_t *)(const void *)line;
+    for (int i = 0; i < n; i++) s_rows.color[i] = color[column[i]];
+    if (m->format != IMAGE_FORMAT_RGB565A8) return;
+    const uint8_t *alpha = m->alpha + (uint32_t)row * (m->stride / 2u);
+    for (int i = 0; i < n; i++) s_rows.alpha[i] = alpha[column[i]];
+}
+
 // The common case of fetch(): an opaque RGB565 image, scaled, not rotated, and
 // only pixels whose neighbours lie inside it. The part that comes from the left
 // and right stays the same as long as the row in the image does.
 static int s_across_row;  // of the image, that s_rows.across holds; -1 = none
 
-static void smooth_row(const image_t *m, int32_t u, int32_t v, int32_t ux, int n, uint16_t *out) {
+// s_rows.column: the pixel of the image counted from `first`, the weight of its nearer
+// neighbour and on which side that is. The same for all rows.
+#define COLUMN(c)       ((c) & (MAX_COLUMNS - 1u))
+#define COLUMN_WEIGHT(c) ((c) >> 10)
+#define COLUMN_RIGHT    512u
+static void smooth_columns(int32_t u, int32_t ux, int n) {
+    const int first = u >> 16;
+    for (int i = 0; i < n; i++, u += ux) {
+        int side;
+        const uint32_t w = neighbour(u, &side);
+        s_rows.column[i] = (uint16_t)((uint32_t)((u >> 16) - first) | (side > 0 ? COLUMN_RIGHT : 0u) | w << 10);
+    }
+}
+
+static void smooth_row(const image_t *m, int32_t u, int32_t v, int n, uint16_t *out) {
     const source_t y = locate(v);
-    const uint16_t *here = (const uint16_t *)(m->px + (uint32_t)y.at * m->stride);
-    const uint16_t *next = (const uint16_t *)(m->px + (uint32_t)y.next * m->stride);
-    const int first = locate(u).at;
+    const int first = u >> 16;
+    const uint16_t *here = (const uint16_t *)(m->px + (uint32_t)y.at * m->stride) + first;
+    const uint16_t *next = (const uint16_t *)(m->px + (uint32_t)y.next * m->stride) + first;
+    const uint16_t *column = s_rows.column;
     if (s_across_row != y.at) {
         s_across_row = y.at;
-        int32_t pos = u;
-        for (int i = 0; i < n; i++, pos += ux) {
-            const source_t x = locate(pos);
-            s_rows.column[i] = (uint16_t)(x.at - first);
-            s_rows.across[i] = mix(spread(here[x.next]), spread(here[x.at]), weight(x.part));
+        for (int i = 0; i < n; i++) {
+            const uint32_t c = column[i];
+            const uint16_t *const px = here + COLUMN(c);
+            s_rows.across[i] = mix(spread(px[c & COLUMN_RIGHT ? 1 : -1]), spread(px[0]), COLUMN_WEIGHT(c));
         }
     }
-    const int      columns = s_rows.column[n - 1] + 1;
+    const int      columns = (int)COLUMN(column[n - 1]) + 1;
     const uint32_t w       = weight(y.part);
-    for (int i = 0; i < columns; i++) s_rows.down[i] = mix(spread(next[first + i]), spread(here[first + i]), w);
+    for (int i = 0; i < columns; i++) s_rows.down[i] = mix(spread(next[i]), spread(here[i]), w);
     const uint32_t *across = s_rows.across, *down = s_rows.down;
-    const uint16_t *column = s_rows.column;
-    for (int i = 0; i < n; i++) out[i] = pack(mix(across[i], down[column[i]], 16));
+    for (int i = 0; i < n; i++) out[i] = pack((across[i] + down[COLUMN(column[i])]) >> 1 & SPREAD);  // half of each
 }
 
 static void draw_columns(const uint8_t *p, const image_t *image, box_t b);
@@ -355,6 +551,18 @@ static void draw_columns(const uint8_t *p, const image_t *image, box_t b) {
     const bool smooth = (flags & IMAGE_SMOOTH) && !same;
     const bool direct = same && u >= 0 && (u >> 16) + n <= m.w && m.format != PIXEL_FORMAT_RGB332 && m.format != IMAGE_FORMAT_A4;
 
+    if (!direct && !smooth && !(flags & IMAGE_TRANSFORM)) {
+        int32_t pos = u;
+        for (int i = 0; i < n; i++, pos += ux) s_rows.column[i] = (uint16_t)(pos >> 16);
+        int row = -1;  // of the image, that s_rows holds
+        for (int dy = b.y0; dy < b.y1; dy++, v += vy) {
+            if (dither) dither_row(dy);
+            if (row != v >> 16) pick_row(&m, row = v >> 16, n);
+            put_row(b.x0, dy, n, mask ? NULL : s_rows.color, solid, opaque ? NULL : s_rows.alpha, opa);
+        }
+        return;
+    }
+
     // The columns that smooth_row() can do: those with neighbours on both sides
     int from = 0, to = 0;
     if (smooth && level && m.format == PIXEL_FORMAT_RGB565 && ux > 0 && (int64_t)u + (int64_t)ux * n < 0x7FFFFFFF) {
@@ -364,6 +572,7 @@ static void draw_columns(const uint8_t *p, const image_t *image, box_t b) {
         if (from == to || locate(u + ux * (to - 1)).at - locate(u + ux * from).at >= MAX_COLUMNS) from = to = 0;
     }
     s_across_row = -1;
+    if (to > from) smooth_columns(u + ux * from, ux, to - from);
 
     for (int dy = b.y0; dy < b.y1; dy++, u = advance(u, uy, 1), v = advance(v, vy, 1)) {
         if (dither) dither_row(dy);
@@ -378,7 +587,7 @@ static void draw_columns(const uint8_t *p, const image_t *image, box_t b) {
         int left = n, right = n;  // columns before left and from right on are still to do
         if (to > from && sv.at >= 0 && sv.at < m.h && sv.next >= 0 && sv.next < m.h) {
             uint16_t *const out = g_fb_bpp == 16 && opa == 255u ? (uint16_t *)(g_fb_back + (uint32_t)dy * g_fb_stride) + b.x0 + from : s_rows.color;
-            smooth_row(&m, u + ux * from, v, ux, to - from, out);
+            smooth_row(&m, u + ux * from, v, to - from, out);
             // With soft edges the image counts as one with alpha, like in fetch(): 255 times opa
             if (out == s_rows.color) put_row(b.x0 + from, dy, to - from, out, 0, NULL, m.soft_edges && opa != 255u ? 255u * opa >> 8 : opa);
             left  = from;
