@@ -33,7 +33,7 @@ static void use(const target_t *t) {
     g_fb_width  = t->bpp ? t->w : s_screen_w;
     g_fb_height = t->bpp ? t->h : s_screen_h;
     g_fb_bpp    = t->bpp ? t->bpp : s_screen_bpp;
-    g_fb_stride = (uint32_t)g_fb_width * g_fb_bpp / 8u;
+    g_fb_stride = ((uint32_t)g_fb_width * g_fb_bpp + 7u) / 8u;
     g_fb_size   = g_fb_stride * g_fb_height;
 }
 

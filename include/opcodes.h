@@ -4,7 +4,7 @@
 // PicoGPU SPI Command Opcodes (spec §5.2-5.3)
 // =============================================================================
 
-// --- System Control 0x10-0x17 ---
+// --- System Control 0x10-0x18 ---
 #define OP_SYSTEM_CONFIG        0x10
 #define OP_SOFT_RESET           0x11
 #define OP_BEGIN_FRAME          0x12
@@ -13,6 +13,7 @@
 #define OP_SET_DITHER_MODE      0x15
 #define OP_ENABLE_FRAME_STATS   0x16
 #define OP_SET_VM_MODE          0x17
+#define OP_SET_PALETTE          0x18
 
 // --- Drawing State 0x20-0x23 ---
 #define OP_PUSH_CLIP_RECT       0x20
@@ -118,6 +119,10 @@
 #define PIXEL_FORMAT_MONO4   0x21
 #define PIXEL_FORMAT_INDEX4  0x22
 #define PIXEL_FORMAT_RGB888  0x30
+#define PIXEL_FORMAT_MONO2   0x51
+#define PIXEL_FORMAT_INDEX2  0x52
+#define PIXEL_FORMAT_MONO1   0x61
+#define PIXEL_FORMAT_INDEX1  0x62
 
 // =============================================================================
 // Image formats of DRAW_IMAGE and DRAW_GLYPHS, besides RGB332 and RGB565 above

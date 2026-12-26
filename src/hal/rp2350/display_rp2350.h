@@ -52,3 +52,6 @@ uint32_t display_rp2350_vblank_count(void);
 // Switch pixel format within the active profile's bpp class. Takes effect at
 // the next VBLANK. Returns false if the format has no HSTX mapping for it.
 bool display_rp2350_set_pixel_format(uint8_t format_enum);
+
+// g_palette has changed
+void display_rp2350_palette_changed(void);

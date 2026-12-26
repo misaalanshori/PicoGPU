@@ -6,6 +6,7 @@
 #include "primitives.h"
 #include "primitives_fpu.h"
 #include "effects.h"
+#include "packed.h"
 #include "scissor.h"
 #include "framebuffer.h"
 #include "../state/coprocessor_state.h"
@@ -622,9 +623,8 @@ static void prim_flood_fill(const uint8_t *p, uint16_t len) {
 void handle_fill_screen(const uint8_t *payload, uint16_t len) {
     if (!g_fb_back) { coprocessor_set_error(ERR_NOT_ACTIVE); return; }
     uint16_t color = (len >= 2) ? ((uint16_t)payload[0] | ((uint16_t)payload[1] << 8)) : 0;
-    if (g_fb_bpp == 8) {
-        // Fast memset for 8bpp
-        memset(g_fb_back, color & 0xFF, g_fb_size);
+    if (g_fb_bpp <= 8) {
+        memset(g_fb_back, g_fb_bpp == 8 ? color & 0xFF : packed_byte(color), g_fb_size);
     } else {
         // 16bpp: two pixels at a time
         uint32_t *fb32 = (uint32_t *)g_fb_back;

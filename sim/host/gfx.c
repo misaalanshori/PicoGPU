@@ -30,31 +30,39 @@ void *fast_memmove(void *, const void *, size_t);
 #include "../../src/graphics/blit.h"
 #include "../../src/graphics/image.h"
 #include "../../src/graphics/target.h"
+#include "../../src/graphics/packed.h"
+#include "../../src/graphics/palette.h"
 #include "../../host_sdk/gpu_driver.c"
 
 gpu_state_t g_state;
 void coprocessor_set_error(uint8_t err) { g_state.last_error = err; }
 void display_rp2350_wait_beam(int y0, int y1) { (void)y0; (void)y1; }
+void display_rp2350_palette_changed(void) {}
 
 static int failures;
 static const char *what;
 #define CHECK(ok, ...) do { if (!(ok) && failures++ < 20) { printf("FAIL %s, %d bpp: ", what, g_fb_bpp); printf(__VA_ARGS__); puts(""); } } while (0)
 
 static uint32_t seed = 1;
-static int rnd(int from, int to) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return from + (int)(seed % (uint32_t)(to - from + 1)); }
+static int rnd(int from, int to) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return (int)((uint32_t)from + seed % ((uint32_t)to - (uint32_t)from + 1u)); }
 
 enum { W = 320, H = 240 };
 static uint32_t fb[W * H / 2 + 64], copy[W * H / 2 + 64];
-static void use(int bpp) {
+static void use(int bpp, int format) {
     memset(&g_state, 0, sizeof g_state);
-    g_state.active_pixel_format = bpp == 16 ? PIXEL_FORMAT_RGB565 : PIXEL_FORMAT_RGB332;
+    g_state.active_pixel_format = (uint8_t)format;
     g_fb_bpp = (uint8_t)bpp; g_fb_width = W; g_fb_height = H; g_fb_stride = W * bpp / 8; g_fb_size = g_fb_stride * H;
     g_fb_back = g_fb_front = (uint8_t *)fb;
     target_init();
     scissor_init();
 }
-static uint16_t px(const void *buf, int x, int y) { return g_fb_bpp == 16 ? ((const uint16_t *)buf)[y * W + x] : ((const uint8_t *)buf)[y * W + x]; }
-static uint16_t color(void) { return (uint16_t)(rnd(1, 0xffff) | 1) & (g_fb_bpp == 16 ? 0xffff : 0xff); }
+static uint16_t px(const void *buf, int x, int y) {
+    if (g_fb_bpp >= 8) return g_fb_bpp == 16 ? ((const uint16_t *)buf)[y * W + x] : ((const uint8_t *)buf)[y * W + x];
+    const int bit = (y * W + x) * g_fb_bpp;  // the left pixel in the highest bits
+    return ((const uint8_t *)buf)[bit / 8] >> (8 - g_fb_bpp - bit % 8) & ((1 << g_fb_bpp) - 1);
+}
+static uint16_t all_bits(void) { return (uint16_t)((1u << g_fb_bpp) - 1u); }
+static uint16_t color(void) { return (uint16_t)(rnd(1, 0xffff) | 1) & all_bits(); }
 static void clear(void) { memset(fb, 0, sizeof fb); }
 static void noise(void) { for (unsigned i = 0; i < sizeof fb / 4; i++) fb[i] = (uint32_t)rnd(0, 0x7fffffff) * 5u; memcpy(copy, fb, sizeof fb); }
 
@@ -173,7 +181,9 @@ static int erase_group(int x, int y) {  // removes a connected group of pixels
     while (top) {
         x = stack[--top][0]; y = stack[top][1];
         if (x < 0 || y < 0 || x >= W || y >= H || !px(fb, x, y)) continue;
-        if (g_fb_bpp == 16) ((uint16_t *)fb)[y * W + x] = 0; else ((uint8_t *)fb)[y * W + x] = 0;
+        if (g_fb_bpp == 16) ((uint16_t *)fb)[y * W + x] = 0;
+        else if (g_fb_bpp == 8) ((uint8_t *)fb)[y * W + x] = 0;
+        else packed_put((uint8_t *)fb, (uint32_t)(y * W + x), 0);
         count++;
         for (int i = 0; i < 9; i++) if (top < W * H * 2) { stack[top][0] = (int16_t)(x + i % 3 - 1); stack[top++][1] = (int16_t)(y + i / 3 - 1); }
     }
@@ -187,7 +197,7 @@ static void t_flood(void) {
     static int queue[W * H];
     what = "flood fill";
     for (int i = 0; i < 700; i++) {
-        const uint16_t mask = g_fb_bpp == 16 ? 0xffff : 0xff, two[2] = { color(), color() };
+        const uint16_t mask = all_bits(), two[2] = { color(), color() };
         clear();
         for (int k = rnd(0, 30); k > 0; k--) { shape(rnd(0, KINDS - 1), two[k & 1]); draw(); }
         memcpy(copy, fb, sizeof fb);
@@ -343,7 +353,7 @@ static uint32_t pack(uint8_t *out, const uint8_t *img, uint32_t pixels, uint32_t
 
 static void t_sprites(void) {
     static uint8_t img[130 * 130 * 2], rle[130 * 130 * 4], vram[70000];
-    const uint32_t b = g_fb_bpp / 8u;
+    const uint32_t b = g_fb_bpp == 16 ? 2 : 1;
     gpu_system_config(b == 2 ? GPU_PROFILE_320x240_16BPP : GPU_PROFILE_320x240_DOUBLE, 0);
     for (int i = 0; i < 300; i++) {
         const int w = rnd(1, 130), h = rnd(1, 130), x = rnd(0, W - w), y = rnd(0, H - h), smooth = rnd(0, 40);
@@ -360,8 +370,8 @@ static void t_sprites(void) {
             if (kind >= 2) { CHECK(!memcmp(vram + 100, img, size) && vram[100 + size] == 0 && vram_get_used() == 100 + size, "%dx%d arrives damaged", w, h); continue; }
             for (int k = 0; k < W * H; k++) {
                 const int dx = k % W - x, dy = k / W - y;
-                const uint8_t *s = img + (uint32_t)(dy * w + dx) * b;
-                const uint16_t want = dx < 0 || dy < 0 || dx >= w || dy >= h ? 0 : b == 2 ? (uint16_t)(s[0] | s[1] << 8) : s[0];
+                const uint8_t *s = img + (dx < 0 || dy < 0 ? 0 : (uint32_t)(dy * w + dx) * b);
+                const uint16_t want = dx < 0 || dy < 0 || dx >= w || dy >= h ? 0 : b == 2 ? (uint16_t)(s[0] | s[1] << 8) : s[0] & all_bits();
                 if (px(fb, k % W, k / W) != want) { CHECK(0, "%dx%d wrong at %d,%d", w, h, dx, dy); break; }
             }
         }
@@ -371,12 +381,12 @@ static void t_sprites(void) {
 static void t_tiles(void) {
     static uint8_t vram[40000];
     for (int i = 0; i < 300; i++) {
-        const int b = g_fb_bpp / 8, tw = rnd(1, 20), th = rnd(1, 20), cols = rnd(1, 30), rows = rnd(1, 30), tiles = 12, sx = rnd(-500, 500), sy = rnd(-500, 500);
+        const int b = g_fb_bpp == 16 ? 2 : 1, tw = rnd(1, 20), th = rnd(1, 20), cols = rnd(1, 30), rows = rnd(1, 30), tiles = 12, sx = rnd(-500, 500), sy = rnd(-500, 500);
         const uint32_t map = (uint32_t)(tw * th * tiles * b);
         for (unsigned k = 0; k < map; k++) vram[k] = (uint8_t)rnd(0, 3);
         for (int k = 0; k < cols * rows; k++) vram[map + (uint32_t)k] = (uint8_t)rnd(0, tiles - 1);
         vram_init(vram, sizeof vram);
-        g_state.chroma_key_enabled = rnd(0, 1); g_state.chroma_key_color = (uint16_t)(b == 2 ? 0x0102 : 2); g_state.blend_mode = (uint8_t)(rnd(0, 2) ? 0 : rnd(1, 3));
+        g_state.chroma_key_enabled = rnd(0, 1); g_state.chroma_key_color = (uint16_t)(b == 2 ? 0x0102 : g_fb_bpp == 1 ? 1 : 2); g_state.blend_mode = (uint8_t)(rnd(0, 2) ? 0 : rnd(1, 3));
         const int cx = rnd(0, 100), cy = rnd(0, 100), cw = rnd(1, W), ch = rnd(1, H), clip = rnd(0, 1);
         if (clip) scissor_push((int16_t)cx, (int16_t)cy, (int16_t)cw, (int16_t)ch);
         what = "tile map";
@@ -384,7 +394,7 @@ static void t_tiles(void) {
         for (int k = 0; k < W * H; k++) {
             const int x = k % W, y = k / W, mx = ((x + sx) % (cols * tw) + cols * tw) % (cols * tw), my = ((y + sy) % (rows * th) + rows * th) % (rows * th);
             const uint8_t *t = vram + (vram[map + (uint32_t)(my / th * cols + mx / tw)] * tw * th + my % th * tw + mx % tw) * b;
-            const uint16_t c = b == 2 ? (uint16_t)(t[0] | t[1] << 8) : t[0], was = px(copy, x, y);
+            const uint16_t c = b == 2 ? (uint16_t)(t[0] | t[1] << 8) : t[0] & all_bits(), was = px(copy, x, y);
             const bool skip = (g_state.chroma_key_enabled && c == g_state.chroma_key_color) || (clip && (x < cx || y < cy || x >= cx + cw || y >= cy + ch));
             const uint16_t want = skip ? was : g_state.blend_mode == BLEND_XOR ? was ^ c : g_state.blend_mode == BLEND_OR ? was | c : g_state.blend_mode == BLEND_AND ? was & c : c;
             if (px(fb, x, y) != want) { CHECK(0, "%dx%d tiles, mode %d, key %d: wrong at %d,%d", tw, th, g_state.blend_mode, g_state.chroma_key_enabled, x, y); break; }
@@ -453,6 +463,16 @@ static uint16_t ref_blend(uint16_t color, int alpha, uint16_t was) {
     return alpha == 0 ? was : down(lv_mix(color, up((uint8_t)was), (uint8_t)alpha));
 }
 
+// The same on a screen that shows numbers of a palette. number: of the solid colour, or
+// -1 for an image, whose colours are rounded.
+static bool numbered(void) { return g_fb_bpp < 8 || g_state.active_pixel_format == PIXEL_FORMAT_INDEX8; }
+static uint16_t ref_number(uint16_t c, int number, int alpha, uint16_t was) {
+    const int w = (alpha + 4) >> 3;
+    if (w == 0) return was;
+    if (w == 32 && number >= 0) return (uint16_t)number;
+    return (uint16_t)palette_number(w == 32 ? c : lv_mix(c, g_palette[was], (uint8_t)alpha), 8);
+}
+
 // Two buffers, filled in turn; the one that has been sent is wiped
 static uint8_t batch[2][GPU_BATCH_MAX];
 static uint8_t *batch_send(uint8_t *buf, uint32_t len) {
@@ -489,6 +509,7 @@ static void t_images(void) {
         if (clip) scissor_push((int16_t)cx, (int16_t)cy, (int16_t)cw, (int16_t)ch);
         const uint8_t *out = screen ? (const uint8_t *)fb : vram + target;
         memcpy(before, out, (size_t)(tw * th * tbpp / 8));
+        const bool numbers = screen && numbered();
 
         const int kind = rnd(0, 6), scaled = rnd(0, 2), turned = rnd(0, 3) == 0;
         ref_img_t m = { .w = rnd(1, 90), .h = rnd(1, 60), .format = formats[rnd(0, 4)] };
@@ -497,7 +518,7 @@ static void t_images(void) {
         m.px = vram + offset;
         const uint8_t opacity = (uint8_t)(rnd(0, 1) ? 255 : rnd(1, 254));
         const uint16_t c = color();
-        const uint16_t c565 = tbpp == 16 ? c : up((uint8_t)c);
+        const uint16_t c565 = tbpp == 16 ? c : numbers ? g_palette[c] : up((uint8_t)c);
         int x = rnd(-40, tw), y = rnd(-30, th), w = scaled ? rnd(1, 330) : m.w, h = scaled ? rnd(1, 200) : m.h;
         int flags = rnd(0, 3) * GPU_IMAGE_HFLIP | rnd(0, 1) * GPU_IMAGE_SMOOTH;
         gpu_transform_t t = { m.w * 65536 / w / 2, m.h * 65536 / h / 2, m.w * 65536 / w, 0, 0, m.h * 65536 / h };
@@ -524,19 +545,20 @@ static void t_images(void) {
         CHECK(g_fb_width == tw && g_fb_height == th && g_fb_bpp == tbpp, "target %dx%d", g_fb_width, g_fb_height);
         for (int k = 0; k < tw * th; k++) {
             const int px_x = k % tw, px_y = k / tw;
-            uint16_t want = tbpp == 16 ? ((const uint16_t *)before)[k] : before[k];
-            const uint16_t got = tbpp == 16 ? ((const uint16_t *)out)[k] : out[k];
+            uint16_t want = screen ? px(before, px_x, px_y) : tbpp == 16 ? ((const uint16_t *)before)[k] : before[k];
+            const uint16_t got = screen ? px(out, px_x, px_y) : tbpp == 16 ? ((const uint16_t *)out)[k] : out[k];
             const bool shown = !clip || (px_x >= cx && px_y >= cy && px_x < cx + cw && px_y < cy + ch);
             if (shown && kind == 1) for (int q = 0; q < glyphs; q++) {
                 const int gx = px_x - g[q].x, gy = px_y - g[q].y;
                 if (gx < 0 || gy < 0 || gx >= g[q].w || gy >= g[q].h) continue;
                 const ref_img_t gm = { vram + g[q].offset, g[q].w, g[q].h, m.format == GPU_IMAGE_A4 ? (g[q].w + 1) / 2 : g[q].w, m.format };
                 const int a = ref_alpha(&gm, gx, gy);
-                want = ref_blend(c565, opacity == 255 ? a : a * opacity >> 8, want);
+                const int all = opacity == 255 ? a : a * opacity >> 8;
+                want = numbers ? ref_number(c565, c, all, want) : ref_blend(c565, all, want);
             }
             const int dx = px_x - x, dy = px_y - y;
             if (shown && kind != 1 && dx >= 0 && dy >= 0 && dx < w && dy < h) {
-                if (kind == 0) want = ref_blend(c565, opacity, want);
+                if (kind == 0) want = numbers ? ref_number(c565, c, opacity, want) : ref_blend(c565, opacity, want);
                 else {
                     const int ix = flags & GPU_IMAGE_HFLIP ? w - 1 - dx : dx, iy = flags & GPU_IMAGE_VFLIP ? h - 1 - dy : dy;
                     const int64_t u = t.u + (int64_t)t.ux * ix + (int64_t)t.uy * iy, v = t.v + (int64_t)t.vx * ix + (int64_t)t.vy * iy;
@@ -544,7 +566,9 @@ static void t_images(void) {
                     const bool plain = t.ux == 65536 && t.vy == 65536 && t.vx == 0 && t.uy == 0;
                     const int a = ref_sample(&m, u, v, (flags & GPU_IMAGE_SMOOTH) && !plain, fade, &s);
                     const bool opaque = !fade && (m.format == GPU_IMAGE_RGB332 || m.format == GPU_IMAGE_RGB565);
-                    want = ref_blend(m.format >= GPU_IMAGE_A8 ? c565 : s, opaque ? opacity : opacity == 255 ? a : a * opacity >> 8, want);
+                    const int all = opaque ? opacity : opacity == 255 ? a : a * opacity >> 8;
+                    const bool solid = m.format >= GPU_IMAGE_A8;
+                    want = numbers ? ref_number(solid ? c565 : s, solid ? c : -1, all, want) : ref_blend(solid ? c565 : s, all, want);
                 }
             }
             if (got != want) { CHECK(0, "%d: %dx%d format %02x flags %02x opacity %d to %dx%d at %d,%d, %d bpp: %04x instead of %04x at %d,%d", i, m.w, m.h, m.format, flags, opacity, w, h, x, y, tbpp, got, want, px_x, px_y); break; }
@@ -562,7 +586,7 @@ static void t_images(void) {
 // as RGB332 reaches
 static void t_dither(void) {
     static uint8_t vram[16 * 16 * 2];
-    if (g_fb_bpp != 8) return;
+    if (numbered() || g_fb_bpp != 8) return;
     what = "dithered image";
     vram_init(vram, sizeof vram);
     for (int c = 0; c < 65536; c += 37) {
@@ -583,13 +607,68 @@ static void t_dither(void) {
     g_state.dither_mode = DITHER_NONE;
 }
 
+// From a colour to a number and back
+static void t_palette(void) {
+    if (!numbered()) return;
+    const int colors = 1 << g_fb_bpp, format = g_state.active_pixel_format;
+    const bool index = (format & 15) == 2;
+    for (int round = 0; round < (index ? 40 : 1); round++) {
+        what = "palette";
+        if (round) {
+            uint8_t cmd[513] = { 0 };
+            const int first = rnd(0, colors - 1), count = rnd(1, colors - first);
+            uint16_t sent[256];
+            for (int i = 0; i < count; i++) { sent[i] = (uint16_t)rnd(0, 65535); memcpy(cmd + 1 + 2 * i, &sent[i], 2); }
+            cmd[0] = (uint8_t)first;
+            handle_set_palette(cmd, (uint16_t)(1 + 2 * count));
+            CHECK(g_state.last_error == ERR_OK && !memcmp(g_palette + first, sent, (size_t)count * 2), "SET_PALETTE %d from %d", count, first);
+            handle_set_palette(cmd, (uint16_t)(1 + 2 * (colors - first + 1)));
+            CHECK(g_state.last_error != ERR_OK, "SET_PALETTE beyond the end is accepted");
+        }
+        for (int i = 0; i < 3000; i++) {
+            const uint16_t c = (uint16_t)rnd(0, 65535);
+            const int ch[3] = { (c >> 11) * 255 / 31, (c >> 5 & 63) * 255 / 63, (c & 31) * 255 / 31 };
+            double mean[3] = { 0 };
+            for (uint32_t t = 0; t < 16; t++) {
+                const uint32_t k = palette_number(c, t);
+                CHECK(k < (uint32_t)colors, "number %u", k);
+                const uint16_t p = g_palette[k];
+                mean[0] += (p >> 11) * 255 / 31 / 16.0; mean[1] += (p >> 5 & 63) * 255 / 63 / 16.0; mean[2] += (p & 31) * 255 / 31 / 16.0;
+            }
+            if ((format & 15) == 0) for (int q = 0; q < 3; q++) CHECK(fabs(mean[q] - ch[q]) < 17, "%04x dithered: channel %d is %.0f instead of %d", c, q, mean[q], ch[q]);
+            if ((format & 15) == 1) CHECK(fabs(mean[1] - (0.299 * ch[0] + 0.587 * ch[1] + 0.114 * ch[2])) < 17, "%04x dithered: grey %.0f", c, mean[1]);
+            // Without dithering no other colour is much nearer
+            const uint16_t p = g_palette[palette_number(c, 8)];
+            double got = 0, best = 1e9;
+            for (int k = -1; k < colors; k++) {
+                const uint16_t o = k < 0 ? p : g_palette[k];
+                const double r = ch[0] - (o >> 11) * 255 / 31, g = ch[1] - (o >> 5 & 63) * 255 / 63, b = ch[2] - (o & 31) * 255 / 31;
+                const double far = index ? sqrt(3 * r * r + 6 * g * g + b * b) : 0;
+                if (k < 0) got = far; else if (far < best) best = far;
+            }
+            CHECK(got <= best + 125, "%04x becomes %04x, %.0f away, but there is one at %.0f", c, p, got, best);
+        }
+        // A colour of the palette is itself, up to what RGB565 can say about it
+        if (format == PIXEL_FORMAT_RGB121 || (format & 15) == 1) for (int k = 0; k < colors; k++) for (uint32_t t = 5; t < 12; t += 3) CHECK(palette_number(g_palette[k], t) == (uint32_t)k, "colour %d becomes %u at %u", k, palette_number(g_palette[k], t), t);
+    }
+    palette_select((uint8_t)format);
+}
+
 int main(int argc, char **argv) {
-    const int only = argc > 1 ? atoi(argv[1]) : 0;  // 8 or 16 bpp; both without an argument
-    use(8);
-    if (only != 16) { what = "memory"; t_memory(); }
-    for (int bpp = 8; bpp <= 16; bpp += 8) {
-        if (only && only != bpp) continue;
-        use(bpp);
+    setvbuf(stdout, NULL, _IONBF, 0);  // what was found stays visible after a crash
+    // The number of a mode; all without an argument
+    static const struct { int bpp, format; } modes[] = {
+        { 8, PIXEL_FORMAT_RGB332 }, { 16, PIXEL_FORMAT_RGB565 }, { 8, PIXEL_FORMAT_INDEX8 }, { 4, PIXEL_FORMAT_RGB121 }, { 4, PIXEL_FORMAT_MONO4 },
+        { 4, PIXEL_FORMAT_INDEX4 }, { 2, PIXEL_FORMAT_MONO2 }, { 2, PIXEL_FORMAT_INDEX2 }, { 1, PIXEL_FORMAT_MONO1 }, { 1, PIXEL_FORMAT_INDEX1 },
+    };
+    const int only = argc > 1 ? atoi(argv[1]) : -1;
+    use(8, PIXEL_FORMAT_RGB332);
+    if (only <= 0) { what = "memory"; t_memory(); }
+    for (int i = 0; i < (int)(sizeof modes / sizeof modes[0]); i++) {
+        if (only >= 0 && only != i) continue;
+        use(modes[i].bpp, modes[i].format);
+        if (palette_has((uint8_t)modes[i].format)) palette_select((uint8_t)modes[i].format);
+        t_palette();
         t_shapes(); t_borders(); t_flood(); t_curves(); t_gradients(); t_regions(); t_sprites(); t_tiles(); t_images(); t_dither();
     }
     printf(failures ? "%d failures\n" : "PASS\n", failures);

@@ -5,6 +5,7 @@
 
 #include "blit.h"
 #include "effects.h"
+#include "packed.h"
 #include "framebuffer.h"
 #include "../assets/vram.h"
 #include "../state/coprocessor_state.h"
@@ -216,7 +217,8 @@ void handle_draw_vram_sprite(const uint8_t *payload, uint16_t len) {
                 // Skip if chroma key matches (chroma key acts as transparency in palette mode)
                 bool is_key = g_state.chroma_key_enabled &&
                     ((g_fb_bpp == 16 && pix == g_state.chroma_key_color) ||
-                     (g_fb_bpp == 8  && (pix & 0xFF) == (g_state.chroma_key_color & 0xFF)));
+                     (g_fb_bpp == 8  && (pix & 0xFF) == (g_state.chroma_key_color & 0xFF)) ||
+                     (g_fb_bpp < 8   && ((pix ^ g_state.chroma_key_color) & packed_mask()) == 0u));
                 if (!is_key) pix = pal_col;
             }
 

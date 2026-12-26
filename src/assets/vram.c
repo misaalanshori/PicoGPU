@@ -1,4 +1,5 @@
 #include "vram.h"
+#include "../graphics/packed.h"
 #include "error_codes.h"
 #include "../state/coprocessor_state.h"
 #include "../graphics/target.h"
@@ -176,7 +177,10 @@ void handle_capture_region(const uint8_t *payload, uint32_t len)
         uint32_t src_col = src_x < 0 ? 0u : (uint32_t)src_x;
         uint8_t *src_ptr = g_fb_back + (uint32_t)(uint16_t)fy * g_fb_stride + src_col * bpp;
         uint32_t valid   = (col_start < copy_cols) ? (uint32_t)(copy_cols - col_start) : 0u;
-        if (valid > 0) memcpy(dst_row + (uint32_t)col_start * bpp, src_ptr, valid * bpp);
+        if (g_fb_bpp < 8) {
+            const uint8_t *row = g_fb_back + (uint32_t)(uint16_t)fy * g_fb_stride;
+            for (uint32_t i = 0; i < valid; i++) dst_row[(uint32_t)col_start + i] = (uint8_t)packed_get(row, src_col + i);
+        } else if (valid > 0) memcpy(dst_row + (uint32_t)col_start * bpp, src_ptr, valid * bpp);
         // Trailing zeros if needed
         uint32_t written = (uint32_t)col_start + valid;
         if (written < w) memset(dst_row + written * bpp, 0, (w - written) * bpp);

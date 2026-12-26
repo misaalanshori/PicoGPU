@@ -1,6 +1,7 @@
 #include "region.h"
 #include "effects.h"
 #include "framebuffer.h"
+#include "packed.h"
 #include "../assets/vram.h"
 #include "../state/coprocessor_state.h"
 #include "error_codes.h"
@@ -16,8 +17,21 @@ static inline int16_t  r16s(const uint8_t *p) { return (int16_t)((uint16_t)p[0]|
 static inline uint16_t r16u(const uint8_t *p) { return (uint16_t)p[0]|((uint16_t)p[1]<<8); }
 static inline uint32_t r32u(const uint8_t *p) { return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24); }
 
+// Pixels of a packed row, to or from one byte for each
+static void move_packed(uint8_t *line, uint32_t x, uint32_t y, uint32_t w, bool store) {
+    uint8_t *row = g_fb_back + y * g_fb_stride;
+    if (store) for (uint32_t i = 0; i < w; i++) packed_put(row, x + i, line[i]);
+    else       for (uint32_t i = 0; i < w; i++) line[i] = (uint8_t)packed_get(row, x + i);
+}
+
 // Part of a row that may continue at the other end of the screen, to or from line
 static void move_row(uint8_t *line, int x, int y, int w, bool store) {
+    if (g_fb_bpp < 8) {
+        const int first = w < g_fb_width - x ? w : g_fb_width - x;
+        move_packed(line, (uint32_t)x, (uint32_t)y, (uint32_t)first, store);
+        move_packed(line + first, 0, (uint32_t)y, (uint32_t)(w - first), store);
+        return;
+    }
     const uint32_t bpp = g_fb_bpp / 8u;
     const uint32_t first = (uint32_t)(w < g_fb_width - x ? w : g_fb_width - x) * bpp, rest = (uint32_t)w * bpp - first;
     uint8_t *row = g_fb_back + (uint32_t)y * g_fb_stride, *at = row + (uint32_t)x * bpp;
@@ -29,8 +43,9 @@ static void move_row(uint8_t *line, int x, int y, int w, bool store) {
 // destination may overlap in any way.
 static void copy_wrapped(int sx, int sy, int w, int h, int dx, int dy) {
     const int W = g_fb_width, H = g_fb_height;
-    uint8_t *const line = (uint8_t *)g_draw_scratch, *const kept = line + g_fb_stride;
-    if (2 * g_fb_stride > sizeof(g_draw_scratch)) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
+    const uint32_t bytes = g_fb_bpp < 8 ? g_fb_width : g_fb_stride;
+    uint8_t *const line = (uint8_t *)g_draw_scratch, *const kept = line + bytes;
+    if (2 * bytes > sizeof(g_draw_scratch)) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
     if (w > W) w = W;
     if (h > H) h = H;
     sx = (sx % W + W) % W;  dx = (dx % W + W) % W;
@@ -98,6 +113,18 @@ void handle_copy_region(const uint8_t *payload, uint16_t len) {
         if (sy < 0 || sy >= g_fb_height) continue;
         if (dy < 0 || dy >= g_fb_height) continue;
 
+        if (g_fb_bpp < 8) {
+            const uint32_t from = (uint32_t)(src_x + col_start) * g_fb_bpp, to = (uint32_t)(dst_x + col_start) * g_fb_bpp, bits = (uint32_t)(col_end - col_start) * g_fb_bpp;
+            if (((from | to | bits) & 7u) == 0u) {
+                memmove(g_fb_back + (uint32_t)dy * g_fb_stride + to / 8u, g_fb_back + (uint32_t)sy * g_fb_stride + from / 8u, bits / 8u);
+            } else {
+                uint8_t *const line = (uint8_t *)g_draw_scratch;
+                move_packed(line, (uint32_t)(src_x + col_start), (uint32_t)sy, (uint32_t)(col_end - col_start), false);
+                move_packed(line, (uint32_t)(dst_x + col_start), (uint32_t)dy, (uint32_t)(col_end - col_start), true);
+            }
+            continue;
+        }
+
         uint8_t *src_row = g_fb_back + (uint32_t)sy * g_fb_stride + (uint32_t)(src_x + col_start) * bpp;
         uint8_t *dst_row = g_fb_back + (uint32_t)dy * g_fb_stride + (uint32_t)(dst_x + col_start) * bpp;
         memmove(dst_row, src_row, (uint32_t)(col_end - col_start) * bpp);
@@ -121,6 +148,17 @@ void handle_replace_color(const uint8_t *payload, uint16_t len) {
         for (uint32_t i = 0; i < total_pixels; i++) {
             if (fb[i] == old_c) fb[i] = new_c;
         }
+    } else if (g_fb_bpp < 8) {
+        // What becomes of each byte
+        uint8_t *const table = (uint8_t *)g_draw_scratch;
+        for (uint32_t b = 0; b < 256; b++) {
+            uint32_t v = b;
+            for (uint32_t at = 0; at < 8; at += g_fb_bpp) {
+                if ((b >> at & packed_mask()) == (old_c & packed_mask())) v = (v & ~(packed_mask() << at)) | (new_c & packed_mask()) << at;
+            }
+            table[b] = (uint8_t)v;
+        }
+        for (uint32_t i = 0; i < g_fb_size; i++) g_fb_back[i] = table[g_fb_back[i]];
     } else {
         uint8_t oc = (uint8_t)(old_c & 0xFF);
         uint8_t nc = (uint8_t)(new_c & 0xFF);

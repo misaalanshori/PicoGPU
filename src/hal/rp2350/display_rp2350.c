@@ -179,3 +179,5 @@ bool display_rp2350_set_pixel_format(uint8_t format_enum) {
     s_format_pending = dvi_scanout_running();
     return true;
 }
+
+void display_rp2350_palette_changed(void) {}  // the output has no palette yet

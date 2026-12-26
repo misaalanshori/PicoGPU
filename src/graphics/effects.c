@@ -9,6 +9,7 @@
 // effect_pack(), which gradients use. A colour that arrives packed is exact.
 
 #include "effects.h"
+#include "packed.h"
 #include "scissor.h"
 #include "../../include/opcodes.h"
 #include <string.h>
@@ -47,6 +48,10 @@ static const uint8_t s_bayer4[4][4] = {
 // have one channel.
 static void channel_max(int max[3]) {
     if (g_fb_bpp == 16) { max[0] = 31; max[1] = 63; max[2] = 31; }
+    else if (g_fb_bpp < 8) {
+        const bool rgb = g_state.active_pixel_format == PIXEL_FORMAT_RGB121;
+        max[0] = rgb ? 1 : (int)packed_mask(); max[1] = rgb ? 3 : 0; max[2] = rgb ? 1 : 0;
+    }
     else if (g_state.active_pixel_format == PIXEL_FORMAT_RGB332) { max[0] = 7; max[1] = 7; max[2] = 3; }
     else { max[0] = 255; max[1] = 0; max[2] = 0; }
 }
@@ -56,6 +61,10 @@ void effect_unpack(uint16_t color, float ch[3]) {
     channel_max(max);
     ch[0] = ch[1] = ch[2] = 0.0f;
     if (g_fb_bpp == 16) { ch[0] = (float)(color >> 11); ch[1] = (float)((color >> 5) & 63u); ch[2] = (float)(color & 31u); }
+    else if (g_fb_bpp < 8) {
+        if (max[1]) { ch[0] = (float)(color >> 3 & 1u); ch[1] = (float)(color >> 1 & 3u); ch[2] = (float)(color & 1u); }
+        else        { ch[0] = (float)(color & packed_mask()); }
+    }
     else if (max[1])    { ch[0] = (float)((color >> 5) & 7u); ch[1] = (float)((color >> 2) & 7u); ch[2] = (float)(color & 3u); }
     else                { ch[0] = (float)(color & 0xFFu); }
 }
@@ -74,6 +83,7 @@ uint16_t effect_pack(const float ch[3], int x, int y) {
         if (v[i] > max[i]) v[i] = max[i];
     }
     if (g_fb_bpp == 16) return (uint16_t)((v[0] << 11) | (v[1] << 5) | v[2]);
+    if (g_fb_bpp < 8)   return (uint16_t)(max[1] ? v[0] << 3 | v[1] << 1 | v[2] : v[0]);
     if (max[1])         return (uint16_t)((v[0] << 5) | (v[1] << 2) | v[2]);
     return (uint16_t)v[0];
 }
@@ -92,12 +102,18 @@ static inline uint16_t blend(uint16_t color, uint16_t existing) {
 
 uint16_t effect_read_pixel(int16_t x, int16_t y) {
     if (g_fb_bpp == 8) return g_fb_back[(uint32_t)y * g_fb_stride + (uint32_t)x];
+    if (g_fb_bpp < 8)  return (uint16_t)packed_get(g_fb_back + (uint32_t)y * g_fb_stride, (uint32_t)x);
     return ((const uint16_t *)g_fb_back)[(uint32_t)y * g_fb_width + (uint32_t)x];
 }
 
+// Do two colours look the same on the target?
+static inline bool same_color(uint16_t a, uint16_t b) {
+    return g_fb_bpp == 16 ? a == b : ((a ^ b) & (g_fb_bpp == 8 ? 0xFFu : packed_mask())) == 0u;
+}
+
 bool effect_result(uint16_t *color, uint16_t existing) {
-    if (g_fb_bpp == 8) *color &= 0xFFu;
-    if (g_state.chroma_key_enabled && *color == (g_fb_bpp == 8 ? g_state.chroma_key_color & 0xFFu : g_state.chroma_key_color)) return false;
+    if (g_state.chroma_key_enabled && same_color(*color, g_state.chroma_key_color)) return false;
+    if (g_fb_bpp < 16) *color &= (uint16_t)(g_fb_bpp == 8 ? 0xFFu : packed_mask());
     *color = blend(*color, existing);
     return true;
 }
@@ -113,15 +129,15 @@ void effect_write_pixel(int16_t x, int16_t y, uint16_t color) {
     if (!scissor_test(x, y)) return;
 
     // 3. Chroma key (spec §6.5)
-    if (g_state.chroma_key_enabled) {
-        if (g_fb_bpp == 8  && (uint8_t)(color & 0xFF) == (uint8_t)(g_state.chroma_key_color & 0xFF)) return;
-        if (g_fb_bpp == 16 && color == g_state.chroma_key_color) return;
-    }
+    if (g_state.chroma_key_enabled && same_color(color, g_state.chroma_key_color)) return;
 
     // 4. Blend mode (spec §6.5) and framebuffer write
     if (g_fb_bpp == 8) {
         uint8_t *px = g_fb_back + (uint32_t)y * g_fb_stride + (uint32_t)x;
         *px = (uint8_t)blend(color, *px);
+    } else if (g_fb_bpp < 8) {
+        uint8_t *row = g_fb_back + (uint32_t)y * g_fb_stride;
+        packed_put(row, (uint32_t)x, g_state.blend_mode == BLEND_OVERWRITE ? color : blend(color, (uint16_t)packed_get(row, (uint32_t)x)));
     } else { // 16bpp
         uint16_t *px = (uint16_t *)g_fb_back + (uint32_t)y * g_fb_width + (uint32_t)x;
         *px = blend(color, *px);
@@ -138,9 +154,27 @@ static bool clip_span(int16_t *x0, int16_t *x1, int16_t y) {
     return *x0 <= *x1 && scissor_clip_hspan(x0, x1, y);
 }
 
+// Pixels x0 to x1 of a packed row. Whole bytes at once, also with a blend mode.
+static void packed_span(uint8_t *row, uint32_t x0, uint32_t x1, uint16_t color, bool overwrite) {
+    const uint32_t from = x0 * g_fb_bpp, to = (x1 + 1u) * g_fb_bpp;  // bits
+    const uint8_t  c = packed_byte(color);
+    uint8_t *p = row + (from >> 3), *const last = row + (to >> 3);
+    uint32_t left = 0xFFu >> (from & 7u);                            // what belongs to the span
+    const uint32_t right = 0xFF00u >> (to & 7u) & 0xFFu;
+    #define PUT(mask) *p = (uint8_t)((*p & ~(mask)) | ((overwrite ? c : blend(c, *p)) & (mask)))
+    if (p == last) { left &= right; PUT(left); return; }
+    PUT(left);
+    p++;
+    if (overwrite) { memset(p, c, (size_t)(last - p)); p = last; }
+    else           for (; p < last; p++) *p = (uint8_t)blend(c, *p);
+    if (right) PUT(right);
+    #undef PUT
+}
+
 void effect_overwrite_hspan(int16_t x0, int16_t x1, int16_t y, uint16_t color) {
     if (!clip_span(&x0, &x1, y)) return;
     uint32_t count = (uint32_t)(x1 - x0 + 1);
+    if (g_fb_bpp < 8) { packed_span(g_fb_back + (uint32_t)y * g_fb_stride, (uint32_t)x0, (uint32_t)x1, color, true); return; }
     if (g_fb_bpp == 8) {
         memset(g_fb_back + (uint32_t)y * g_fb_stride + (uint32_t)x0,
                (uint8_t)(color & 0xFF), count);
@@ -158,6 +192,7 @@ void effect_overwrite_hspan(int16_t x0, int16_t x1, int16_t y, uint16_t color) {
 void effect_fill_hspan(int16_t x0, int16_t x1, int16_t y, uint16_t color) {
     if (g_state.blend_mode == BLEND_OVERWRITE) { effect_overwrite_hspan(x0, x1, y, color); return; }
     if (!clip_span(&x0, &x1, y)) return;
+    if (g_fb_bpp < 8) { packed_span(g_fb_back + (uint32_t)y * g_fb_stride, (uint32_t)x0, (uint32_t)x1, color, false); return; }
     if (g_fb_bpp == 8) {
         uint8_t *row = g_fb_back + (uint32_t)y * g_fb_stride;
         for (int x = x0; x <= x1; x++) row[x] = (uint8_t)blend(color, row[x]);
@@ -173,6 +208,9 @@ void effect_write_row(int x0, int x1, int y, const uint16_t *color, unsigned mas
     if (!clip_span(&from, &to, (int16_t)y)) return;
     if (g_state.chroma_key_enabled || g_state.blend_mode != BLEND_OVERWRITE) {
         for (int x = from; x <= to; x++) effect_write_pixel((int16_t)x, (int16_t)y, color[(unsigned)x & mask]);
+    } else if (g_fb_bpp < 8) {
+        uint8_t *row = g_fb_back + (uint32_t)y * g_fb_stride;
+        for (int x = from; x <= to; x++) packed_put(row, (uint32_t)x, color[(unsigned)x & mask]);
     } else if (g_fb_bpp == 8) {
         uint8_t *row = g_fb_back + (uint32_t)y * g_fb_stride;
         for (int x = from; x <= to; x++) row[x] = (uint8_t)color[(unsigned)x & mask];
@@ -186,11 +224,15 @@ void effect_blit_row(int x, int y, const uint8_t *src, int n) {
     if (y < 0 || y >= g_fb_height || x + n <= 0 || x >= g_fb_width) return;
     int16_t from = (int16_t)(x < 0 ? 0 : x), to = (int16_t)(x + n < g_fb_width ? x + n - 1 : g_fb_width - 1);
     if (!clip_span(&from, &to, (int16_t)y)) return;
-    const uint32_t bpp = g_fb_bpp / 8u;
+    const uint32_t bpp = g_fb_bpp == 16 ? 2u : 1u;
     uint8_t *row = g_fb_back + (uint32_t)y * g_fb_stride;
     src -= x * (int)bpp;  // now src and row have the same index
     if (g_state.blend_mode != BLEND_OVERWRITE) {
         for (int i = from; i <= to; i++) effect_write_pixel((int16_t)i, (int16_t)y, bpp == 2 ? (uint16_t)(src[2 * i] | src[2 * i + 1] << 8) : src[i]);
+    } else if (g_fb_bpp < 8) {
+        for (int i = from; i <= to; i++) {
+            if (!g_state.chroma_key_enabled || !same_color(src[i], g_state.chroma_key_color)) packed_put(row, (uint32_t)i, src[i]);
+        }
     } else if (!g_state.chroma_key_enabled) {
         memcpy(row + (uint32_t)from * bpp, src + from * (int)bpp, (uint32_t)(to - from + 1) * bpp);
     } else if (bpp == 1) {

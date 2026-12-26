@@ -13,6 +13,8 @@ import argparse, concurrent.futures as cf, os, pathlib, re, shutil, subprocess, 
 SIM = pathlib.Path(__file__).resolve().parent
 FW = SIM.parent
 OUT = SIM / "out"
+# Pixel formats in the order of host/gfx.c
+FORMATS = ["RGB332", "RGB565", "INDEX8", "RGB121", "MONO4", "INDEX4", "MONO2", "INDEX2", "MONO1", "INDEX1"]
 EXE = SIM / "target" / "release" / ("picogpu-sim.exe" if os.name == "nt" else "picogpu-sim")
 
 
@@ -64,7 +66,7 @@ def build_demo(demo, dll="demo.dll", link_packets=6, extra=()):
 
 def build_drawing():
     """The firmware's drawing code for this PC, with the checks in host/gfx.c."""
-    src = [FW / "src/graphics" / f"{n}.c" for n in ("effects", "primitives", "primitives_fpu", "region", "scissor", "blit", "target", "image")] + [FW / "src/assets/vram.c"]
+    src = [FW / "src/graphics" / f"{n}.c" for n in ("effects", "primitives", "primitives_fpu", "region", "scissor", "blit", "target", "image", "palette")] + [FW / "src/assets/vram.c"]
     flags = ["-O2", "-w", "-DFEATURE_TARGET_RP2350=1", "-DFEATURE_FPU_PRIMITIVES=1", f"-I{FW / 'include'}", f"-I{FW / 'src'}", f"-I{FW / 'src/graphics'}"]
     return run([tool("zig"), "cc", *flags, "-o", OUT / "gfx.exe", SIM / "host/gfx.c", *src])
 
@@ -151,8 +153,8 @@ def tests(a):
     # both cores busy and in each other's way
     yield "replay is exact: script latency", ["both", "vm", "--scenes", 3]
     yield "replay is exact: script stress", ["both", "vm", "--scenes", 10, "--seed", 2, "--ms", 3000]
-    for bpp in (8, 16):
-        yield f"drawing, {bpp} bpp", ["drawing", bpp]
+    for f in FORMATS:
+        yield f"drawing, {f}", ["drawing", f]
     yield "hdmi eye", ["eye"]
     yield "viewer session", ["session"]
     # The demo's boot link test must judge the wiring correctly; the simulator
@@ -166,7 +168,7 @@ def tests(a):
 def execute(args):
     """Run one case. "both": with and without replay, which must print the same."""
     if args[0] == "drawing":
-        return run([OUT / "gfx.exe", args[1]])
+        return run([OUT / "gfx.exe", FORMATS.index(args[1])])
     if args[0] != "both":
         return run([EXE, *args], SIM)
     (code, a), (slow, b) = (run([EXE, *args[1:], *x], SIM) for x in ([], ["--no-replay"]))

@@ -8,6 +8,8 @@
 
 #include "image.h"
 #include "effects.h"
+#include "packed.h"
+#include "palette.h"
 #include "scissor.h"
 #include "target.h"
 #include "../assets/vram.h"
@@ -40,6 +42,9 @@ static inline uint32_t from332(uint32_t c) {
     const uint32_t r = c >> 5 & 7u, g = c >> 2 & 7u, b = c & 3u;
     return (r << 2 | r >> 1) << 11 | (g << 3 | g) << 5 | (b << 3 | b << 1 | b >> 1);
 }
+// Does the screen show numbers of a palette? Targets in VRAM never do.
+static inline bool numbered(void) { return g_fb_bpp < 8u || (g_fb_bpp == 8u && g_target_is_screen && g_state.active_pixel_format == PIXEL_FORMAT_INDEX8); }
+
 static inline uint32_t to332(uint32_t c) { return (c >> 8 & 0xE0u) | (c >> 6 & 0x1Cu) | (c >> 3 & 3u); }
 
 // ---------------------------------------------------------------------------
@@ -84,9 +89,33 @@ static void copy_to332(uint8_t *d, const uint16_t *c, int n, int x) {
     while (n-- > 0) *d++ = (uint8_t)to332(*c++);
 }
 
+// The same for a screen whose pixels are numbers of a palette
+static uint16_t s_solid_number;  // the number of the solid colour, exactly
+
+static void put_numbers(int x, int y, int n, const uint16_t *c, uint32_t solid, const uint8_t *a, uint32_t opa) {
+    static const uint8_t bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+    uint8_t *const row = g_fb_back + (uint32_t)y * g_fb_stride;
+    uint8_t round_up[4];
+    for (int i = 0; i < 4; i++) {
+        round_up[i] = g_state.dither_mode == DITHER_NONE ? 8 : g_state.dither_mode == DITHER_BAYER2 ? (uint8_t)((bayer[y & 3][i] & 12) + 2) : bayer[y & 3][i];
+    }
+    for (int i = 0; i < n; i++) {
+        const uint32_t at = (uint32_t)(x + i), w = weight(!a ? opa : opa == 255u ? a[i] : a[i] * opa >> 8);
+        if (w == 0) continue;
+        uint32_t number = s_solid_number;
+        if (c || w < 32u) {
+            uint32_t color = c ? c[i] : solid;
+            if (w < 32u) color = pack(mix(spread(color), spread(g_palette[g_fb_bpp == 8 ? row[at] : packed_get(row, at)]), w));
+            number = palette_number(color, round_up[at & 3u]);
+        }
+        if (g_fb_bpp == 8) row[at] = (uint8_t)number; else packed_put(row, at, number);
+    }
+}
+
 // n pixels at (x, y), all inside the target and the clip rectangle. Colours: c,
 // or solid if c is NULL. Alpha: a (NULL: opaque) times opa.
 static void put_row(int x, int y, int n, const uint16_t *c, uint32_t solid, const uint8_t *a, uint32_t opa) {
+    if (numbered()) { put_numbers(x, y, n, c, solid, a, opa); return; }
     const uint32_t s = spread(solid);
     if (g_fb_bpp == 16) {
         uint16_t *d = (uint16_t *)(g_fb_back + (uint32_t)y * g_fb_stride) + x;
@@ -137,7 +166,12 @@ static bool clip_box(int x, int y, int w, int h, box_t *b) {
 }
 
 // A colour in the target's format as RGB565
-static inline uint32_t color565(uint16_t c) { return g_fb_bpp == 16 ? c : from332(c); }
+static uint32_t color565(uint16_t c) {
+    if (g_fb_bpp == 16) return c;
+    if (!numbered()) return from332(c);
+    s_solid_number = (uint16_t)(g_fb_bpp == 8 ? c & 0xFFu : c & packed_mask());
+    return g_palette[s_solid_number];
+}
 
 void handle_blend_rect(const uint8_t *p, uint16_t len) {
     if (len < 11) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
@@ -255,6 +289,8 @@ static void smooth_row(const image_t *m, int32_t u, int32_t v, int32_t ux, int n
     for (int i = 0; i < n; i++) out[i] = pack(mix(across[i], down[column[i]], 16));
 }
 
+static void draw_columns(const uint8_t *p, const image_t *image, box_t b);
+
 void handle_draw_image(const uint8_t *p, uint16_t len) {
     if (len < 23 || !g_vram) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
     const int      x = rd16s(p), y = rd16s(p + 2), w = rd16(p + 4), h = rd16(p + 6);
@@ -285,9 +321,21 @@ void handle_draw_image(const uint8_t *p, uint16_t len) {
     coprocessor_set_error(ERR_OK);
     box_t b;
     if (opa == 0 || !clip_box(x, y, w, h, &b)) return;
+    if (flags & IMAGE_NO_TEAR) display_rp2350_wait_beam(b.y0, b.y1);
+    // The working memory holds a part of a row on very wide screens
+    for (const int end = b.x1; b.x0 < end; b.x0 = b.x1) {
+        b.x1 = end - b.x0 > (int)TARGET_MAX_WIDTH ? b.x0 + (int)TARGET_MAX_WIDTH : end;
+        draw_columns(p, &m, b);
+    }
+}
+
+static void draw_columns(const uint8_t *p, const image_t *image, box_t b) {
+    const image_t  m = *image;
+    const int      x = rd16s(p), y = rd16s(p + 2), w = rd16(p + 4), h = rd16(p + 6);
+    const uint8_t  flags = p[19], opa = p[20];
     const uint32_t solid  = color565(rd16(p + 21));
     const bool     mask   = m.format >= IMAGE_FORMAT_A8, opaque = m.format == PIXEL_FORMAT_RGB332 || m.format == PIXEL_FORMAT_RGB565;
-    const bool     dither = g_fb_bpp == 8 && !mask && g_state.dither_mode != DITHER_NONE;
+    const bool     dither = g_fb_bpp == 8 && !numbered() && !mask && g_state.dither_mode != DITHER_NONE;
     const int      n      = b.x1 - b.x0;
 
     int32_t u, v, ux, vx = 0, uy = 0, vy;
@@ -321,8 +369,6 @@ void handle_draw_image(const uint8_t *p, uint16_t len) {
         if (from == to || locate(u + ux * (to - 1)).at - locate(u + ux * from).at >= MAX_COLUMNS) from = to = 0;
     }
     s_across_row = -1;
-
-    if (flags & IMAGE_NO_TEAR) display_rp2350_wait_beam(b.y0, b.y1);
 
     for (int dy = b.y0; dy < b.y1; dy++, u = advance(u, uy, 1), v = advance(v, vy, 1)) {
         if (dither) dither_row(dy);
@@ -373,6 +419,12 @@ void handle_draw_glyphs(const uint8_t *p, uint16_t len) {
         for (int dy = b.y0; dy < b.y1; dy++) {
             const uint8_t *row = g_vram + offset + (uint32_t)(dy - y) * stride;
             if (!a4) { put_row(b.x0, dy, b.x1 - b.x0, NULL, color, row + (b.x0 - x), opa); continue; }
+            if (numbered()) {
+                uint8_t alpha[255];
+                for (int dx = b.x0, sx = b.x0 - x; dx < b.x1; dx++, sx++) alpha[dx - b.x0] = (uint8_t)((row[sx >> 1] >> (sx & 1 ? 0 : 4) & 15u) * 17u);
+                put_numbers(b.x0, dy, b.x1 - b.x0, NULL, color, alpha, opa);
+                continue;
+            }
             uint8_t *line = g_fb_back + (uint32_t)dy * g_fb_stride;
             for (int dx = b.x0, sx = b.x0 - x; dx < b.x1; dx++, sx++) {
                 const uint32_t t = w4[row[sx >> 1] >> (sx & 1 ? 0 : 4) & 15u];
