@@ -53,7 +53,7 @@ bool dl_is_recording(void) { return s_recording; }
 // ---------------------------------------------------------------------------
 void handle_begin_display_list(const uint8_t *payload, uint16_t len) {
     if (len < 9) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
-    if (s_recording) { coprocessor_set_error(ERR_INVALID_PARAM); return; } // nested recording forbidden
+    if (s_recording) { coprocessor_set_error(ERR_DISPLAY_LIST_ACTIVE); return; } // nested recording forbidden
 
     uint8_t  slot_id     = payload[0];
     uint32_t vram_offset = (uint32_t)payload[1]|((uint32_t)payload[2]<<8)|((uint32_t)payload[3]<<16)|((uint32_t)payload[4]<<24);
@@ -79,7 +79,7 @@ void handle_begin_display_list(const uint8_t *payload, uint16_t len) {
 // No payload. Writes 8-byte header into VRAM and finalises the recording.
 // ---------------------------------------------------------------------------
 void handle_end_display_list(void) {
-    if (!s_recording) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
+    if (!s_recording) { coprocessor_set_error(ERR_NO_DISPLAY_LIST); return; }
 
     // M5 fix: guard against byte_count truncation
     if (s_cursor > 0xFFFFu) {
