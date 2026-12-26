@@ -35,7 +35,8 @@ The viewer runs the same simulator in a window ([GPUI](https://github.com/zed-in
 
 Space pauses, `l` steps one line, `f` one frame, arrow keys go from packet to
 packet, `+` and `-` zoom. Stepping and slowing down do not change what the chip
-does: simulated time does not depend on the PC. Expect 10 to 100 % of real time.
+does: simulated time does not depend on the PC. The first moments run in real time,
+because the chip sleeps. Once the GPU draws, expect 10 to 45 % of real time.
 
 It needs Rust 1.100, which rustup installs by itself; the rest of the simulator
 builds with older versions. The first build takes a few minutes.
@@ -63,6 +64,7 @@ lists where the time went.
 | `faults` | Both boards powered up together, floating wires, bit errors, stray clock edges, a frozen core, ignored responses: the link recovers and video is never disturbed |
 | `vm` | Scripts: results in all modes, pictures identical to the host's, 60 fps without the host, SPI latency, endless loops, faults, damaged and random bytecode, RESET at any time |
 | `shapes` | Extreme arguments: every drawing command ends within a second and stays inside its memory |
+| `replay` | Waiting loops are played back instead of interpreted, for speed: that must not change a single cycle |
 | margins | All of the above with CPU, flash, DMA, wiring and host timing pushed far past plausible values |
 
 Run one case directly to see more, for example:
@@ -181,6 +183,7 @@ measure your board, and monitor quirks are not modelled at all.
 | File | Contents |
 |---|---|
 | `src/cpu.rs`, `decode.rs` | Cortex-M33 |
+| `src/cpu/lap.rs` | Replay of waiting loops, for speed (`--no-replay` turns it off) |
 | `src/soc.rs` | Memory map, flash timing, clocks, GPIO, boot ROM calls |
 | `src/dma.rs`, `pio.rs`, `hstx.rs`, `usb.rs` | Peripherals |
 | `src/monitor.rs` | Virtual DVI sink |

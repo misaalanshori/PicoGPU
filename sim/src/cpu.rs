@@ -10,6 +10,8 @@
 use crate::decode::*;
 use crate::soc::Soc;
 
+mod lap;
+
 pub const NEVER: u64 = u64::MAX;
 const EXC_RETURN_MASK: u32 = 0xffff_ff80;
 
@@ -23,11 +25,13 @@ pub struct Timing {
     pub irq_chain: u32,
     /// Extra percentage added to every instruction (0 = nominal).
     pub scale_pct: u32,
+    /// Play back waiting loops instead of interpreting them (see `lap`).
+    pub replay: bool,
 }
 
 impl Default for Timing {
     fn default() -> Self {
-        Timing { irq_entry: 14, irq_exit: 12, irq_chain: 8, scale_pct: 0 }
+        Timing { irq_entry: 14, irq_exit: 12, irq_chain: 8, scale_pct: 0, replay: true }
     }
 }
 
@@ -163,6 +167,7 @@ pub struct Cpu {
     trap: Option<Trap>,
     pub faults: u64, // handled script faults
     pub fault_log: Vec<String>,
+    lap: lap::Lap,
     /// Cycles and flash wait cycles per 16 bytes of code, when profiling.
     pub prof: Option<std::collections::HashMap<u32, (u64, u64)>>,
 }
@@ -210,7 +215,7 @@ impl Cpu {
             trace: [0; 64], tpos: 0, idle_cycles: 0, sleep_from: 0, sp_min: !0,
             psplim: 0, psp_room: !0, pend_sv: false, pend_st: false, shpr3: 0, syst_csr: 0, syst_rvr: 0, syst_next: NEVER, syst_flag: false, sys_count: [0; 2],
             msplim: 0, ccr: 0x201, cpacr: 0, shpr1: 0, shpr2: 0, shcsr: 0, cfsr: 0, mmfar: 0, bfar: 0, demcr: 0, dwt_ctrl: 0, actlr: 0, scr: 0, lazy_fp: false, saved: ([0; 16], 0),
-            npriv: false, mpu_ctrl: 0, mpu_rnr: 0, mpu: [(0, 0); 8], trap: None, faults: 0, fault_log: vec![], prof: None,
+            npriv: false, mpu_ctrl: 0, mpu_rnr: 0, mpu: [(0, 0); 8], trap: None, faults: 0, fault_log: vec![], lap: Default::default(), prof: None,
         }
     }
 
@@ -243,7 +248,9 @@ impl Cpu {
     #[inline(always)]
     fn request(&mut self, soc: &mut Soc, s: u64) {
         let a = self.fnext;
-        let done = s + 1 + soc.fetch_wait(self.id, a, s) as u64;
+        let w = soc.fetch_wait(self.id, a, s);
+        let done = s + 1 + w as u64;
+        if self.lap.rec { self.lap.fetched(a, s as i64 - self.t as i64, w) }
         self.fw[(a >> 2 & 3) as usize] = done;
         self.ibus = done;
         self.fnext = a.wrapping_add(4);
@@ -386,6 +393,7 @@ impl Cpu {
     }
 
     fn enter(&mut self, soc: &mut Soc, mut exc: u32, chained: bool) {
+        self.lap.rec = false;
         let fp = self.fpca;
         let frame = if fp { 26 } else { 8 };
         let thread = self.active_stack.is_empty();
@@ -783,7 +791,8 @@ impl Cpu {
             }
         }
         // Accesses that lost their slot to a higher-priority master afterwards.
-        self.t += std::mem::take(&mut soc.owed[self.id]) as u64;
+        let owed = std::mem::take(&mut soc.owed[self.id]);
+        self.t += owed as u64;
         let pc = self.r[15];
         let user = self.user();
         if user {
@@ -797,6 +806,7 @@ impl Cpu {
             o = decode(soc.fetch16(pc), soc.fetch16(pc + 2), pc);
             soc.put_op(pc, o);
         }
+        if self.lap.rec { self.note(pc, &o, owed) }
         // branched to? (decides what can be issued together with it)
         let arrived = self.fcur == !0;
         let start = self.fetch(soc, pc, o.len, self.t);
@@ -842,10 +852,12 @@ impl Cpu {
         self.prev_sets = o.fl & FL_SETS != 0;
         self.prev_stack = o.fl & FL_STACK != 0;
         if let Some(p) = &mut self.prof { let e = p.entry(pc & !15).or_default(); e.0 += cy as u64; e.1 += stall as u64 }
+        if self.lap.rec { self.lap.finished(cy) }
         self.finish(cy);
         if self.control_spsel { let sp = self.r[13]; if self.trap.is_none() && !self.below_limit(sp) { self.note_psp(sp) } }
         else if self.msplim != 0 { let sp = self.r[13]; self.below_limit(sp); }
-        if self.trap.is_some() { self.take_trap(soc, pc) }
+        if self.trap.is_some() { return self.take_trap(soc, pc) }
+        if o.fl & FL_BACK != 0 && self.r[15] == o.imm && self.tm.replay { self.head() }
     }
 
     /// Wait for the FPU and hand it the instruction. Returns the cycles waited.
@@ -876,6 +888,7 @@ impl Cpu {
     #[cold]
     fn take_trap(&mut self, soc: &mut Soc, pc: u32) {
         let Some(t) = self.trap.take() else { return };
+        self.lap.rec = false;
         if self.halted { return }
         if t.exc == 11 {
             if self.sys_prio(11) as i32 >= self.cur_prio() { return self.die(soc, "SVC cannot preempt here: HardFault".into()) }
@@ -936,6 +949,7 @@ impl Cpu {
         let m = [0, 1, 3, 0, 1][sz as usize];
         if addr & m != 0 && !self.split(soc, addr, sz, 0, cy) { return 0 }
         let (v, w) = soc.read(self.id, addr, sz, self.t + *cy as u64);
+        if self.lap.rec { if addr & m == 0 { self.lap.loaded(addr, sz, *cy, v, w) } }
         *cy += 1 + w;
         if soc.bus_err { soc.bus_err = false; self.fault(5, PRECISERR | BFARVALID, addr) }
         v

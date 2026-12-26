@@ -82,6 +82,9 @@ Builds everything and opens a window with the HDMI picture, memory, signals and
 logs. The first build takes a few minutes and downloads Rust 1.100. Space pauses,
 the arrow keys go from packet to packet.
 
+It starts in real time and drops to 10 to 45 % as soon as the GPU draws. That is
+normal: until then the chip mostly sleeps, and a sleeping chip is quick to simulate.
+
 ### Run all tests
 
 ```powershell

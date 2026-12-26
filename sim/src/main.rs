@@ -9,6 +9,7 @@ use rp2350::sim::*;
 use rp2350::soc::*;
 use rp2350::{monitor, png, si};
 
+#[derive(Clone)]
 pub struct Opts {
     pub elf: String,
     pub dll: String,
@@ -58,6 +59,7 @@ fn parse() -> (String, Opts) {
             "--ms" => { o.ms = v().parse().unwrap(); i += 1 }
             "--seed" => { o.seed = v().parse().unwrap(); i += 1 }
             "--overhead" => { o.overhead = v().parse().unwrap(); i += 1 }
+            "--no-replay" => o.tm.replay = false,
             "--slow" => { o.tm.scale_pct = v().parse().unwrap(); i += 1 }
             "--flash-extra" => { o.p.flash_extra = v().parse().unwrap(); i += 1 }
             "--dreq" => { o.p.dreq_latency = v().parse().unwrap(); o.p.pio_dreq = o.p.dreq_latency; i += 1 }
@@ -200,6 +202,41 @@ fn cmd_run(o: Opts) {
     for w in s.soc.warnings.iter().take(8) { println!("  warn: {}", w) }
     if let Some(f) = s.fault() { println!("  FAULT: {}", f) }
     println!("{}", if m.locked && q.bad_cmds + q.underruns == 0 { "PICTURE" } else { "NO PICTURE" });
+}
+
+/// Waiting loops are played back instead of interpreted (`cpu/lap.rs`). That
+/// must not change anything: run each scene both ways and compare the complete
+/// state of the chip and everything that left it.
+fn cmd_replay(o: Opts) {
+    use std::hash::{Hash, Hasher};
+    let mut same = true;
+    for scene in if o.list.is_empty() { vec![4] } else { o.list.clone() } {
+        let run = |replay: bool| {
+            let mut o = o.clone();
+            o.tm.replay = replay;
+            let mut h = boot(&o);
+            h.sim.soc.trace = Some(vec![]);
+            let d = Demo::load(&o.dll);
+            let api = h.api();
+            d.sym::<extern "C" fn(*const host::HostApi)>("demo_bind")(&api);
+            d.sym::<extern "C" fn()>("demo_setup")();
+            if scene != 0 { d.sym::<extern "C" fn(i32)>("demo_goto")(scene as i32) }
+            let step = d.sym::<extern "C" fn()>("demo_loop");
+            let (t, w) = (h.t, std::time::Instant::now());
+            while h.t < t + (o.ms * FS_PER_MS as f64) as u64 && h.hang.is_none() { step() }
+            let speed = (h.t - t) as f64 / 1e15 / w.elapsed().as_secs_f64();
+            d.unload();
+            let (s, x) = (&h.sim, &mut std::collections::hash_map::DefaultHasher::new());
+            (&s.soc.ram, &s.soc.trace, &s.soc.te_log, &s.soc.usb.log, s.soc.contention, s.soc.xip.hits, s.soc.xip.misses).hash(x);
+            (s.soc.hstx.min_slack, s.soc.hstx.words, &s.soc.hstx.mon.frame_times, s.soc.peek_registers()).hash(x);
+            for c in &s.cpu { (c.r, c.t, c.xpsr(), c.instrs, c.idle_cycles, c.isr_cyc, c.isr_max, c.trace).hash(x) }
+            (x.finish(), speed)
+        };
+        let ((a, slow), (b, fast)) = (run(false), run(true));
+        same &= a == b;
+        println!("scene {:2}: {} at {:.2}x real time, {:.2}x without replay", scene, if a == b { "identical" } else { "DIFFERENT" }, fast, slow);
+    }
+    println!("{}", if same { "PASS" } else { "FAIL" });
 }
 
 fn cmd_boot(o: Opts) {
@@ -753,6 +790,7 @@ fn main() {
     match c.as_str() {
         "boot" => cmd_boot(o),
         "run" => cmd_run(o),
+        "replay" => cmd_replay(o),
         "demo" => cmd_demo(o),
         "profiles" => cmd_profiles(o),
         "stress" => cmd_stress(o),
@@ -765,6 +803,6 @@ fn main() {
         "isa" => cmd_isa(o),
         "session" => cmd_session(o),
         "shapes" => vmtest::cmd_shapes(o),
-        _ => println!("usage: picogpu-sim boot|run|demo|profiles|stress|faults|link|eye|linktest|vm [options]"),
+        _ => println!("usage: picogpu-sim boot|run|replay|demo|profiles|stress|faults|link|eye|linktest|vm [options]"),
     }
 }

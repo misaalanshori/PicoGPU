@@ -512,6 +512,30 @@ impl Soc {
         (done - t) as u32
     }
 
+    /// Can this core push the others aside on the memory ports?
+    pub fn core_first(&self, core: usize) -> bool { self.prio[0][core] }
+
+    /// Repeat instruction fetches, given as address, time from `t` and wait
+    /// states, if all of them hit the cache and wait as long again. Otherwise
+    /// change nothing.
+    #[inline(always)]
+    pub fn fetch_again(&mut self, core: usize, f: &[(u32, i32, u32)], t: u64) -> bool {
+        let who = M_I0 + core;
+        let slot = |a: u32, c: u64| (P_XIP + (a >> 3 & 1) as usize) * NSLOT + (c as usize & (NSLOT - 1));
+        for (a, d, w) in f {
+            let (line, c) = ((a & 0x3ff_ffff) >> 3, (t as i64 + *d as i64) as u64);
+            if self.xip.busy[(line & 1) as usize] > c || !self.xip.tags[(line & 1023) as usize].contains(&line) { return false }
+            if (0..*w as u64).any(|i| self.slots[slot(*a, c + i)].0 != c + i) || self.slots[slot(*a, c + *w as u64)].0 == c + *w as u64 { return false }
+        }
+        for (a, d, w) in f {
+            let c = (t as i64 + *d as i64) as u64 + *w as u64;
+            self.slots[slot(*a, c)] = (c, who as u8);
+            self.contention[core] += *w as u64;
+        }
+        self.xip.hits[core] += f.len() as u64;
+        true
+    }
+
     /// One transfer on the flash bus; returns when its data is available.
     fn qmi_read(&mut self, addr: u32, bytes: u32, t: u64) -> u64 {
         let tm = self.apb[ix(QMI + 0x0c)];

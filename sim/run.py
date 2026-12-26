@@ -127,6 +127,13 @@ def tests(a):
             yield f"wires {cm} cm at 40 MHz: {n}", ["link", "--ms", 14, "--spi-mhz", 40, "--wires-cm", cm, "--wire-opt", o]
     for s in (1, 2, 3):
         yield f"stress on 20 cm wires {s}", ["stress", "--seed", s, "--ms", 250, "--wires-cm", 20, "--wire-opt", bundle]
+    # Shortcuts in the simulator must not change a single cycle.
+    for s in (1, 4, 11, 16, 17):
+        yield f"replay is exact: scene {s}", ["replay", "--scenes", s, "--ms", 400]
+    yield "replay is exact: 20 cm wires", ["replay", "--scenes", 9, "--ms", 200, "--wires-cm", 20]
+    # both cores busy and in each other's way
+    yield "replay is exact: script latency", ["both", "vm", "--scenes", 3]
+    yield "replay is exact: script stress", ["both", "vm", "--scenes", 10, "--seed", 2, "--ms", 3000]
     yield "hdmi eye", ["eye"]
     yield "viewer session", ["session"]
     # The demo's boot link test must judge the wiring correctly; the simulator
@@ -135,6 +142,15 @@ def tests(a):
     yield "link test GOOD: 30 cm", ["linktest", "--wires-cm", 30, "--wire-opt", "spread=1"]
     yield "link test SLOW: 400 pF load", ["linktest", "--wires-cm", 20, "--wire-opt", "c=400,spread=1.4"]
     yield "link test BROKEN: 60 cm ribbon", ["linktest", "--wires-cm", 60, "--wire-opt", "couple=0.6,ground=0.3"]
+
+
+def execute(args):
+    """Run one case. "both": with and without replay, which must print the same."""
+    if args[0] != "both":
+        return run([EXE, *args], SIM)
+    (code, a), (slow, b) = (run([EXE, *args[1:], *x], SIM) for x in ([], ["--no-replay"]))
+    a, b = (re.sub(r"wall [\d.]+ s", "", t) for t in (a, b))
+    return code or slow, a if a == b else f"different without replay:\n{a}\n{b}".replace("PASS", "")
 
 
 def judge(name, code, text):
@@ -187,7 +203,7 @@ def main():
     failed = n = 0
     slack = []
     with cf.ThreadPoolExecutor(a.jobs) as ex:
-        jobs = {ex.submit(run, [EXE, *args], SIM): (name, args) for name, args in tests(a)}
+        jobs = {ex.submit(execute, args): (name, args) for name, args in tests(a)}
         for f in cf.as_completed(jobs):
             (name, args), (code, text) = jobs[f], f.result()
             n += 1

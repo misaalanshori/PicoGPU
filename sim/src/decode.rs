@@ -190,6 +190,7 @@ pub const FL_FREE: u16 = 16;
 pub const FL_NOP: u16 = 32;
 /// Multiply-accumulate on the FPU.
 pub const FL_FMAC: u16 = 64;
+pub const FL_BACK: u16 = 128; // branch to an earlier address: the end of a loop
 
 // memory size codes
 pub const SZ_B: u8 = 0;
@@ -227,6 +228,7 @@ pub fn is32(h: u16) -> bool {
 pub fn decode(h1: u16, h2: u16, pc: u32) -> Op {
     let mut o = if is32(h1) { dec32(h1 as u32, h2 as u32, pc) } else { dec16(h1 as u32, pc) };
     timing(&mut o, !is32(h1) && !is32(h2));
+    if matches!(o.k, K::B | K::Bcc) && o.imm <= pc { o.fl |= FL_BACK }
     o
 }
 

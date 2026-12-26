@@ -187,13 +187,14 @@ impl Sim {
                     let (cpu, soc) = (&mut self.cpu[i], &mut self.soc);
                     loop {
                         soc.now = cpu.t;
-                        cpu.step(soc);
+                        if !(cpu.replaying() && cpu.replay(soc, lim)) { cpu.step(soc) }
                         if cpu.t > lim || soc.next_ev <= cpu.t || soc.irq_dirty || soc.sev || soc.sys_period != period { break }
                     }
                 }
                 if self.needs_attention() { self.attention() }
             }
         }
+        for c in &mut self.cpu { c.settle() }
         self.now_fs = fs;
         let n = self.now_fs;
         self.soc.hstx.mon.timeout(n);
