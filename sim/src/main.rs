@@ -152,7 +152,8 @@ fn shot(h: &mut Host, path: &str) -> Option<monitor::Image> {
 /// Decode the serial bits on the HSTX pins and compare them with the picture.
 fn serial_matches(h: &mut Host) -> Result<usize, String> {
     let im = shot(h, "").ok_or("no picture")?;
-    h.delay_us(6_000); // into active video
+    // Into active video, early enough for some whole lines
+    for _ in 0..200 { if (100..400).contains(&h.sim.soc.hstx.mon.beam().0) { break } h.delay_us(100) }
     h.sim.soc.hstx.cap.clear();
     h.sim.soc.hstx.cap_len = 5_000;
     h.delay_us(250);
@@ -260,14 +261,17 @@ fn cmd_demo(o: Opts) {
     let nm = |i: usize| unsafe { std::ffi::CStr::from_ptr(name(i as i32)).to_string_lossy().to_string() };
     h.t0 = h.t;
     setup();
+    h.sim.soc.hstx.mon.watch = true;
     let list = if o.list.is_empty() { (0..18).collect() } else { o.list.clone() };
     for (k, i) in list.iter().enumerate() {
         let c0 = counters(&h);
+        (h.sim.soc.hstx.mon.changed, h.sim.soc.hstx.mon.flicker) = (0, 0);
         if k > 0 || *i != 0 { goto(*i as i32) }
         let end = h.t + (o.ms * FS_PER_MS as f64) as u64;
         let mut loops = 0;
         while h.t < end && h.hang.is_none() { step(); loops += 1; }
-        println!("scene {:2} {:18} loops {:4}  {}", i, nm(*i), loops, video_line(&h, c0));
+        println!("scene {:2} {:18} loops {:4}  {}  new pictures {}{}", i, nm(*i), loops, video_line(&h, c0), h.sim.soc.hstx.mon.changed,
+            match h.sim.soc.hstx.mon.flicker { 0..=2 => String::new(), n => format!("  FLICKER in {} frames", n) });
         if o.shots { shot(&mut h, &format!("{}/scene{:02}.png", o.out, i)); }
         if h.hang.is_some() { break }
     }

@@ -347,7 +347,7 @@ impl Hstx {
                     let sh = self.expand_shift >> 16 & 31;
                     let mut v = w;
                     if self.cap.len() < self.cap_len { let mut x = w; for _ in 0..k { self.cap_pixel(x); x = x.rotate_right(sh) } }
-                    if !self.mon.capturing { self.mon.pixels(self.t_fs, k, 0) } else { for j in 0..k {
+                    if !self.mon.wants_colour() { self.mon.pixels(self.t_fs, k, 0) } else { for j in 0..k {
                         let c = self.colour(v);
                         self.mon.pixels(self.t_fs + j as u64 * self.pix_fs, 1, c);
                         v = v.rotate_right(sh);

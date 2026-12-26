@@ -86,6 +86,8 @@ def build_scripts(demo):
 
 def tests(a):
     shots = ["--shots", "--out", OUT / "shots"] if a.shots else []
+    # Longest test first. Single-buffered profiles show every step of a redraw.
+    yield "parade stands still", ["demo", "--scenes", 1, "--ms", 5600]
     for p in (1, 2, 3, 4, 17, 18):
         yield f"profile {p:#04x}", ["profiles", "--scenes", p, "--ms", 400, *shots]
     for s in range(18):
@@ -178,12 +180,15 @@ def judge(name, code, text):
         p480 = [r for r in rows if r.startswith("480p")]
         real = [r for r in rows if r.startswith(("480p nominal", "480p bad build", "720p nominal"))]
         return len(p480) > 10 and not any("FAILS" in r for r in p480) and len(real) == 3 and all(re.search(r"  ok(  \[|$)", r) for r in real)
+    if name == "parade stands still":
+        m = re.search(r"LOCKED +new pictures (\d+)$", text, re.M)
+        return bool(m) and int(m[1]) < 5
     if name.startswith(("profile", "scene")):
         rows = re.findall(r"frames ok (\d+) bad (\d+) underruns (\d+) (LOCKED|NO SIGNAL)", text)
         good = bool(rows) and all(int(ok) > 10 and bad == under == "0" and lock == "LOCKED" for ok, bad, under, lock in rows)
         if name.startswith("profile") and "correct lines" not in text:
             return False
-        return good and "DEVIATION" not in text and "FAIL" not in text and "FAULT" not in text and "warn:" not in text
+        return good and "DEVIATION" not in text and "FLICKER" not in text and "FAIL" not in text and "FAULT" not in text and "warn:" not in text
     return "PASS" in text
 
 

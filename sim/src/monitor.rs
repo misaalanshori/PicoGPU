@@ -89,7 +89,16 @@ pub struct Monitor {
     pub csr_ok: bool,
     /// Frame start times, for refresh-rate checks.
     pub frame_times: Vec<u64>,
+    /// Compare each picture with the two before it?
+    pub watch: bool,
+    /// Pictures that differed from the one before, and those that were like the
+    /// one before that again: a scene drawn into only one of two buffers.
+    pub changed: u64,
+    pub flicker: u64,
+    blocks: [Vec<u32>; 3],
 }
+
+const GRID: (u32, u32) = (32, 24);
 
 impl Monitor {
     pub fn new() -> Monitor {
@@ -99,6 +108,7 @@ impl Monitor {
             act_lines: 0, first_act: 0, vs_prev: false, problem: None, mode: None, ok: 0, bad: 0, run_ok: 0, locked: false,
             events: vec![], last_frame: 0, first_ok: 0, capture_req: false, capturing: false, cur: Image::default(), image: None,
             polarity_ok: true, garbage_syms: 0, deviation: None, csr_ok: true, frame_times: vec![],
+            watch: false, changed: 0, flicker: 0, blocks: Default::default(),
         }
     }
 
@@ -232,6 +242,7 @@ impl Monitor {
             None => {
                 self.ok += 1;
                 self.run_ok += 1;
+                if self.watch { self.compare() }
                 if self.run_ok == 3 && !self.locked {
                     self.locked = true;
                     let m = self.mode.unwrap();
@@ -246,6 +257,37 @@ impl Monitor {
             }
         }
         if self.frame_times.len() < 100_000 { self.frame_times.push(t) }
+    }
+
+    fn compare(&mut self) {
+        let [new, last, older] = &self.blocks;
+        if new.len() == last.len() && new.len() == older.len() {
+            let changed = new.iter().zip(last).filter(|(a, b)| a != b).count();
+            let back = new.iter().zip(last).zip(older).filter(|((a, b), c)| a != b && a == c).count();
+            self.changed += (changed > 0) as u64;
+            self.flicker += (changed > 12 && back * 4 > changed * 3) as u64;
+        }
+        self.blocks.rotate_right(1);
+    }
+
+    /// Does anybody look at this line's colours? Decoding them takes time.
+    #[inline]
+    pub fn wants_colour(&self) -> bool { self.capturing || self.watch && self.act_lines % 3 == 0 }
+
+    /// Checksum of the picture in a coarse grid, without the demo's status bar at
+    /// the bottom and from every third line.
+    fn note(&mut self, n: u32, c: u32) {
+        let Some(m) = self.mode else { return };
+        if self.act_lines == 0 && self.act_n == 0 { self.blocks[0] = vec![0; (GRID.0 * GRID.1) as usize] }
+        if self.blocks[0].is_empty() || self.act_lines % 3 != 0 || self.act_lines >= m.h * 15 / 16 || self.act_n + n > m.w { return }
+        let (row, w) = (self.act_lines * GRID.1 / m.h * GRID.0, m.w / GRID.0);
+        let (mut x, end) = (self.act_n, self.act_n + n);
+        while x < end {
+            let to = ((x / w + 1) * w).min(end);
+            let b = &mut self.blocks[0][(row + x / w) as usize];
+            *b = b.rotate_left(5).wrapping_add((c ^ to - x).wrapping_mul(0x9e37_79b1));
+            x = to;
+        }
     }
 
     fn start_frame(&mut self) {
@@ -330,6 +372,7 @@ impl Monitor {
             let y = self.act_lines;
             for x in self.act_n..(self.act_n + n).min(self.cur.w) { self.cur.px[(y * self.cur.w + x) as usize] = c }
         }
+        if self.watch { self.note(n, c) }
         self.act_n += n;
         self.pos += n as u64;
     }
