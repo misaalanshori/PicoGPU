@@ -143,8 +143,9 @@ gives the same result. Only needed after changes to the simulator.
 
 ## 3. Run it on the boards
 
-> The current firmware passes all simulator tests, but has not been confirmed on a
-> board yet.
+> Tested on a Pico 2 and an ESP32-S3 on 26 December 2026, with the picture recorded
+> by a USB capture card: all six profiles including 720p, and ten minutes of the demo
+> without an error or a lost picture. Mode switches take the card about 0.6 s.
 
 ### Wire them
 
@@ -169,6 +170,12 @@ pio run -e rp2350_fast
 2. A drive named `RP2350` appears. Copy `.pio\build\rp2350_fast\firmware.uf2` to it.
 3. The drive disappears and the firmware starts.
 
+Once PicoGPU runs on the Pico, the button is not needed any more:
+
+```powershell
+& "$env:USERPROFILE\.platformio\packages\tool-picotool-rp2040-earlephilhower\picotool.exe" load -f -v -x .pio\build\rp2350_fast\firmware.uf2
+```
+
 ### Flash the demo (ESP32-S3)
 
 Use the USB connector that goes straight to the ESP32 (native USB). The other one,
@@ -185,6 +192,15 @@ the Pico 2 `2E8A:...`. Without `--upload-port`, PlatformIO may pick the wrong bo
 
 If the upload cannot connect: hold **BOOT**, press **RST** once, release **BOOT**,
 and upload again.
+
+### Measure the GPU's speed
+
+```powershell
+pio run -e benchmark -t upload --upload-port COM10
+```
+
+The same demo, but it first prints how long the drawing commands take
+(`[BENCH]` lines). Flash the normal demo again afterwards.
 
 ### Watch the logs
 

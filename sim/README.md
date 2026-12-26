@@ -104,21 +104,34 @@ that ran on the hardware and checks that the outcome is the same here:
 | Original PicoGPU, TE scene on profile `0x02` | picture (photo) | picture |
 | Original PicoGPU, scenes on profile `0x01` | mostly "No Signal" | no picture |
 | Original PicoGPU, queries | `0x00000000`, 1 of 10 error tests | the same |
+| PicoGPU 1.2.0 with DMA scan-out, all six profiles | picture | picture |
+| PicoGPU 1.2.0, link test | clean up to 40 MHz out and 26.7 MHz in | the same |
+
+**Compared with the chip, cycle by cycle.** 60 short code sequences and drawing
+routines, timed with the Cortex-M33's cycle counter: memory, branches, calls,
+multiplication, `memmove`, text, lines. Most match to the cycle and all but two to
+about 1%: constants loaded from between the code take 4 cycles on the chip and 3.5
+here, and one row of stores was slower on the chip, perhaps after a cache miss.
+Unaligned loads were a cycle too slow here and have been corrected. Aborting two
+chained DMA channels one after the other starts the first one again on the chip,
+as erratum RP2350-E5 says and as it is modelled.
 
 These do not match, or cannot be checked:
 
 - The hagl demo made a real monitor lose sync during scene changes, while a USB
   capture card was fine. Here the data stream has no gap in 21 s with four scene
   changes, so the cause is probably electrical, which is not modelled.
-- A photo of the original firmware shows `0x02` in the profile parade, right after
-  `0x01`. Here that switch fails, because aborting two chained DMA channels starts
-  them again (erratum RP2350-E5). With `--no-e5` it works in every run. Either the
-  board escaped the erratum, or `0x01` still had a picture before the switch.
-  Today's firmware does not abort running channels.
+- The original firmware's switch from `0x01` to `0x02` in the profile parade works
+  on the board (two of two times) and fails here because of erratum RP2350-E5;
+  with `--no-e5` it works. On the chip the erratum strikes only if the second
+  channel has transferred something between the two aborts: always at full speed,
+  but in 146 of 400 tries at one transfer per 40 cycles. Today's firmware does not
+  abort running channels.
 - `HANDOFF.md` lists 720p profiles of the original firmware as visible. Counted
   by the datasheet's own rules, its scaling loop needs 28 us for every 22 us line
-  at 720p, so that cannot have been a correct signal.
-- No firmware with DMA scan-out has run on the board yet.
+  at 720p. A recording of the board with firmware of that time shows no signal
+  there either.
+- Preparing a packet takes the ESP32 about 10 us longer than here.
 
 **Checked against numbers or an independent reference:**
 
@@ -126,6 +139,11 @@ These do not match, or cannot be checked:
   worked examples are unit tests and match to the cycle.
 - CPU results: `isa.py` runs the same program, compiled at six optimisation
   levels, on the simulated core and on your PC. All results are identical.
+- Drawing: `host/gfx.c` compiles the firmware's drawing code and the host driver
+  for the PC and compares random shapes, sprites and scrolls with simple reference
+  versions. A signal can be perfect while the picture is wrong.
+- Flicker: each demo picture is compared with the two before it, and scenes that
+  should stand still must do so.
 - The picture is decoded from the bits on the eight HSTX pins alone, as a DVI
   sink would, and compared with the frame buffer.
 
