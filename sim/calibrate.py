@@ -38,7 +38,7 @@ SCENES = [
     (9, False, "no signal (HANDOFF.md), profile 0x01"),
 ]
 # Speed of the drawing commands, measured on the board (board/benchmark.txt)
-SPEED, SPEED_DEMO = "eea5a6b", "3bcc365"
+SPEED, SPEED_DEMO = "4d801cb", "9979abc"
 
 
 def checkout(repo, commit, to):

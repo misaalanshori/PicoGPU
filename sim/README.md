@@ -116,9 +116,9 @@ Unaligned loads were a cycle too slow here and have been corrected. Aborting two
 chained DMA channels one after the other starts the first one again on the chip,
 as erratum RP2350-E5 says and as it is modelled.
 
-**Compared in the running system.** `board/benchmark.txt` holds the time of 45
+**Compared in the running system.** `board/benchmark.txt` holds the time of 57
 drawing commands on three profiles, measured on the boards; `calibrate.py` runs
-the same benchmark here. All but one agree to within 3%. The ESP32's time for pin
+the same benchmark here. All but one agree to within 4%. The ESP32's time for pin
 and SPI calls is taken from the same measurements.
 
 These do not match, or cannot be checked:
