@@ -876,8 +876,12 @@ pub fn cmd_shapes(o: Opts) {
     let h = &mut h;
     let mut r = Rng(o.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let extreme = o.toggle;
-    let (id, w, hgt, bpp) = PROFILES[(o.seed % 6) as usize];
+    // The first six profiles, then all others
+    let all: Vec<_> = PROFILES.iter().copied().chain(super::MODES.iter().map(|m| (m.0, m.1, m.2, m.4)).filter(|m| !PROFILES.iter().any(|p| p.0 == m.0))).collect();
+    let (id, w, hgt, bpp) = all[o.seed as usize % if extreme { all.len() } else { 6 }];
     (k.config)(id, extreme as u8);
+    let scripts = k.q::<1>(0xE0) == Some([0]);
+    if !scripts { (k.config)(id, 0) }  // no memory for them
     let tiles: Vec<u8> = (0..40_000u32).map(|i| (i * 7 + i / 61) as u8).collect();
     (k.upload)(0, tiles.as_ptr(), tiles.len() as u32);
     k.q::<1>(0xE1);
@@ -905,12 +909,20 @@ pub fn cmd_shapes(o: Opts) {
             // Sometimes off-screen; one that is refused leaves the screen as it is
             if r.n(4) == 0 { let (op, p) = random_image(&mut r, 0); k.cmd(op, &p) }
             // what lies behind the video memory: the VM heap, unused here
-            let heap = h.sim.var32("s_heap").unwrap() - 0x2000_0000;
-            let front = h.sim.var32("g_fb_front").unwrap() - 0x2000_0000;
-            let sum = |h: &Host| { let mut s = 0u64; for (a, n) in [(heap, 50_000u32), (if front == h.sim.var32("g_fb_back").unwrap() - 0x2000_0000 { heap } else { front }, 50_000)] { for x in &h.sim.soc.ram[a as usize..(a + n) as usize] { s = s.wrapping_mul(31).wrapping_add(*x as u64) } } s };
+            // and in front of it: the other picture, and the lists of the video output
+            let var = |h: &Host, n: &str| h.sim.var32(n).unwrap() - 0x2000_0000;
+            let (back, front) = (h.sim.var32("g_fb_back"), h.sim.var32("g_fb_front"));
+            let sum = |h: &Host| {
+                let mut areas = vec![(var(h, "s_blocks"), 600u32)];
+                if scripts { areas.push((var(h, "s_heap"), h.sim.var32("s_heap_size").unwrap().min(50_000))) }
+                if front != back { areas.push((var(h, "g_fb_front"), 50_000)) }
+                let mut s = 0u64;
+                for (a, n) in areas { for x in &h.sim.soc.ram[a as usize..(a + n) as usize] { s = s.wrapping_mul(31).wrapping_add(*x as u64) } }
+                s
+            };
             let before = sum(h);
             if o.verbose { println!("{:02x} {:02x?}", op, p) }
-            h.deadline = h.t + 1000 * FS_PER_MS;
+            h.deadline = h.t + (1000 * w as u64 * hgt as u64 / 1_000_000).max(1000) * FS_PER_MS;
             let t = h.t;
             k.cmd(op, &p);
             let ok = k.q::<1>(0xE1) == Some([id]);

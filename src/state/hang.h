@@ -1,7 +1,8 @@
 #pragma once
 // hang.h — the GPU restarts itself if a command never ends
 //
-// No command takes longer than a fraction of a second. One that runs for seconds is
+// No command takes longer than about two seconds, on the largest screen, and most only
+// a tiny part of that. One that runs for much longer is
 // a bug, and without help it would take RESET to get the GPU back. The VBLANK
 // interrupt, which works even then, notes the command and restarts the chip. The
 // host finds the GPU unconfigured, as after RESET; the log says what happened.
@@ -9,7 +10,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define HANG_MS 4000u
+#define HANG_MS 8000u
 
 // Around the execution of a command, also one within another
 uint32_t hang_begin(uint8_t opcode, const uint8_t *payload, uint16_t len);

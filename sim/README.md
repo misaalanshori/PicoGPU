@@ -64,7 +64,7 @@ lists where the time went.
 | `stress` | Random profile switches, drawing, uploads, queries and resets: every reply is right and the monitor image equals the framebuffer, pixel for pixel |
 | `faults` | Both boards powered up together, floating wires, bit errors, stray clock edges, a frozen core, a command that never ends, ignored responses: the link recovers and video is never disturbed |
 | `vm` | Scripts: results in all modes, pictures identical to the host's, 60 fps without the host, SPI latency, endless loops, faults, damaged and random bytecode, RESET at any time |
-| `shapes` | Extreme arguments: every drawing command ends within a second and stays inside its memory |
+| `shapes` | Extreme arguments: every drawing command ends within a second, or one per million pixels, and stays inside its memory, on all profiles |
 | `audio` | Sound over HDMI on eleven profiles: packets and checksums are right and every sample arrives, in time and unchanged; the picture does not care if Core 1 is held up; RESET and switching off in the middle |
 | drawing | `host/gfx.c`, compiled for this PC: shapes, images, letters, transparency, palettes and off-screen drawing equal a simple reference, with random arguments, in all pixel formats and on small and large screens |
 | `replay` | Waiting loops are played back instead of interpreted, for speed: that must not change a single cycle |

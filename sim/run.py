@@ -130,8 +130,8 @@ def tests(a):
     for i, (n, o) in enumerate(list(margins.items())[:6]):
         yield f"script margin: {n}", ["vm", "--scenes", 10, "--seed", 40 + i, "--ms", 2000, *o]
     # Extreme arguments to every drawing command, once per profile.
-    for s in range(6):
-        yield f"extreme shapes {s}", ["shapes", "--toggle-serial", "--seed", s, "--ms", 4000]
+    for s in range(28):
+        yield f"extreme shapes {s}", ["shapes", "--toggle-serial", "--seed", s, "--ms", 4000 if s < 6 else 1500]
     # Sound: the packets are decoded and compared with what was sent. At 720p the
     # signal needs one word per pixel for a while, which leaves no room for DMA
     # requests that take ten times longer than on the chip.

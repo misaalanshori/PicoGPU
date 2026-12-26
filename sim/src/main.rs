@@ -844,7 +844,7 @@ fn cmd_faults(o: Opts) {
             h.sim.cpu[0].r[15] = 0x2007_fff0;
             h.sim.cpu[0].it = 0;
             let t = h.t;
-            while h.sim.reboots == 0 && h.t < t + 8000 * FS_PER_MS { h.delay_us(10_000) }
+            while h.sim.reboots == 0 && h.t < t + 12_000 * FS_PER_MS { h.delay_us(10_000) }
             info = format!("restarted itself after {:.1} s", (h.t - t) as f64 / FS_PER_MS as f64 / 1e3);
             if h.sim.reboots != 1 { errs.push(format!("{} reboots", h.sim.reboots)) }
             if d.sym::<extern "C" fn(u32) -> i32>("sdk_ready")(15000) == 0 { errs.push("GPU never came back".into()) }

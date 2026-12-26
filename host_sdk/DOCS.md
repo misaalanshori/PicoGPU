@@ -268,7 +268,7 @@ The GPU operates in exactly one of three states at all times.
 
 ### 5.5 If a Command Never Ends
 
-No command takes longer than a fraction of a second. If one runs for four seconds, the GPU restarts itself: the picture disappears, BUSY is HIGH until it is ready again, and `gpu_get_profile()` returns `0xFF` as after a RESET. The log on its USB port then names the command. This is for faults that nobody knows of yet; none is known.
+No command takes longer than about two seconds, and only the largest screens get near that. If one runs for eight seconds, the GPU restarts itself: the picture disappears, BUSY is HIGH until it is ready again, and `gpu_get_profile()` returns `0xFF` as after a RESET. The log on its USB port then names the command. This is for faults that nobody knows of yet; none is known.
 
 A host that runs for a long time should ask `gpu_get_profile()` about once per second and start over if it gets `0xFF`. That also covers a GPU that lost its power.
 
