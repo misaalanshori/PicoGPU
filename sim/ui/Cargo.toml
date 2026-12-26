@@ -1,0 +1,28 @@
+[package]
+name = "picogpu-viewer"
+version = "0.1.0"
+edition = "2021"
+description = "Live view into the simulated PicoGPU: HDMI output, signals, memory and chip state"
+
+[dependencies]
+picogpu-sim = { path = ".." }
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[features]
+# `--shots DIR`: draw every panel off-screen and save pictures of them.
+shots = ["gpui/test-support", "gpui_platform/test-support"]
+
+[profile.release]
+debug = 1
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+# The simulator must be fast even in development builds.
+[profile.dev.package.picogpu-sim]
+opt-level = 3

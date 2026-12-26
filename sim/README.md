@@ -12,6 +12,33 @@ python sim/run.py --seeds 100 # more random stress
 Needs PlatformIO, Rust and Zig on Windows, and next to `PicoGPU`: `PicoGPU_Demo`
 and the Pawn sources (`git clone https://codeberg.org/compuphase/pawn`).
 
+## Watching it live
+
+![The viewer: HDMI picture, memory map and hex view, and the wires between ESP32 and GPU](docs/viewer.png)
+
+```powershell
+python sim/view.py                 # builds everything, then opens the viewer
+python sim/view.py --wires-cm 20   # with 20 cm jumper wires and their voltages
+```
+
+The viewer runs the same simulator in a window ([GPUI](https://github.com/zed-industries/gpui)):
+
+- **HDMI monitor**: the picture a monitor would show, or why it shows none
+- **Memory**: a map of all SRAM (content or recent writes), the firmware's
+  regions, and SRAM, flash and peripheral registers in hex
+- **Processors**: registers, load, where the time goes, interrupt times
+- **DMA, PIO, HSTX**: channels, state machines, FIFO, flash cache
+- **HDMI eye**: eye diagrams of the bits on the pins now, with the DVI limit
+- **Signals**: the eight wires with decoded packets, down to single bits
+- **SPI packets, graphs, serial port, ESP32 log, events**
+
+Space pauses, `l` steps one line, `f` one frame, arrow keys go from packet to
+packet, `+` and `-` zoom. Stepping and slowing down do not change what the chip
+does: simulated time does not depend on the PC. Expect 10 to 100 % of real time.
+
+It needs Rust 1.100, which rustup installs by itself; the rest of the simulator
+builds with older versions. The first build takes a few minutes.
+
 ## Trying a script
 
 ```powershell
@@ -32,7 +59,7 @@ lists where the time went.
 |---|---|
 | `profiles`, `demo` | Every frame has exact line, frame, sync and active timing; the TMDS clock never pauses; pins are mapped and driven correctly |
 | `stress` | Random profile switches, drawing, uploads, queries and resets: every reply is right and the monitor image equals the framebuffer, pixel for pixel |
-| `faults` | Both boards powered up together, bit errors, stray clock edges, a frozen core, ignored responses: the link recovers and video is never disturbed |
+| `faults` | Both boards powered up together, floating wires, bit errors, stray clock edges, a frozen core, ignored responses: the link recovers and video is never disturbed |
 | `vm` | Scripts: results in all modes, pictures identical to the host's, 60 fps without the host, SPI latency, endless loops, faults, damaged and random bytecode, RESET at any time |
 | `shapes` | Extreme arguments: every drawing command ends within a second and stays inside its memory |
 | margins | All of the above with CPU, flash, DMA, wiring and host timing pushed far past plausible values |
@@ -48,11 +75,11 @@ cd sim
 ## What is modelled
 
 - Two Cortex-M33 cores executing the compiled instructions, with interrupts,
-  FPU, memory protection, system timer and per-instruction cycle costs
-- XIP cache (16 KB, 2-way, 8-byte lines) with QMI transfer timing and
-  contention between the cores; SRAM bank conflicts
-- DMA with pacing, chaining, ring wrap, narrow-write replication and erratum
-  RP2350-E5; PIO cycle by cycle, including input synchronisers
+  faults, FPU, memory protection, system timer, prefetcher and pipeline timing
+- The bus fabric: one access per port and cycle, priorities, shared peripheral
+  ports; XIP cache (16 KB, 2-way, 8-byte lines) with QMI transfer timing
+- DMA pipeline with credits, chaining, ring wrap and narrow-write replication;
+  PIO cycle by cycle, including input synchronisers
 - HSTX FIFO, command expander and pixel clock; PLL lock range; clock tree
 - GPIO functions, pad settings and bus contention; timers; watchdog
 - USB device controller and a host that opens and drains the serial port
@@ -62,9 +89,10 @@ cd sim
 
 Every module was checked against the RP2350 datasheet (RP-008373-DS-4), the
 Armv8-M manual (DDI0553A.d), the Cortex-M33 manual, the pico-sdk and the DVI
-specification. Run against the firmware from before the video fix (`25818a1`),
-it reproduces what the hardware did: `0x00000000` capabilities, 1 of 10 error
-tests, only profile `0x02` with a stable picture.
+specification. The only comparison with real hardware so far: run against the
+firmware from before the video fix (`25818a1`), it does what the board did,
+`0x00000000` capabilities, 1 of 10 error tests, and a stable picture only on
+profile `0x02`.
 
 **Checked against numbers or an independent reference:**
 
@@ -133,6 +161,7 @@ measure your board, and monitor quirks are not modelled at all.
 | `src/dma.rs`, `pio.rs`, `hstx.rs`, `usb.rs` | Peripherals |
 | `src/monitor.rs` | Virtual DVI sink |
 | `src/probe.rs`, `session.rs` | Logic analyser and live session for the viewer |
+| `ui/`, `view.py` | The viewer |
 | `isa.py`, `host/isa.c` | Instruction check against this PC |
 | `src/host.rs`, `host/` | ESP32 side: SPI waveforms and the Arduino shim |
 | `src/main.rs`, `vmtest.rs`, `run.py` | Test scenarios and runner |

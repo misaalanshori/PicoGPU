@@ -100,7 +100,7 @@ pub struct Sample {
     pub t: u64,
     pub load: [f32; 2],
     /// Least time any word waited in the HSTX FIFO: the distance to a gap in
-    /// the picture, ns.
+    /// the picture, ns. NaN while there is no picture.
     pub slack_ns: f32,
     pub miss_per_us: [f32; 2],
     pub contention: f32,
@@ -334,7 +334,7 @@ impl Driver {
             self.history.push_back(Sample {
                 t: c.t,
                 load: [l[0] as f32, l[1] as f32],
-                slack_ns: if self.slack == u64::MAX { 0.0 } else { self.slack as f32 / NS as f32 },
+                slack_ns: if self.slack == u64::MAX { f32::NAN } else { self.slack as f32 / NS as f32 },
                 miss_per_us: [rate(self.prev.miss[0], c.miss[0]), rate(self.prev.miss[1], c.miss[1])],
                 contention: rate(self.prev.cont, c.cont),
                 spi_mbyte_s: rate(self.prev.spi, c.spi),

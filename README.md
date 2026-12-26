@@ -58,7 +58,7 @@ Signal quality, from the [electrical model](sim/README.md#signal-integrity) (not
 | Output | Bit rate | Tolerates |
 |---|---|---|
 | 640×480 | 252 Mb/s, within the RP2350's rated 300 Mb/s per HSTX pin | Loose wires of 30 cm, 10 m cables, poor clocks |
-| 1280×720 | 744 Mb/s, about 2.5× the rating | Short wiring only: under 10 cm between Pico and HDMI plug, good cable up to 5 m. Varies between chips |
+| 1280×720 | 744 Mb/s, about 2.5× the rating | Short wiring only: under 15 cm between Pico and HDMI plug, good cable up to 5 m. Varies between chips, and the edges are slower than DVI allows, so a monitor may refuse it |
 
 If 720p is unstable but 640×480 works, the cause is almost certainly electrical, not firmware.
 
@@ -337,7 +337,7 @@ picoGPU/
 │   │   └── hal/rp2350/             ← Display HAL, DMA scanout engine
 │   ├── lib/pawn_amx/               ← Pawn interpreter (CompuPhase, Apache 2.0)
 │   ├── tools/                      ← Script compiler and include file
-│   ├── sim/                        ← PC simulator: runs firmware.elf, checks timing
+│   ├── sim/                        ← PC simulator: runs firmware.elf, checks timing; ui/ shows it live
 │   └── host_sdk/                   ← Host-side driver (plain C)
 │       ├── gpu_driver.h / .c       ← Public API + implementation
 │       ├── gpu_opcodes.h           ← Opcode/error/format constants (host copy)

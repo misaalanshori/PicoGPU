@@ -238,17 +238,6 @@ fn eyes(c: &TmdsCfg, lanes: &[Vec<bool>; 4], seed: u64, mut draw: Option<&mut Ve
             }
             *o -= noise;
         }
-        if let Some(d) = &mut draw {
-            // several points per sample, so that steep edges leave no holes
-            for i in (skip as f64 * spb) as usize + bd..((nb - 12) as f64 * spb) as usize + bd {
-                if i + 1 >= diff.len() { break }
-                for q in 0..4 {
-                    let f = q as f64 / 4.0;
-                    let mv = diff[i] * (1.0 - f) + diff[i + 1] * f + c.noise_mv * rng.gauss();
-                    d[p].add((i as f64 + f - bd as f64) / spb + 0.5, mv);
-                }
-            }
-        }
         // random jitter beyond the ~4 sigma this run contains, out to 6 sigma
         let extra = 2.0 * 2.0 * c.rj_ps / c.bit_ps;
         let th = 75.0;
@@ -260,6 +249,18 @@ fn eyes(c: &TmdsCfg, lanes: &[Vec<bool>; 4], seed: u64, mut draw: Option<&mut Ve
         e.width_ui = if open[ctr] > th { ((hi - lo) as f64 / N as f64 - extra).max(0.0) } else { 0.0 };
         e.height_mv = 2.0 * open[mid];
         e.phase = mid as f64 / N as f64 - 0.5;
+        if let Some(d) = &mut draw {
+            // Several points per sample, so that steep edges leave no holes. The
+            // receiver samples in the middle of the opening: that is 0.5.
+            for i in (skip as f64 * spb) as usize + bd..((nb - 12) as f64 * spb) as usize + bd {
+                if i + 1 >= diff.len() { break }
+                for q in 0..4 {
+                    let f = q as f64 / 4.0;
+                    let mv = diff[i] * (1.0 - f) + diff[i + 1] * f + c.noise_mv * rng.gauss();
+                    d[p].add((i as f64 + f - bd as f64) / spb + 0.5 - e.phase, mv);
+                }
+            }
+        }
         for i in skip..nb - 12 {
             let v = at(i, e.phase) + c.noise_mv * rng.gauss();
             if (v > 0.0) != lanes[p][i] { e.errors += 1 }

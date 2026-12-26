@@ -1,0 +1,4 @@
+# GPUI 0.3.0 does not compile with older versions.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
