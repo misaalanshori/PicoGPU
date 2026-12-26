@@ -23,6 +23,10 @@ void effect_overwrite_hspan(int16_t x0, int16_t x1, int16_t y, uint16_t color);
 // result as effect_write_pixel() for each, but much faster.
 void effect_write_row(int x0, int x1, int y, const uint16_t *color, unsigned mask);
 
+// n pixels of a sprite, packed as in the framebuffer, to row y from x on. Same
+// result as effect_write_pixel() for each, but much faster.
+void effect_blit_row(int x, int y, const uint8_t *src, int n);
+
 // Channels of a packed colour in the active pixel format, and back. effect_pack
 // rounds; with a dither mode set the pixel's position decides whether up or down.
 void     effect_unpack(uint16_t color, float ch[3]);

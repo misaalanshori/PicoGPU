@@ -164,3 +164,26 @@ void effect_write_row(int x0, int x1, int y, const uint16_t *color, unsigned mas
         for (int x = from; x <= to; x++) row[x] = color[(unsigned)x & mask];
     }
 }
+
+void effect_blit_row(int x, int y, const uint8_t *src, int n) {
+    if (y < 0 || y >= g_fb_height || x + n <= 0 || x >= g_fb_width) return;
+    int16_t from = (int16_t)(x < 0 ? 0 : x), to = (int16_t)(x + n < g_fb_width ? x + n - 1 : g_fb_width - 1);
+    if (!clip_span(&from, &to, (int16_t)y)) return;
+    const uint32_t bpp = g_fb_bpp / 8u;
+    uint8_t *row = g_fb_back + (uint32_t)y * g_fb_stride;
+    src -= x * (int)bpp;  // now src and row have the same index
+    if (g_state.blend_mode != BLEND_OVERWRITE) {
+        for (int i = from; i <= to; i++) effect_write_pixel((int16_t)i, (int16_t)y, bpp == 2 ? (uint16_t)(src[2 * i] | src[2 * i + 1] << 8) : src[i]);
+    } else if (!g_state.chroma_key_enabled) {
+        memcpy(row + (uint32_t)from * bpp, src + from * (int)bpp, (uint32_t)(to - from + 1) * bpp);
+    } else if (bpp == 1) {
+        const uint8_t key = (uint8_t)g_state.chroma_key_color;
+        for (int i = from; i <= to; i++) if (src[i] != key) row[i] = src[i];
+    } else {
+        const uint16_t key = g_state.chroma_key_color;
+        for (int i = from; i <= to; i++) {
+            const uint16_t px = (uint16_t)(src[2 * i] | src[2 * i + 1] << 8);
+            if (px != key) ((uint16_t *)row)[i] = px;
+        }
+    }
+}

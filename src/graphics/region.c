@@ -251,22 +251,8 @@ void handle_draw_tilemap(const uint8_t *payload, uint16_t len) {
                 screen_x += tile_w; continue; // skip out-of-bounds tile
             }
             const uint8_t *tile_data = g_vram + t_data_off;
-            // Blit tile pixels
-            for (uint8_t ty = 0; ty < tile_h; ty++) {
-                int16_t dst_y = screen_y + ty;
-                if (dst_y < 0 || dst_y >= (int16_t)g_fb_height) continue;
-                for (uint8_t tx = 0; tx < tile_w; tx++) {
-                    int16_t dst_x = screen_x + tx;
-                    if (dst_x < 0 || dst_x >= (int16_t)g_fb_width) continue;
-                    uint32_t src_idx = (uint32_t)ty * tile_w + tx;
-                    uint16_t pix;
-                    if (bpp == 2) {
-                        pix = (uint16_t)tile_data[src_idx*2] | ((uint16_t)tile_data[src_idx*2+1] << 8);
-                    } else {
-                        pix = tile_data[src_idx];
-                    }
-                    effect_write_pixel(dst_x, dst_y, pix);
-                }
+            for (int ty = 0; ty < tile_h; ty++) {
+                effect_blit_row(screen_x, screen_y + ty, tile_data + (uint32_t)ty * tile_w * bpp, tile_w);
             }
             screen_x += tile_w;
         }
