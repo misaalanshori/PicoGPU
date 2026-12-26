@@ -15,6 +15,8 @@
 #include "../graphics/blit.h"
 #include "../graphics/text.h"
 #include "../graphics/scissor.h"
+#include "../graphics/target.h"
+#include "../graphics/image.h"
 #include "../graphics/region.h"
 #include "../graphics/nine_patch.h"
 #include "../assets/vram.h"
@@ -117,6 +119,7 @@ static uint32_t build_capabilities(void) {
 #if FEATURE_VM_COOPERATIVE
     caps |= (1u << 19);  // GPU_CAP_VM_COOPERATIVE
 #endif
+    caps |= (1u << 20);  // GPU_CAP_SURFACES
     return caps;
 }
 
@@ -246,7 +249,7 @@ static void handle_enable_transparency(const uint8_t *payload, uint16_t len) {
 // Queue a flip for the next VBLANK. A flip that is still pending must land
 // first, otherwise two would cancel out.
 static void queue_swap(void) {
-    if (g_fb_back == g_fb_front) return;  // single-buffer profile: no-op
+    if (g_screen_back == g_fb_front) return;  // single-buffer profile: no-op
     display_rp2350_wait_swap();
     display_rp2350_request_swap();
 }
@@ -424,6 +427,7 @@ typedef struct {
     bool            chroma_key_enabled;
     uint16_t        chroma_key_color;
     scissor_state_t clip;
+    target_t        target;
 } draw_state_t;
 
 static draw_state_t s_other_state;     // of the side that is not active
@@ -446,6 +450,8 @@ static void use_state_of(bool script) {
     g_state.chroma_key_color   = t.chroma_key_color;
     s_other_state.clip = t.clip;
     scissor_swap(&s_other_state.clip);
+    s_other_state.target = t.target;
+    target_swap(&s_other_state.target);
 }
 
 // Without the lock: takes effect with the script's next command.
@@ -644,6 +650,12 @@ void dispatch_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
         case OP_REPLACE_COLOR:      handle_replace_color(payload, len);          return;
         case OP_SCROLL_SCREEN:      handle_scroll_screen(payload, len);          return;
         case OP_DRAW_TILEMAP:       handle_draw_tilemap(payload, len);           return;
+
+        // Drawing off-screen and with transparency
+        case OP_SET_RENDER_TARGET:  handle_set_render_target(payload, len);      return;
+        case OP_BLEND_RECT:         handle_blend_rect(payload, len);             return;
+        case OP_DRAW_IMAGE:         handle_draw_image(payload, len);             return;
+        case OP_DRAW_GLYPHS:        handle_draw_glyphs(payload, len);            return;
 
         // Phase 3: blit / asset
         case OP_DRAW_9PATCH:        handle_draw_9patch(payload, len);            return;

@@ -37,6 +37,10 @@ void display_rp2350_wait_swap(void);
 // Flip right now (may tear).
 void display_rp2350_swap_immediate(void);
 
+// Wait until rows y0 to y1 - 1 can be overwritten without the display showing
+// half of the change. Only matters if the hidden buffer is the visible one.
+void display_rp2350_wait_beam(int y0, int y1);
+
 // VBLANKs since boot.
 uint32_t display_rp2350_vblank_count(void);
 

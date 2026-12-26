@@ -64,7 +64,7 @@ def build_demo(demo, dll="demo.dll", link_packets=6, extra=()):
 
 def build_drawing():
     """The firmware's drawing code for this PC, with the checks in host/gfx.c."""
-    src = [FW / "src/graphics" / f"{n}.c" for n in ("effects", "primitives", "primitives_fpu", "region", "scissor", "blit")] + [FW / "src/assets/vram.c"]
+    src = [FW / "src/graphics" / f"{n}.c" for n in ("effects", "primitives", "primitives_fpu", "region", "scissor", "blit", "target", "image")] + [FW / "src/assets/vram.c"]
     flags = ["-O2", "-w", "-DFEATURE_TARGET_RP2350=1", "-DFEATURE_FPU_PRIMITIVES=1", f"-I{FW / 'include'}", f"-I{FW / 'src'}", f"-I{FW / 'src/graphics'}"]
     return run([tool("zig"), "cc", *flags, "-o", OUT / "gfx.exe", SIM / "host/gfx.c", *src])
 

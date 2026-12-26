@@ -5,6 +5,7 @@
 #include "dvi_scanout.h"
 #include "memory/profiles.h"
 #include "graphics/framebuffer.h"
+#include "graphics/target.h"
 #include "state/coprocessor_state.h"
 #include "feature_flags.h"
 #include "opcodes.h"
@@ -30,9 +31,7 @@ static void __not_in_flash_func(on_vblank)(bool begin) {
         gpio_put(PIN_TE, 1);
         s_vblanks++;
         if (g_state.swap_pending) {
-            uint8_t *tmp = g_fb_front;
-            g_fb_front   = g_fb_back;
-            g_fb_back    = tmp;
+            target_flip();
             dvi_scanout_set_framebuffer(g_fb_front);
             __dmb();
             g_state.swap_pending = false;
@@ -131,14 +130,22 @@ void display_rp2350_wait_swap(void) {
 
 void display_rp2350_swap_immediate(void) {
     display_rp2350_wait_swap();
-    if (g_fb_front == g_fb_back) return;
-    uint8_t *tmp = g_fb_front;
-    g_fb_front   = g_fb_back;
-    g_fb_back    = tmp;
+    if (g_fb_front == g_screen_back) return;
+    target_flip();
     if (dvi_scanout_running()) dvi_scanout_set_framebuffer(g_fb_front);
 }
 
 uint32_t display_rp2350_vblank_count(void) { return s_vblanks; }
+
+void display_rp2350_wait_beam(int y0, int y1) {
+    if (!g_target_is_screen || g_fb_front != g_screen_back) return;  // not visible anyway
+    // Copying a row takes a fraction of the time the display takes for one, so
+    // starting ahead of the beam is safe, and behind it as long as it cannot be
+    // caught up with. The limit only matters if output is not running.
+    const int behind = y1 - (y1 - y0) / 3;
+    const absolute_time_t limit = make_timeout_time_ms(20);
+    for (int row; (row = dvi_scanout_row()) >= y0 - 2 && row < behind && !time_reached(limit);) tight_loop_contents();
+}
 
 bool display_rp2350_set_pixel_format(uint8_t format_enum) {
     const uint32_t tmds = tmds_for_format(format_enum);

@@ -127,6 +127,53 @@ void gpu_draw_vram_sprite(int16_t x, int16_t y, uint16_t w, uint16_t h,
                           uint16_t palette_color);
 
 // =============================================================================
+// Off-screen drawing and transparency (GPU_CAP_SURFACES)
+// =============================================================================
+// Opacity is 0-255. Colours are in the format of the target.
+
+// SET_RENDER_TARGET (0x23): all drawing now goes to w x h pixels in VRAM, whose
+// format can be another one than the screen's (GPU_PIXEL_FORMAT_RGB332 or
+// _RGB565). Clip rectangles are removed. offset: a multiple of 4; w: up to 640.
+void gpu_set_render_target(uint32_t offset, uint16_t w, uint16_t h, uint8_t format);
+
+// Back to the screen.
+void gpu_set_render_target_screen(void);
+
+// BLEND_RECT (0x36)
+void gpu_blend_rect(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t color, uint8_t opacity);
+
+// Where the pixels of an image come from, in 1/65536 pixels: (u, v) for the top
+// left one, plus (ux, vx) for each step to the right and (uy, vy) down.
+typedef struct { int32_t u, v, ux, vx, uy, vy; } gpu_transform_t;
+
+typedef struct {
+    int16_t  x, y;          // place on the target
+    uint16_t w, h;          // size there: the image is scaled to it
+    uint32_t offset;        // of the image in VRAM
+    uint16_t src_w, src_h;
+    uint16_t stride;        // bytes from one row to the next, 0 = no gaps
+    uint8_t  format;        // GPU_IMAGE_RGB332 ... _A4
+    uint8_t  flags;         // GPU_IMAGE_HFLIP ...
+    uint8_t  opacity;       // GPU_OPAQUE or less
+    uint16_t color;         // of A8 and A4 images
+    const gpu_transform_t *transform;  // NULL: scale to w x h. Otherwise the
+                            // edges of the image become transparent.
+} gpu_image_t;
+
+// DRAW_IMAGE (0x54). Ignores the blend mode and the chroma key. The dither mode
+// applies when an RGB565 image is drawn on an 8bpp target.
+void gpu_draw_image(const gpu_image_t *img);
+
+typedef struct {
+    int16_t  x, y;
+    uint8_t  w, h;
+    uint32_t offset;        // rows without gaps; A4 rows start on a byte
+} gpu_glyph_t;
+
+// DRAW_GLYPHS (0x61): letters or other small shapes, GPU_IMAGE_A4 or _A8 in VRAM
+void gpu_draw_glyphs(uint16_t color, uint8_t opacity, uint8_t format, const gpu_glyph_t *glyphs, uint16_t count);
+
+// =============================================================================
 // Text
 // =============================================================================
 void gpu_render_text(int16_t x, int16_t y, uint8_t font_id, uint16_t color,

@@ -457,6 +457,74 @@ void gpu_draw_vram_sprite(int16_t x, int16_t y, uint16_t w, uint16_t h,
 }
 
 // =============================================================================
+// Off-screen drawing and transparency
+// =============================================================================
+static inline void put32(uint8_t *buf, uint32_t v) {
+    buf[0] = (uint8_t)v;
+    buf[1] = (uint8_t)(v >> 8);
+    buf[2] = (uint8_t)(v >> 16);
+    buf[3] = (uint8_t)(v >> 24);
+}
+
+void gpu_set_render_target(uint32_t offset, uint16_t w, uint16_t h, uint8_t format) {
+    uint8_t p[9];
+    put32(p + 0, offset); put16(p + 4, (int16_t)w); put16(p + 6, (int16_t)h); p[8] = format;
+    gpu_send_command(GPU_OP_SET_RENDER_TARGET, p, 9);
+}
+
+void gpu_set_render_target_screen(void) {
+    gpu_send_command(GPU_OP_SET_RENDER_TARGET, NULL, 0);
+}
+
+void gpu_blend_rect(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t color, uint8_t opacity) {
+    uint8_t p[11];
+    put16(p + 0, x); put16(p + 2, y); put16(p + 4, (int16_t)w); put16(p + 6, (int16_t)h);
+    put16(p + 8, (int16_t)color); p[10] = opacity;
+    gpu_send_command(GPU_OP_BLEND_RECT, p, 11);
+}
+
+void gpu_draw_image(const gpu_image_t *m) {
+    uint8_t p[47];
+    uint16_t stride = m->stride;
+    if (stride == 0) {
+        stride = m->format == GPU_IMAGE_A4 ? (uint16_t)((m->src_w + 1u) / 2u)
+               : m->format == GPU_IMAGE_RGB565 || m->format == GPU_IMAGE_RGB565A8 ? (uint16_t)(m->src_w * 2u) : m->src_w;
+    }
+    put16(p + 0, m->x); put16(p + 2, m->y); put16(p + 4, (int16_t)m->w); put16(p + 6, (int16_t)m->h);
+    put32(p + 8, m->offset);
+    put16(p + 12, (int16_t)m->src_w); put16(p + 14, (int16_t)m->src_h); put16(p + 16, (int16_t)stride);
+    p[18] = m->format;
+    p[19] = m->flags;
+    p[20] = m->opacity;
+    put16(p + 21, (int16_t)m->color);
+    if (m->transform) {
+        const gpu_transform_t *t = m->transform;
+        p[19] |= 0x80u;
+        put32(p + 23, (uint32_t)t->u);  put32(p + 27, (uint32_t)t->v);
+        put32(p + 31, (uint32_t)t->ux); put32(p + 35, (uint32_t)t->vx);
+        put32(p + 39, (uint32_t)t->uy); put32(p + 43, (uint32_t)t->vy);
+    }
+    gpu_send_command(GPU_OP_DRAW_IMAGE, p, m->transform ? 47 : 23);
+}
+
+void gpu_draw_glyphs(uint16_t color, uint8_t opacity, uint8_t format, const gpu_glyph_t *glyphs, uint16_t count) {
+    enum { PER_PACKET = 24 };
+    uint8_t p[4 + 10 * PER_PACKET];
+    put16(p, (int16_t)color); p[2] = opacity; p[3] = format;
+    while (count > 0) {
+        const uint16_t n = count < PER_PACKET ? count : PER_PACKET;
+        for (uint16_t i = 0; i < n; i++, glyphs++) {
+            uint8_t *g = p + 4 + 10 * i;
+            put16(g, glyphs->x); put16(g + 2, glyphs->y);
+            g[4] = glyphs->w; g[5] = glyphs->h;
+            put32(g + 6, glyphs->offset);
+        }
+        gpu_send_command(GPU_OP_DRAW_GLYPHS, p, (uint16_t)(4 + 10 * n));
+        count = (uint16_t)(count - n);
+    }
+}
+
+// =============================================================================
 // Text
 // =============================================================================
 void gpu_render_text(int16_t x, int16_t y, uint8_t font_id, uint16_t color,

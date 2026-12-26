@@ -28,10 +28,13 @@ void *fast_memmove(void *, const void *, size_t);
 #include "../../include/error_codes.h"
 #include "../../src/assets/vram.h"
 #include "../../src/graphics/blit.h"
+#include "../../src/graphics/image.h"
+#include "../../src/graphics/target.h"
 #include "../../host_sdk/gpu_driver.c"
 
 gpu_state_t g_state;
 void coprocessor_set_error(uint8_t err) { g_state.last_error = err; }
+void display_rp2350_wait_beam(int y0, int y1) { (void)y0; (void)y1; }
 
 static int failures;
 static const char *what;
@@ -47,6 +50,7 @@ static void use(int bpp) {
     g_state.active_pixel_format = bpp == 16 ? PIXEL_FORMAT_RGB565 : PIXEL_FORMAT_RGB332;
     g_fb_bpp = (uint8_t)bpp; g_fb_width = W; g_fb_height = H; g_fb_stride = W * bpp / 8; g_fb_size = g_fb_stride * H;
     g_fb_back = g_fb_front = (uint8_t *)fb;
+    target_init();
     scissor_init();
 }
 static uint16_t px(const void *buf, int x, int y) { return g_fb_bpp == 16 ? ((const uint16_t *)buf)[y * W + x] : ((const uint8_t *)buf)[y * W + x]; }
@@ -267,10 +271,24 @@ void gpu_hal_spi_read(uint8_t *d, uint32_t len) { (void)d; (void)len; }
 bool gpu_hal_busy(void) { return false; }
 void gpu_hal_delay_us(uint32_t us) { (void)us; }
 void gpu_hal_cs_deassert(void) {
-    const uint32_t len = wire[2] | wire[3] << 8;
-    CHECK(wired == len + 6 && len <= 4096, "packet of %u bytes says %u", wired, len);
-    if (wire[1] == GPU_OP_BLIT_SPRITE) handle_blit_sprite(wire + 4, (uint16_t)len);
-    if (wire[1] == GPU_OP_UPLOAD_VRAM) handle_upload_vram(wire + 4, len);
+    for (uint32_t at = 0, size; at < wired && failures == 0; at += size) {
+        const uint8_t *w = wire + at;
+        const uint16_t len = (uint16_t)(w[2] | w[3] << 8);
+        size = len + 6u;
+        CHECK(w[0] == GPU_SYNC_BYTE && at + size <= wired, "packet of %u bytes says %u", wired - at, len);
+        if (failures) return;
+        CHECK((w[4 + len] | w[5 + len] << 8) == crc16_add(0xFFFF, w + 1, len + 3u), "wrong checksum");
+        switch (w[1]) {
+            case GPU_OP_BLIT_SPRITE:       handle_blit_sprite(w + 4, len); break;
+            case GPU_OP_UPLOAD_VRAM:       handle_upload_vram(w + 4, len); break;
+            case GPU_OP_SET_RENDER_TARGET: handle_set_render_target(w + 4, len); break;
+            case GPU_OP_BLEND_RECT:        handle_blend_rect(w + 4, len); break;
+            case GPU_OP_DRAW_IMAGE:        handle_draw_image(w + 4, len); break;
+            case GPU_OP_DRAW_GLYPHS:       handle_draw_glyphs(w + 4, len); break;
+            case GPU_OP_SYSTEM_CONFIG:     break;
+            default:                       CHECK(0, "unexpected command %02x", w[1]);
+        }
+    }
 }
 
 static uint32_t pack(uint8_t *out, const uint8_t *img, uint32_t pixels, uint32_t b) {
@@ -338,10 +356,176 @@ static void t_tiles(void) {
     }
 }
 
+// The formulas of LVGL 9.5's software renderer, which the results have to match:
+// lv_color_16_16_mix(), and transform_rgb565a8() with antialiasing.
+static uint16_t lv_mix(uint16_t c1, uint16_t c2, uint8_t mix) {
+    if (mix == 255) return c1;
+    if (mix == 0) return c2;
+    int out = 0;
+    static const int shift[3] = { 11, 5, 0 }, most[3] = { 31, 63, 31 };
+    for (int i = 0; i < 3; i++) {
+        const int a = c1 >> shift[i] & most[i], b = c2 >> shift[i] & most[i];
+        out |= ((((a - b) * ((mix + 4) >> 3)) >> 5) + b) << shift[i];
+    }
+    return (uint16_t)out;
+}
+static uint16_t up(uint8_t c) {  // each channel spread over its whole range
+    const int r = c >> 5, g = c >> 2 & 7, b = c & 3;
+    return (uint16_t)((r * 4 + r / 2) << 11 | g * 9 << 5 | (b * 10 + b / 2));
+}
+static uint8_t down(uint16_t c) { return (uint8_t)((c >> 13) << 5 | (c >> 8 & 7) << 2 | (c >> 3 & 3)); }
+
+typedef struct { const uint8_t *px; int w, h, stride, format; } ref_img_t;
+static uint16_t ref_color(const ref_img_t *m, int x, int y) {
+    const uint8_t *r = m->px + y * m->stride;
+    return m->format == GPU_IMAGE_RGB332 ? up(r[x]) : m->format >= GPU_IMAGE_A8 ? 0 : (uint16_t)(r[2 * x] | r[2 * x + 1] << 8);
+}
+static int ref_alpha(const ref_img_t *m, int x, int y) {
+    const uint8_t *r = m->px + y * m->stride;
+    if (m->format == GPU_IMAGE_A8) return r[x];
+    if (m->format == GPU_IMAGE_A4) return (x & 1 ? r[x / 2] & 15 : r[x / 2] >> 4) * 17;
+    return m->format == GPU_IMAGE_RGB565A8 ? m->px[m->stride * m->h + y * (m->stride / 2) + x] : 255;
+}
+static int inside(int v, int n) { return v < 0 ? 0 : v >= n ? n - 1 : v; }
+
+// Colour and alpha of the image at a position in 1/65536 pixels
+static int ref_sample(const ref_img_t *m, int64_t u, int64_t v, bool smooth, bool fade, uint16_t *color) {
+    const int ups_x = (int)(u >> 8), ups_y = (int)(v >> 8), x = ups_x >> 8, y = ups_y >> 8;
+    if (x < 0 || x >= m->w || y < 0 || y >= m->h) return 0;
+    const uint16_t c = ref_color(m, x, y);
+    const int a = ref_alpha(m, x, y);
+    *color = c;
+    if (!smooth) return a;
+    int fx = ups_x & 255, fy = ups_y & 255, nx, ny;
+    if (fx < 128) { nx = x - 1; fx = (127 - fx) * 2; } else { nx = x + 1; fx = (fx - 128) * 2; }
+    if (fy < 128) { ny = y - 1; fy = (127 - fy) * 2; } else { ny = y + 1; fy = (fy - 128) * 2; }
+    if (fade && (nx < 0 || nx >= m->w)) return a * (255 - fx) >> 8;
+    if (fade && (ny < 0 || ny >= m->h)) return a * (255 - fy) >> 8;
+    nx = inside(nx, m->w); ny = inside(ny, m->h);
+    const uint16_t ver = lv_mix(ref_color(m, x, ny), c, (uint8_t)fy), hor = lv_mix(ref_color(m, nx, y), c, (uint8_t)fx);
+    *color = lv_mix(hor, ver, 128);
+    int ah = ref_alpha(m, nx, y), av = ref_alpha(m, x, ny);
+    if (ah != a) ah = (ah * fx + a * (256 - fx)) >> 8;
+    if (av != a) av = (av * fy + a * (256 - fy)) >> 8;
+    return (ah + av) >> 1;
+}
+
+static uint16_t ref_blend(uint16_t color, int alpha, uint16_t was) {
+    if (g_fb_bpp == 16) return lv_mix(color, was, (uint8_t)alpha);
+    return alpha == 0 ? was : down(lv_mix(color, up((uint8_t)was), (uint8_t)alpha));
+}
+
+static void t_images(void) {
+    static uint8_t vram[200000];
+    static const uint8_t formats[5] = { GPU_IMAGE_RGB332, GPU_IMAGE_RGB565, GPU_IMAGE_RGB565A8, GPU_IMAGE_A8, GPU_IMAGE_A4 };
+    for (int i = 0; i < 2500; i++) {
+        vram_init(vram, sizeof vram);
+        for (unsigned k = 0; k < sizeof vram; k += 4) { const uint32_t r = (uint32_t)rnd(0, 0x7fffffff) * 3u; memcpy(vram + k, &r, 4); }
+        // Onto the screen, or into VRAM
+        const int screen = rnd(0, 1), tw = screen ? W : rnd(1, 200), th = screen ? H : rnd(1, 100), tbpp = screen ? g_fb_bpp : rnd(1, 2) * 8;
+        const uint32_t target = 120000;
+        noise();
+        static uint8_t before[200000];
+        if (!screen) gpu_set_render_target(target, (uint16_t)tw, (uint16_t)th, tbpp == 16 ? GPU_PIXEL_FORMAT_RGB565 : GPU_PIXEL_FORMAT_RGB332);
+        const int cx = rnd(-10, 60), cy = rnd(-10, 60), cw = rnd(1, 300), ch = rnd(1, 200), clip = rnd(0, 1);
+        if (clip) scissor_push((int16_t)cx, (int16_t)cy, (int16_t)cw, (int16_t)ch);
+        const uint8_t *out = screen ? (const uint8_t *)fb : vram + target;
+        memcpy(before, out, (size_t)(tw * th * tbpp / 8));
+
+        const int kind = rnd(0, 6), scaled = rnd(0, 2), turned = rnd(0, 3) == 0;
+        ref_img_t m = { .w = rnd(1, 90), .h = rnd(1, 60), .format = formats[rnd(0, 4)] };
+        const uint32_t offset = (uint32_t)rnd(0, 1000) * 4u;
+        m.stride = (m.format == GPU_IMAGE_A4 ? (m.w + 1) / 2 : m.format == GPU_IMAGE_RGB565 || m.format == GPU_IMAGE_RGB565A8 ? m.w * 2 : m.w) + rnd(0, 1) * 4;
+        m.px = vram + offset;
+        const uint8_t opacity = (uint8_t)(rnd(0, 1) ? 255 : rnd(1, 254));
+        const uint16_t c = color();
+        const uint16_t c565 = tbpp == 16 ? c : up((uint8_t)c);
+        int x = rnd(-40, tw), y = rnd(-30, th), w = scaled ? rnd(1, 330) : m.w, h = scaled ? rnd(1, 200) : m.h;
+        int flags = rnd(0, 3) * GPU_IMAGE_HFLIP | rnd(0, 1) * GPU_IMAGE_SMOOTH;
+        gpu_transform_t t = { m.w * 65536 / w / 2, m.h * 65536 / h / 2, m.w * 65536 / w, 0, 0, m.h * 65536 / h };
+        if (turned) t = (gpu_transform_t){ rnd(-9, 9) * 65536 + rnd(0, 65535), rnd(-9, 9) * 65536 + rnd(0, 65535), rnd(-90000, 90000), rnd(-90000, 90000), rnd(-90000, 90000), rnd(-90000, 90000) };
+        if (turned && rnd(0, 1)) t.vx = t.uy = 0;
+        const bool fade = turned;
+        what = turned ? "transformed image" : scaled ? "scaled image" : "image";
+        gpu_glyph_t g[40];
+        int glyphs = 0;
+        if (kind == 0) {
+            what = "blended rect";
+            gpu_blend_rect((int16_t)x, (int16_t)y, (uint16_t)w, (uint16_t)h, c, opacity);
+        } else if (kind == 1) {
+            what = "glyphs";
+            m.format = rnd(0, 1) ? GPU_IMAGE_A4 : GPU_IMAGE_A8;
+            glyphs = rnd(1, 40);
+            for (int k = 0; k < glyphs; k++) g[k] = (gpu_glyph_t){ (int16_t)rnd(-20, tw), (int16_t)rnd(-20, th), (uint8_t)rnd(0, 30), (uint8_t)rnd(0, 30), (uint32_t)rnd(0, 9000) };
+            gpu_draw_glyphs(c, opacity, (uint8_t)m.format, g, (uint16_t)glyphs);
+        } else {
+            gpu_draw_image(&(gpu_image_t){ (int16_t)x, (int16_t)y, (uint16_t)w, (uint16_t)h, offset, (uint16_t)m.w, (uint16_t)m.h, (uint16_t)m.stride, (uint8_t)m.format, (uint8_t)flags, opacity, c, turned ? &t : NULL });
+        }
+        CHECK(g_state.last_error == ERR_OK, "error %d", g_state.last_error);
+        CHECK(g_fb_width == tw && g_fb_height == th && g_fb_bpp == tbpp, "target %dx%d", g_fb_width, g_fb_height);
+        for (int k = 0; k < tw * th; k++) {
+            const int px_x = k % tw, px_y = k / tw;
+            uint16_t want = tbpp == 16 ? ((const uint16_t *)before)[k] : before[k];
+            const uint16_t got = tbpp == 16 ? ((const uint16_t *)out)[k] : out[k];
+            const bool shown = !clip || (px_x >= cx && px_y >= cy && px_x < cx + cw && px_y < cy + ch);
+            if (shown && kind == 1) for (int q = 0; q < glyphs; q++) {
+                const int gx = px_x - g[q].x, gy = px_y - g[q].y;
+                if (gx < 0 || gy < 0 || gx >= g[q].w || gy >= g[q].h) continue;
+                const ref_img_t gm = { vram + g[q].offset, g[q].w, g[q].h, m.format == GPU_IMAGE_A4 ? (g[q].w + 1) / 2 : g[q].w, m.format };
+                const int a = ref_alpha(&gm, gx, gy);
+                want = ref_blend(c565, opacity == 255 ? a : a * opacity >> 8, want);
+            }
+            const int dx = px_x - x, dy = px_y - y;
+            if (shown && kind != 1 && dx >= 0 && dy >= 0 && dx < w && dy < h) {
+                if (kind == 0) want = ref_blend(c565, opacity, want);
+                else {
+                    const int ix = flags & GPU_IMAGE_HFLIP ? w - 1 - dx : dx, iy = flags & GPU_IMAGE_VFLIP ? h - 1 - dy : dy;
+                    const int64_t u = t.u + (int64_t)t.ux * ix + (int64_t)t.uy * iy, v = t.v + (int64_t)t.vx * ix + (int64_t)t.vy * iy;
+                    uint16_t s = 0;
+                    const bool plain = t.ux == 65536 && t.vy == 65536 && t.vx == 0 && t.uy == 0;
+                    const int a = ref_sample(&m, u, v, (flags & GPU_IMAGE_SMOOTH) && !plain, fade, &s);
+                    const bool opaque = !fade && (m.format == GPU_IMAGE_RGB332 || m.format == GPU_IMAGE_RGB565);
+                    want = ref_blend(m.format >= GPU_IMAGE_A8 ? c565 : s, opaque ? opacity : opacity == 255 ? a : a * opacity >> 8, want);
+                }
+            }
+            if (got != want) { CHECK(0, "%d: %dx%d format %02x flags %02x opacity %d to %dx%d at %d,%d, %d bpp: %04x instead of %04x at %d,%d", i, m.w, m.h, m.format, flags, opacity, w, h, x, y, tbpp, got, want, px_x, px_y); break; }
+        }
+        if (clip) scissor_pop();
+        if (!screen) CHECK(!memcmp(fb, copy, sizeof fb), "drawing off-screen changed the screen");
+        gpu_set_render_target_screen();
+        CHECK(g_fb_back == (uint8_t *)fb && g_fb_width == W, "not back at the screen");
+    }
+}
+
+// Dithering an RGB565 image down to RGB332 keeps its colour on average, as far
+// as RGB332 reaches
+static void t_dither(void) {
+    static uint8_t vram[16 * 16 * 2];
+    if (g_fb_bpp != 8) return;
+    what = "dithered image";
+    vram_init(vram, sizeof vram);
+    for (int c = 0; c < 65536; c += 37) {
+        for (int k = 0; k < 256; k++) memcpy(vram + 2 * k, &(uint16_t){ (uint16_t)c }, 2);
+        for (int mode = DITHER_NONE; mode <= DITHER_BAYER4; mode++) {
+            const int x = rnd(0, 9), y = rnd(0, 9);
+            g_state.dither_mode = (uint8_t)mode;
+            gpu_draw_image(&(gpu_image_t){ .x = (int16_t)x, .y = (int16_t)y, .w = 16, .h = 16, .src_w = 16, .src_h = 16, .format = GPU_IMAGE_RGB565, .opacity = GPU_OPAQUE });
+            int sum[3] = { 0 };
+            for (int k = 0; k < 256; k++) { const int v = px(fb, x + k % 16, y + k / 16); sum[0] += v >> 5; sum[1] += v >> 2 & 7; sum[2] += v & 3; }
+            const int in[3] = { c >> 11, c >> 5 & 63, c & 31 }, step[3] = { 4, 8, 8 }, top[3] = { 28, 56, 24 };
+            for (int q = 0; q < 3; q++) {
+                const int lost = mode == DITHER_BAYER4 ? 0 : mode == DITHER_BAYER2 ? step[q] / 4 - 1 : step[q] - 1, mean = sum[q] * step[q], want = (in[q] < top[q] ? in[q] : top[q]) * 256;
+                CHECK(mean <= want && mean >= want - lost * 256, "colour %04x mode %d channel %d: %d instead of %d", c, mode, q, mean, want);
+            }
+        }
+    }
+    g_state.dither_mode = DITHER_NONE;
+}
+
 int main(void) {
     use(8);
     what = "memory"; t_memory();
-    for (int bpp = 8; bpp <= 16; bpp += 8) { use(bpp); t_shapes(); t_borders(); t_curves(); t_gradients(); t_regions(); t_sprites(); t_tiles(); }
+    for (int bpp = 8; bpp <= 16; bpp += 8) { use(bpp); t_shapes(); t_borders(); t_curves(); t_gradients(); t_regions(); t_sprites(); t_tiles(); t_images(); t_dither(); }
     printf(failures ? "%d failures\n" : "PASS\n", failures);
     return failures != 0;
 }

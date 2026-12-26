@@ -14,27 +14,31 @@
 #define OP_ENABLE_FRAME_STATS   0x16
 #define OP_SET_VM_MODE          0x17
 
-// --- Drawing State 0x20-0x22 ---
+// --- Drawing State 0x20-0x23 ---
 #define OP_PUSH_CLIP_RECT       0x20
 #define OP_POP_CLIP_RECT        0x21
 #define OP_SET_BLEND_MODE       0x22
+#define OP_SET_RENDER_TARGET    0x23
 
-// --- Drawing Primitives 0x30-0x35 ---
+// --- Drawing Primitives 0x30-0x36 ---
 #define OP_DRAW_PRIMITIVE       0x30
 #define OP_FILL_SCREEN          0x31
 #define OP_COPY_REGION          0x32
 #define OP_REPLACE_COLOR        0x33
 #define OP_DRAW_TILEMAP         0x34
 #define OP_SCROLL_SCREEN        0x35
+#define OP_BLEND_RECT           0x36
 
-// --- Blit and Sprite 0x50-0x53 ---
+// --- Blit and Sprite 0x50-0x54 ---
 #define OP_BLIT_SPRITE          0x50
 #define OP_DRAW_VRAM_SPRITE     0x51
 #define OP_DRAW_9PATCH          0x52
 #define OP_CAPTURE_REGION       0x53
+#define OP_DRAW_IMAGE           0x54
 
-// --- Text 0x60 ---
+// --- Text 0x60-0x61 ---
 #define OP_RENDER_TEXT          0x60
+#define OP_DRAW_GLYPHS          0x61
 
 // --- Buffer Management 0x70-0x71 ---
 #define OP_SWAP_BUFFERS         0x70
@@ -108,6 +112,19 @@
 #define PIXEL_FORMAT_MONO4   0x21
 #define PIXEL_FORMAT_INDEX4  0x22
 #define PIXEL_FORMAT_RGB888  0x30
+
+// =============================================================================
+// Image formats of DRAW_IMAGE and DRAW_GLYPHS, besides RGB332 and RGB565 above
+// =============================================================================
+#define IMAGE_FORMAT_RGB565A8 0x11  // RGB565 rows, then one byte of alpha per pixel
+#define IMAGE_FORMAT_A8       0x40  // alpha only, drawn in the command's colour
+#define IMAGE_FORMAT_A4       0x41  // two pixels per byte, the left one in the high bits
+
+#define IMAGE_HFLIP     0x04  // like DRAW_VRAM_SPRITE
+#define IMAGE_VFLIP     0x08
+#define IMAGE_SMOOTH    0x20
+#define IMAGE_NO_TEAR   0x40
+#define IMAGE_TRANSFORM 0x80
 
 // =============================================================================
 // VM Mode Values

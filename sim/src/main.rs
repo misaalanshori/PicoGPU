@@ -365,7 +365,7 @@ impl Sdk {
 }
 
 /// What GET_CAPABILITIES must answer.
-const CAPS: u32 = 0xdf867;
+const CAPS: u32 = 0x1df867;
 
 struct Rng(u64);
 impl Rng {

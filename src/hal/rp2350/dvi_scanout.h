@@ -45,6 +45,9 @@ void dvi_scanout_stop(void);
 
 bool dvi_scanout_running(void);
 
+// Framebuffer row that is being sent, or about to be; -1 during VBLANK.
+int dvi_scanout_row(void);
+
 // Point every active line at a new framebuffer. Tear-free if it completes
 // before active video starts, i.e. when called at the start of VBLANK.
 void dvi_scanout_set_framebuffer(const uint8_t *fb);

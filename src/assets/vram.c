@@ -1,7 +1,7 @@
 #include "vram.h"
 #include "error_codes.h"
 #include "../state/coprocessor_state.h"
-#include "../graphics/framebuffer.h"
+#include "../graphics/target.h"
 
 #include <string.h>
 #include <stddef.h>
@@ -82,7 +82,7 @@ void handle_upload_vram(const uint8_t *payload, uint32_t len)
     } else {
         // RLE, the same format as BLIT_SPRITE (§5.7), pixels of the active format:
         // [count][pixel] is a run, [0x00][n][n pixels] is n single pixels
-        const uint32_t px = g_fb_bpp == 16 ? 2u : 1u;
+        const uint32_t px = target_screen_bpp() == 16 ? 2u : 1u;
         uint32_t src_pos = 0, dst_pos = 0;
         while (dst_pos < count && src_pos + 1u < data_available) {
             const uint8_t  run = src_data[src_pos++];

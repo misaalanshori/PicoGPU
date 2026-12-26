@@ -19,6 +19,7 @@
 #define GPU_OP_PUSH_CLIP_RECT       0x20u
 #define GPU_OP_POP_CLIP_RECT        0x21u
 #define GPU_OP_SET_BLEND_MODE       0x22u
+#define GPU_OP_SET_RENDER_TARGET    0x23u
 
 #define GPU_OP_DRAW_PRIMITIVE       0x30u
 #define GPU_OP_FILL_SCREEN          0x31u
@@ -26,13 +27,16 @@
 #define GPU_OP_REPLACE_COLOR        0x33u
 #define GPU_OP_DRAW_TILEMAP         0x34u
 #define GPU_OP_SCROLL_SCREEN        0x35u
+#define GPU_OP_BLEND_RECT           0x36u
 
 #define GPU_OP_BLIT_SPRITE          0x50u
 #define GPU_OP_DRAW_VRAM_SPRITE     0x51u
 #define GPU_OP_DRAW_9PATCH          0x52u
 #define GPU_OP_CAPTURE_REGION       0x53u
+#define GPU_OP_DRAW_IMAGE           0x54u
 
 #define GPU_OP_RENDER_TEXT          0x60u
+#define GPU_OP_DRAW_GLYPHS          0x61u
 
 #define GPU_OP_SWAP_BUFFERS         0x70u
 #define GPU_OP_SWAP_BUFFERS_IMM     0x71u
@@ -178,6 +182,7 @@
 #define GPU_CAP_EVENT_BUFFER        (1u << 16)
 #define GPU_CAP_VM_PARALLEL_CORE1   (1u << 18)
 #define GPU_CAP_VM_COOPERATIVE      (1u << 19)
+#define GPU_CAP_SURFACES            (1u << 20)  // render targets, blended images
 
 // =============================================================================
 // Transform flags for DRAW_VRAM_SPRITE (spec §7.2)
@@ -189,6 +194,22 @@
 #define GPU_TRANSFORM_HFLIP         0x04u
 #define GPU_TRANSFORM_VFLIP         0x08u
 #define GPU_TRANSFORM_PALETTE       0x10u
+
+// =============================================================================
+// Images with transparency (DRAW_IMAGE, DRAW_GLYPHS)
+// =============================================================================
+#define GPU_IMAGE_RGB332            0x00u
+#define GPU_IMAGE_RGB565            0x10u
+#define GPU_IMAGE_RGB565A8          0x11u  // all RGB565 rows, then one byte of alpha per pixel
+#define GPU_IMAGE_A8                0x40u  // alpha only, drawn in one colour
+#define GPU_IMAGE_A4                0x41u  // two pixels per byte, the left one in the high bits
+
+#define GPU_IMAGE_HFLIP             0x04u
+#define GPU_IMAGE_VFLIP             0x08u
+#define GPU_IMAGE_SMOOTH            0x20u  // mix neighbouring pixels when scaling or rotating
+#define GPU_IMAGE_NO_TEAR           0x40u  // onto a visible buffer: wait until the display is elsewhere
+
+#define GPU_OPAQUE                  255u
 
 // =============================================================================
 // Named-VRAM constants (VRAM_ALLOC_NAMED / VRAM_LOOKUP / VRAM_FREE_NAMED)

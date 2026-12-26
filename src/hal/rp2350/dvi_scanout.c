@@ -201,6 +201,13 @@ void dvi_scanout_init(void) {
 
 bool dvi_scanout_running(void) { return s_running; }
 
+int dvi_scanout_row(void) {
+    if (!s_running) return -1;
+    const uint32_t next = (dma_hw->ch[s_ch_ctrl].read_addr - (uint32_t)s_blocks) / sizeof(dma_block_t);
+    if (next < s_first_active || next >= s_first_active + 2u * s_cfg.mode->v_active_lines) return -1;
+    return (int)((next - s_first_active) / 2u / s_cfg.scale_y);
+}
+
 void __not_in_flash_func(dvi_scanout_set_expand_tmds)(uint32_t expand_tmds) {
     hstx_ctrl_hw->expand_tmds = expand_tmds;
 }

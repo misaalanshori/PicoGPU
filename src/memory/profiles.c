@@ -6,6 +6,7 @@
 #include "../state/coprocessor_state.h"
 #include "../graphics/effects.h"
 #include "../graphics/framebuffer.h"
+#include "../graphics/target.h"
 #include "../assets/vram.h"
 #include "../hal/rp2350/display_rp2350.h"
 #include "error_codes.h"
@@ -232,6 +233,7 @@ void handle_system_config(const uint8_t *payload, uint16_t len) {
     g_fb_bpp    = prof->bpp_class;
     g_fb_stride = (prof->bpp_class == 8) ? prof->logical_w : (prof->logical_w * 2u);
     g_fb_size   = prof->fb_size_bytes;
+    target_init();
 
     // Allocate VRAM sprite cache
     uint32_t sprite_bytes = reserve_vm ? prof->sprite_vm_on : prof->sprite_vm_off;
@@ -315,6 +317,7 @@ void handle_soft_reset(void) {
     g_fb_back = g_fb_front = NULL;
     g_fb_width = g_fb_height = 0;
     g_fb_stride = g_fb_size = 0;
+    target_init();
     vram_init(NULL, 0);
 #if FEATURE_DEFERRED_DRAW
     g_deferred_queue      = NULL;

@@ -12,7 +12,7 @@
 #include "vm_internal.h"
 #include "../assets/vram.h"
 #include "../assets/vram_named.h"
-#include "../graphics/framebuffer.h"
+#include "../graphics/target.h"
 #include "../hal/rp2350/display_rp2350.h"
 #include "../protocol/dispatch.h"
 #include "../state/coprocessor_state.h"
@@ -171,7 +171,7 @@ static bool packed_ok(AMX *amx, cell addr, cell bytes) {
 NATIVE(n_BlitSprite) {
     if (!vm_need_args(amx, params, 6)) return 0;
     if (params[3] < 1 || params[3] > 255 || params[4] < 1 || params[4] > 255) return ERR_INVALID_PARAM;
-    const cell bytes = params[3] * params[4] * (g_fb_bpp == 16 ? 2 : 1);
+    const cell bytes = params[3] * params[4] * (target_screen_bpp() == 16 ? 2 : 1);
     if (bytes > (cell)BLIT_MAX) return ERR_INVALID_PARAM;
     if (params[6] < (bytes + 3) / 4) { amx_RaiseError(amx, AMX_ERR_BOUNDS); return 0; }  // the array is too small
     if (!packed_ok(amx, params[5], bytes)) return 0;
@@ -276,13 +276,13 @@ NATIVE(n_VramWrite) {
 // ---------------------------------------------------------------------------
 // Screen and time
 // ---------------------------------------------------------------------------
-NATIVE(n_ScreenWidth)  { (void)amx; (void)params; return g_fb_width; }
-NATIVE(n_ScreenHeight) { (void)amx; (void)params; return g_fb_height; }
+NATIVE(n_ScreenWidth)  { (void)amx; (void)params; return target_screen_width(); }
+NATIVE(n_ScreenHeight) { (void)amx; (void)params; return target_screen_height(); }
 
 NATIVE(n_Rgb) {
     if (!vm_need_args(amx, params, 3)) return 0;
     const int32_t r = clamp(params[1], 0, 255), g = clamp(params[2], 0, 255), b = clamp(params[3], 0, 255);
-    if (g_fb_bpp == 16) return (r & 0xF8) << 8 | (g & 0xFC) << 3 | b >> 3;
+    if (target_screen_bpp() == 16) return (r & 0xF8) << 8 | (g & 0xFC) << 3 | b >> 3;
     return (r & 0xE0) | (g >> 5) << 2 | b >> 6;
 }
 
