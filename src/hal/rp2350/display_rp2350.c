@@ -88,7 +88,7 @@ void display_rp2350_apply_profile(const profile_t *prof) {
     }
 
     const dvi_config_t cfg = {
-        .mode            = prof->timing_id == TIMING_640x480_60 ? &video_mode_480_p : &video_mode_720_p,
+        .mode            = prof->timing_id == TIMING_640x480_60 ? &video_mode_480_p : &video_mode_720_p_cea,
         .fb_width        = prof->logical_w,
         .fb_height       = prof->logical_h,
         .fb_stride       = g_fb_stride,

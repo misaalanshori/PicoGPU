@@ -24,8 +24,8 @@ static const uint16_t k_tmds_ctrl[4] = { 0x354u, 0x0abu, 0x154u, 0x2abu };
 
 // Lane 0 carries sync; lanes 1 and 2 idle at control code 00.
 static uint32_t sync_word(const video_mode_t *m, bool vsync, bool hsync) {
-    uint v = (vsync == m->sync_positive) ? 1u : 0u;
-    uint h = (hsync == m->sync_positive) ? 1u : 0u;
+    uint v = (vsync == m->vsync_positive) ? 1u : 0u;
+    uint h = (hsync == m->hsync_positive) ? 1u : 0u;
     return k_tmds_ctrl[v << 1 | h] | (uint32_t)k_tmds_ctrl[0] << 10 | (uint32_t)k_tmds_ctrl[0] << 20;
 }
 
@@ -143,8 +143,10 @@ static void build_frame(const dvi_config_t *cfg, const uint8_t *fb) {
     // at that point; six words of blanking last a whole line.
 
     const uint32_t blank      = (uint32_t)m->v_total_lines - m->v_active_lines;
-    const uint32_t vsync_from = m->v_front_porch;
-    const uint32_t vsync_to   = vsync_from + m->v_sync_width;
+    // Counted back from the active lines: a mode may have spare lines, which its
+    // front porch does not mention (video_mode_480_p has two)
+    const uint32_t vsync_to   = blank - m->v_back_porch;
+    const uint32_t vsync_from = vsync_to - m->v_sync_width;
     dma_block_t first_blank = { 0 };
     for (uint32_t l = 0; l < blank; ++l) {
         const uint32_t *line = l == vsync_from ? s_line_vsync_on
