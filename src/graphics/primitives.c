@@ -6,6 +6,7 @@
 #include "primitives.h"
 #include "primitives_fpu.h"
 #include "effects.h"
+#include "scissor.h"
 #include "framebuffer.h"
 #include "../state/coprocessor_state.h"
 #include "error_codes.h"
@@ -562,9 +563,9 @@ static void prim_polygon_filled(const uint8_t *p, uint16_t len) {
 }
 
 // =============================================================================
-// 0x14 FLOOD_FILL — stack-based scanline flood fill
+// 0x14 FLOOD_FILL
 // Payload: sub_op(1), x(2), y(2), fill_color(2)
-// Replaces all pixels matching the color at (x,y) with fill_color.
+// Replaces all connected pixels that have the color at (x,y).
 // =============================================================================
 #define FLOOD_STACK_MAX 2048
 
@@ -574,48 +575,44 @@ _Static_assert(FLOOD_STACK_MAX * sizeof(flood_pt_t) <= sizeof(g_draw_scratch), "
 
 static void prim_flood_fill(const uint8_t *p, uint16_t len) {
     if (len < 7) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
-    int16_t  sx = rd16s(p+1), sy = rd16s(p+3);
-    uint16_t fill_c = read_color(p + 5);
+    const int16_t sx = rd16s(p+1), sy = rd16s(p+3);
+    if ((uint16_t)sx >= g_fb_width || (uint16_t)sy >= g_fb_height || !scissor_test(sx, sy)) return;
 
-    if ((uint16_t)sx >= g_fb_width || (uint16_t)sy >= g_fb_height) return;
+    // Every pixel that is filled has the seed's color, so all get the same new one.
+    // If that is no other color, or drawing it has no effect, there is nothing to
+    // do. This also makes sure that the fill comes to an end.
+    const uint16_t seed = effect_read_pixel(sx, sy);
+    uint16_t color = read_color(p + 5);
+    if (!effect_result(&color, seed) || color == seed) return;
 
-    // Read seed color
-    uint16_t seed_c;
-    if (g_fb_bpp == 8) {
-        seed_c = g_fb_back[(uint32_t)sy * g_fb_stride + sx];
-    } else {
-        seed_c = ((uint16_t*)g_fb_back)[(uint32_t)sy * g_fb_width + sx];
+    int left = 0, right = g_fb_width - 1, top = 0, bottom = g_fb_height - 1;
+    const clip_rect_t *c = scissor_top();
+    if (c) {
+        if (c->x > left) left = c->x;
+        if (c->y > top)  top  = c->y;
+        if (c->x + c->w - 1 < right)  right  = c->x + c->w - 1;
+        if (c->y + c->h - 1 < bottom) bottom = c->y + c->h - 1;
     }
-    if (seed_c == fill_c) return; // already filled
 
-    int32_t head = 0, tail = 0;
-    s_flood_stack[head++] = (flood_pt_t){sx, sy};
-
-    while (head != tail) {
-        flood_pt_t pt = s_flood_stack[tail++];
-        if (tail >= FLOOD_STACK_MAX) tail = 0;
-        int16_t x = pt.x, y = pt.y;
-        if ((uint16_t)x >= g_fb_width || (uint16_t)y >= g_fb_height) continue;
-
-        // Read current pixel
-        uint16_t cur;
-        if (g_fb_bpp == 8)  cur = g_fb_back[(uint32_t)y * g_fb_stride + x];
-        else                 cur = ((uint16_t*)g_fb_back)[(uint32_t)y * g_fb_width + x];
-        if (cur != seed_c) continue;
-
-        // Fill this pixel
-        effect_write_pixel(x, y, fill_c);
-
-        // Push neighbors
-        #define FLOOD_PUSH(nx, ny) \
-            do { int32_t nh = (head + 1) % FLOOD_STACK_MAX; \
-                 if (nh != tail) { s_flood_stack[head] = (flood_pt_t){(nx),(ny)}; head = nh; } \
-            } while(0)
-        FLOOD_PUSH(x - 1, y);
-        FLOOD_PUSH(x + 1, y);
-        FLOOD_PUSH(x, y - 1);
-        FLOOD_PUSH(x, y + 1);
-        #undef FLOOD_PUSH
+    // Whole rows at a time. The stack holds one point of each row still to be filled.
+    int depth = 0;
+    s_flood_stack[depth++] = (flood_pt_t){ sx, sy };
+    while (depth > 0) {
+        const flood_pt_t at = s_flood_stack[--depth];
+        if (effect_read_pixel(at.x, at.y) != seed) continue;
+        int x0 = at.x, x1 = at.x;
+        while (x0 > left  && effect_read_pixel((int16_t)(x0 - 1), at.y) == seed) x0--;
+        while (x1 < right && effect_read_pixel((int16_t)(x1 + 1), at.y) == seed) x1++;
+        effect_overwrite_hspan((int16_t)x0, (int16_t)x1, at.y, color);
+        for (int y = at.y - 1; y <= at.y + 1; y += 2) {
+            if (y < top || y > bottom) continue;
+            bool inside = false;
+            for (int x = x0; x <= x1; x++) {
+                const bool match = effect_read_pixel((int16_t)x, (int16_t)y) == seed;
+                if (match && !inside && depth < FLOOD_STACK_MAX) s_flood_stack[depth++] = (flood_pt_t){ (int16_t)x, (int16_t)y };
+                inside = match;
+            }
+        }
     }
 }
 

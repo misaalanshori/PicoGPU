@@ -90,6 +90,18 @@ static inline uint16_t blend(uint16_t color, uint16_t existing) {
     }
 }
 
+uint16_t effect_read_pixel(int16_t x, int16_t y) {
+    if (g_fb_bpp == 8) return g_fb_back[(uint32_t)y * g_fb_stride + (uint32_t)x];
+    return ((const uint16_t *)g_fb_back)[(uint32_t)y * g_fb_width + (uint32_t)x];
+}
+
+bool effect_result(uint16_t *color, uint16_t existing) {
+    if (g_fb_bpp == 8) *color &= 0xFFu;
+    if (g_state.chroma_key_enabled && *color == (g_fb_bpp == 8 ? g_state.chroma_key_color & 0xFFu : g_state.chroma_key_color)) return false;
+    *color = blend(*color, existing);
+    return true;
+}
+
 // =============================================================================
 // effect_write_pixel — single central pixel-write path for all rendering
 // =============================================================================

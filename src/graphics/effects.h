@@ -2,6 +2,7 @@
 // effects.h — Pixel-write helpers (dithering, blend modes, scissor clipping)
 // All drawing calls flow through effect_write_pixel(); effect_fill_hspan() for solid spans.
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "framebuffer.h"
 #include "../state/coprocessor_state.h"
@@ -10,6 +11,12 @@
 // 'color' is always 16-bit (RGB565 storage); for 8bpp only the lower byte is used.
 // Bounds checked. Chroma key applied if g_state.chroma_key_enabled.
 void effect_write_pixel(int16_t x, int16_t y, uint16_t color);
+
+// The colour at a place on the target. It must exist.
+uint16_t effect_read_pixel(int16_t x, int16_t y);
+
+// What *color becomes when it is drawn over `existing`. false: it is transparent.
+bool effect_result(uint16_t *color, uint16_t existing);
 
 // Fill a horizontal span [x0, x1] inclusive on row y, with the blend mode.
 // Faster than calling effect_write_pixel() per pixel for solid fills.

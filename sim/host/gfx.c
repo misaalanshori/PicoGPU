@@ -180,6 +180,41 @@ static int erase_group(int x, int y) {  // removes a connected group of pixels
     return count;
 }
 
+// Compared with a fill that asks every pixel, on rooms with thin walls. It has to
+// end, whatever keeps it from changing a pixel.
+static void t_flood(void) {
+    static uint8_t seen[W * H];
+    static int queue[W * H];
+    what = "flood fill";
+    for (int i = 0; i < 700; i++) {
+        const uint16_t mask = g_fb_bpp == 16 ? 0xffff : 0xff, two[2] = { color(), color() };
+        clear();
+        for (int k = rnd(0, 30); k > 0; k--) { shape(rnd(0, KINDS - 1), two[k & 1]); draw(); }
+        memcpy(copy, fb, sizeof fb);
+        const int x = rnd(0, W - 1), y = rnd(0, H - 1), clipped = rnd(0, 2) == 0;
+        int cx = 0, cy = 0, cw = W, ch = H;
+        if (clipped) { cx = rnd(0, W - 1); cy = rnd(0, H - 1); cw = rnd(1, W - cx); ch = rnd(1, H - cy); scissor_push((int16_t)cx, (int16_t)cy, (int16_t)cw, (int16_t)ch); }
+        const uint16_t c = rnd(0, 3) ? color() : px(copy, x, y);
+        g_state.blend_mode = (uint8_t)(rnd(0, 1) ? BLEND_OVERWRITE : rnd(BLEND_XOR, BLEND_AND));
+        g_state.chroma_key_enabled = rnd(0, 3) == 0;
+        g_state.chroma_key_color = rnd(0, 1) ? c : color();
+        begin(PRIM_FLOOD_FILL); b2(x); b2(y); b2(c); draw();
+
+        const uint16_t from = px(copy, x, y), key = g_state.chroma_key_color & mask;
+        const uint16_t to = g_state.blend_mode == BLEND_XOR ? from ^ c : g_state.blend_mode == BLEND_OR ? from | c : g_state.blend_mode == BLEND_AND ? from & c : c;
+        memset(seen, 0, sizeof seen);
+        int in = 0, out = 0;
+        #define VISIT(a, b) do { const int xx = (a), yy = (b); if (xx >= cx && xx < cx + cw && yy >= cy && yy < cy + ch && !seen[yy * W + xx] && px(copy, xx, yy) == from) { seen[yy * W + xx] = 1; queue[in++] = yy * W + xx; } } while (0)
+        if (!(g_state.chroma_key_enabled && (c & mask) == key)) VISIT(x, y);
+        while (out < in) { const int q = queue[out++], qx = q % W, qy = q / W; VISIT(qx - 1, qy); VISIT(qx + 1, qy); VISIT(qx, qy - 1); VISIT(qx, qy + 1); }
+        int wrong = 0;
+        for (int k = 0; k < W * H; k++) wrong += px(fb, k % W, k / W) != (seen[k] ? to : px(copy, k % W, k / W));
+        CHECK(!wrong, "%d of %d pixels wrong, blend mode %d, clip %d, key %d", wrong, in, g_state.blend_mode, clipped, g_state.chroma_key_enabled);
+        g_state.blend_mode = BLEND_OVERWRITE; g_state.chroma_key_enabled = false;
+        scissor_init();
+    }
+}
+
 static void t_curves(void) {
     for (int i = 0; i < 400; i++) {
         const int cubic = i & 1, x0 = rnd(0, W - 1), y0 = rnd(0, H - 1), x1 = rnd(0, W - 1), y1 = rnd(0, H - 1);
@@ -555,7 +590,7 @@ int main(int argc, char **argv) {
     for (int bpp = 8; bpp <= 16; bpp += 8) {
         if (only && only != bpp) continue;
         use(bpp);
-        t_shapes(); t_borders(); t_curves(); t_gradients(); t_regions(); t_sprites(); t_tiles(); t_images(); t_dither();
+        t_shapes(); t_borders(); t_flood(); t_curves(); t_gradients(); t_regions(); t_sprites(); t_tiles(); t_images(); t_dither();
     }
     printf(failures ? "%d failures\n" : "PASS\n", failures);
     return failures != 0;
