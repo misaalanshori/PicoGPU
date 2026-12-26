@@ -32,12 +32,17 @@ static uint32_t sync_word(const video_mode_t *m, bool vsync, bool hsync) {
 #define BLANK_WORDS  6u
 #define ACTIVE_WORDS 7u
 static uint32_t s_line_blank[BLANK_WORDS];
+static uint32_t s_line_vsync_on[BLANK_WORDS];   // first line of the sync pulse
 static uint32_t s_line_vsync[BLANK_WORDS];
+static uint32_t s_line_vsync_off[BLANK_WORDS];  // first line after it
 static uint32_t s_line_active[ACTIVE_WORDS];
 
-static void build_blank_line(uint32_t *w, const video_mode_t *m, bool vsync) {
+// VSYNC changes together with the leading edge of HSYNC (CTA-861). A line here
+// starts with the front porch, so that part still has the level of the line
+// before: `was`.
+static void build_blank_line(uint32_t *w, const video_mode_t *m, bool was, bool vsync) {
     w[0] = HSTX_CMD_RAW_REPEAT | m->h_front_porch;
-    w[1] = sync_word(m, vsync, false);
+    w[1] = sync_word(m, was, false);
     w[2] = HSTX_CMD_RAW_REPEAT | m->h_sync_width;
     w[3] = sync_word(m, vsync, true);
     w[4] = HSTX_CMD_RAW_REPEAT | (uint32_t)(m->h_back_porch + m->h_active_pixels);
@@ -100,8 +105,10 @@ void __not_in_flash_func(dvi_scanout_set_framebuffer)(const uint8_t *fb) {
 static void build_frame(const dvi_config_t *cfg, const uint8_t *fb) {
     const video_mode_t *m = cfg->mode;
 
-    build_blank_line(s_line_blank, m, false);
-    build_blank_line(s_line_vsync, m, true);
+    build_blank_line(s_line_blank, m, false, false);
+    build_blank_line(s_line_vsync_on, m, false, true);
+    build_blank_line(s_line_vsync, m, true, true);
+    build_blank_line(s_line_vsync_off, m, true, false);
     s_line_active[0] = HSTX_CMD_RAW_REPEAT | m->h_front_porch;
     s_line_active[1] = sync_word(m, false, false);
     s_line_active[2] = HSTX_CMD_RAW_REPEAT | m->h_sync_width;
@@ -133,9 +140,11 @@ static void build_frame(const dvi_config_t *cfg, const uint8_t *fb) {
     const uint32_t vsync_from = m->v_front_porch;
     const uint32_t vsync_to   = vsync_from + m->v_sync_width;
     for (uint32_t l = 0; l < blank; ++l) {
-        const bool vs = l >= vsync_from && l < vsync_to;
+        const uint32_t *line = l == vsync_from ? s_line_vsync_on
+                             : l == vsync_to   ? s_line_vsync_off
+                             : l > vsync_from && l < vsync_to ? s_line_vsync : s_line_blank;
         *b++ = (dma_block_t){
-            .read_addr  = vs ? s_line_vsync : s_line_blank,
+            .read_addr  = line,
             .write_addr = fifo,
             .count      = BLANK_WORDS,
             .ctrl       = (l == 0 || l == blank - 1u) ? cmd_irq : cmd,
