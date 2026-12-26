@@ -43,7 +43,7 @@ void prim_bezier_quad(const uint8_t *payload, uint16_t len) {
     uint8_t  steps = payload[13];
     uint16_t color = rd16u_fpu(payload + 14);
     if (steps == 0) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
-    for (uint8_t i = 0; i <= steps; i++) {
+    for (unsigned i = 0; i <= steps; i++) {  // steps can be 255
         float t  = (float)i / (float)steps;
         float mt = 1.0f - t;
         float px = mt*mt*(float)x0 + 2.0f*mt*t*(float)cx + t*t*(float)x1;
@@ -70,7 +70,7 @@ void prim_bezier_cubic(const uint8_t *payload, uint16_t len) {
     uint8_t  steps = payload[17];
     uint16_t color = rd16u_fpu(payload + 18);
     if (steps == 0) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
-    for (uint8_t i = 0; i <= steps; i++) {
+    for (unsigned i = 0; i <= steps; i++) {  // steps can be 255
         float t   = (float)i / (float)steps;
         float mt  = 1.0f - t;
         float mt2 = mt * mt;
@@ -111,18 +111,22 @@ void prim_gradient_rect(const uint8_t *payload, uint16_t len) {
 
     if (dir == 1) {
         // Vertical: each row gets a uniform color
-        for (int16_t dy = 0; dy < rh; dy++) {
+        const int first = ry < 0 ? -ry : 0, last = g_fb_height - ry;
+        for (int dy = first; dy < rh && dy < last; dy++) {
             float t = (rh > 1) ? (float)dy / (float)(rh - 1) : 0.0f;
             uint16_t col = lerp_color_rgb565(c0, c1, t);
-            effect_fill_hspan(rx, rx + rw - 1, ry + dy, col);
+            const int right = rx + rw - 1;
+            effect_fill_hspan(rx, (int16_t)(right < g_fb_width ? right : g_fb_width - 1), (int16_t)(ry + dy), col);
         }
     } else {
         // Horizontal: each column gets a uniform color, iterate rows per column
-        for (int16_t dx = 0; dx < rw; dx++) {
+        const int top = ry < 0 ? -ry : 0, bottom = g_fb_height - ry;
+        const int first = rx < 0 ? -rx : 0, last = g_fb_width - rx;
+        for (int dx = first; dx < rw && dx < last; dx++) {
             float t = (rw > 1) ? (float)dx / (float)(rw - 1) : 0.0f;
             uint16_t col = lerp_color_rgb565(c0, c1, t);
-            for (int16_t dy = 0; dy < rh; dy++) {
-                effect_write_pixel(rx + dx, ry + dy, col);
+            for (int dy = top; dy < rh && dy < bottom; dy++) {
+                effect_write_pixel((int16_t)(rx + dx), (int16_t)(ry + dy), col);
             }
         }
     }
@@ -146,7 +150,7 @@ void prim_triangle_gradient(const uint8_t *payload, uint16_t len) {
     uint16_t c2 = rd16u_fpu(payload + 17);
 
     // Compute signed area denominator for barycentric coords
-    float denom = (float)((y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2));
+    float denom = (float)((int64_t)(y1 - y2) * (x0 - x2) + (int64_t)(x2 - x1) * (y0 - y2));
     if (denom == 0.0f) { coprocessor_set_error(ERR_OK); return; } // degenerate triangle
 
     // Decompose vertex colors into RGB565 channels
@@ -166,17 +170,26 @@ void prim_triangle_gradient(const uint8_t *payload, uint16_t len) {
     int16_t ymin = y0 < y1 ? (y0 < y2 ? y0 : y2) : (y1 < y2 ? y1 : y2);
     int16_t ymax = y0 > y1 ? (y0 > y2 ? y0 : y2) : (y1 > y2 ? y1 : y2);
 
-    for (int16_t py = ymin; py <= ymax; py++) {
-        for (int16_t px = xmin; px <= xmax; px++) {
-            float w0 = (float)((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) / denom;
-            float w1 = (float)((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) / denom;
+    // Only the part on the screen
+    if (xmin < 0) xmin = 0;
+    if (ymin < 0) ymin = 0;
+    if (xmax >= g_fb_width)  xmax = (int16_t)(g_fb_width - 1);
+    if (ymax >= g_fb_height) ymax = (int16_t)(g_fb_height - 1);
+
+    // Same values as computing each pixel from scratch, one addition apart
+    for (int py = ymin; py <= ymax; py++) {
+        int64_t n0 = (int64_t)(y1 - y2) * (xmin - x2) + (int64_t)(x2 - x1) * (py - y2);
+        int64_t n1 = (int64_t)(y2 - y0) * (xmin - x2) + (int64_t)(x0 - x2) * (py - y2);
+        for (int px = xmin; px <= xmax; px++, n0 += y1 - y2, n1 += y2 - y0) {
+            float w0 = (float)n0 / denom;
+            float w1 = (float)n1 / denom;
             float w2 = 1.0f - w0 - w1;
             if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
             uint8_t r = (uint8_t)(w0 * r0 + w1 * r1 + w2 * r2 + 0.5f);
             uint8_t g = (uint8_t)(w0 * g0 + w1 * g1 + w2 * g2 + 0.5f);
             uint8_t b = (uint8_t)(w0 * b0 + w1 * b1 + w2 * b2 + 0.5f);
             uint16_t col = (uint16_t)(((uint16_t)r << 11) | ((uint16_t)g << 5) | b);
-            effect_write_pixel(px, py, col);
+            effect_write_pixel((int16_t)px, (int16_t)py, col);
         }
     }
     coprocessor_set_error(ERR_OK);

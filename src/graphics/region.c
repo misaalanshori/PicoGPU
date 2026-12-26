@@ -33,19 +33,20 @@ void handle_copy_region(const uint8_t *payload, uint16_t len) {
     // uint8_t flags = payload[12]; // reserved — bit0=wrap, not yet implemented
     if (w <= 0 || h <= 0) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
     uint32_t bpp = (g_fb_bpp == 16) ? 2u : 1u;
-    for (int16_t row = 0; row < h; row++) {
-        int16_t sy = src_y + row;
-        int16_t dy = dst_y + row;
-        if (sy < 0 || sy >= (int16_t)g_fb_height) continue;
-        if (dy < 0 || dy >= (int16_t)g_fb_height) continue;
-        // Clamp horizontal
-        int16_t col_start = 0;
-        int16_t col_end   = w;
-        if (src_x + col_start < 0) col_start = -src_x;
-        if (dst_x + col_start < 0) col_start = (col_start > -dst_x) ? col_start : -dst_x;
-        if (src_x + col_end > (int16_t)g_fb_width) col_end = (int16_t)g_fb_width - src_x;
-        if (dst_x + col_end > (int16_t)g_fb_width) col_end = (int16_t)g_fb_width - dst_x;
-        if (col_end <= col_start) continue;
+    // Columns that are on the screen both at the source and at the destination
+    int col_start = 0, col_end = w;
+    if (src_x + col_start < 0) col_start = -src_x;
+    if (dst_x + col_start < 0) col_start = -dst_x;
+    if (src_x + col_end > g_fb_width) col_end = g_fb_width - src_x;
+    if (dst_x + col_end > g_fb_width) col_end = g_fb_width - dst_x;
+    if (col_end <= col_start) { coprocessor_set_error(ERR_OK); return; }
+
+    for (int row = 0; row < h; row++) {
+        int sy = src_y + row;
+        int dy = dst_y + row;
+        if (sy < 0 || sy >= g_fb_height) continue;
+        if (dy < 0 || dy >= g_fb_height) continue;
+
         uint8_t *src_row = g_fb_back + (uint32_t)sy * g_fb_stride + (uint32_t)(src_x + col_start) * bpp;
         uint8_t *dst_row = g_fb_back + (uint32_t)dy * g_fb_stride + (uint32_t)(dst_x + col_start) * bpp;
         memmove(dst_row, src_row, (uint32_t)(col_end - col_start) * bpp);
@@ -96,10 +97,10 @@ void handle_scroll_screen(const uint8_t *payload, uint16_t len) {
     int16_t H = (int16_t)g_fb_height;
 
     // Copy existing pixels to scrolled position via COPY_REGION
-    int16_t copy_sx = (dx > 0) ? 0 : -dx;
-    int16_t copy_sy = (dy > 0) ? 0 : -dy;
-    int16_t copy_w  = W - (int16_t)(dx < 0 ? -dx : dx);
-    int16_t copy_h  = H - (int16_t)(dy < 0 ? -dy : dy);
+    int copy_sx = (dx > 0) ? 0 : -dx;
+    int copy_sy = (dy > 0) ? 0 : -dy;
+    int copy_w  = W - (dx < 0 ? -dx : dx);
+    int copy_h  = H - (dy < 0 ? -dy : dy);
     int16_t copy_dx = (dx > 0) ? dx : 0;
     int16_t copy_dy = (dy > 0) ? dy : 0;
     if (copy_w > 0 && copy_h > 0) {
@@ -119,7 +120,7 @@ void handle_scroll_screen(const uint8_t *payload, uint16_t len) {
         for (int16_t y = 0; y < dy && y < H; y++)
             effect_fill_hspan(0, W - 1, y, fill_color);
     } else if (dy < 0) {
-        for (int16_t y = H + dy; y < H; y++)
+        for (int y = H + dy > 0 ? H + dy : 0; y < H; y++)
             effect_fill_hspan(0, W - 1, y, fill_color);
     }
     // Fill exposed vertical strip (left or right)
@@ -128,7 +129,7 @@ void handle_scroll_screen(const uint8_t *payload, uint16_t len) {
             effect_fill_hspan(0, dx - 1, y, fill_color);
     } else if (dx < 0) {
         for (int16_t y = 0; y < H; y++)
-            effect_fill_hspan(W + dx, W - 1, y, fill_color);
+            effect_fill_hspan((int16_t)(W + dx > 0 ? W + dx : 0), W - 1, y, fill_color);
     }
     coprocessor_set_error(ERR_OK);
 }
@@ -156,8 +157,8 @@ void handle_draw_tilemap(const uint8_t *payload, uint16_t len) {
     uint8_t  tile_h    = payload[9];
     uint16_t map_cols  = r16u(payload + 10);
     uint16_t map_rows  = r16u(payload + 12);
-    int16_t  scroll_x  = r16s(payload + 14);
-    int16_t  scroll_y  = r16s(payload + 16);
+    int32_t  scroll_x  = r16s(payload + 14);
+    int32_t  scroll_y  = r16s(payload + 16);
 
     if (tile_w == 0 || tile_h == 0 || map_cols == 0 || map_rows == 0) {
         coprocessor_set_error(ERR_INVALID_PARAM); return;
@@ -167,30 +168,34 @@ void handle_draw_tilemap(const uint8_t *payload, uint16_t len) {
     uint32_t tile_bytes = (uint32_t)tile_w * tile_h * bpp;
 
     // Validate map grid bounds
-    if (map_off + (uint32_t)map_cols * map_rows > g_vram_size) {
+    const uint32_t map_cells = (uint32_t)map_cols * map_rows;
+    if (map_off > g_vram_size || map_cells > g_vram_size - map_off) {
         coprocessor_set_error(ERR_INVALID_PARAM); return;
     }
 
     // Handle negative scroll via modulo normalization
-    while (scroll_x < 0) scroll_x += (int16_t)((uint16_t)map_cols * tile_w);
-    while (scroll_y < 0) scroll_y += (int16_t)((uint16_t)map_rows * tile_h);
+    const int32_t map_w = (int32_t)map_cols * tile_w, map_h = (int32_t)map_rows * tile_h;
+    scroll_x %= map_w;
+    scroll_y %= map_h;
+    if (scroll_x < 0) scroll_x += map_w;
+    if (scroll_y < 0) scroll_y += map_h;
 
     int16_t sub_x     = scroll_x % tile_w;  // pixel offset within first visible tile column
     int16_t sub_y     = scroll_y % tile_h;  // pixel offset within first visible tile row
-    int16_t start_col = (scroll_x / tile_w) % map_cols;
-    int16_t start_row = (scroll_y / tile_h) % map_rows;
+    int32_t start_col = scroll_x / tile_w;
+    int32_t start_row = scroll_y / tile_h;
 
     // Iterate visible tile grid on screen
     int16_t screen_y = -sub_y;
     for (int16_t tr = 0; screen_y < (int16_t)g_fb_height; tr++) {
-        int16_t map_row = (start_row + tr) % (int16_t)map_rows;
+        int32_t map_row = (start_row + tr) % map_rows;
         int16_t screen_x = -sub_x;
         for (int16_t tc = 0; screen_x < (int16_t)g_fb_width; tc++) {
-            int16_t map_col = (start_col + tc) % (int16_t)map_cols;
+            int32_t map_col = (start_col + tc) % map_cols;
             uint8_t tile_idx = g_vram[map_off + (uint32_t)map_row * map_cols + (uint32_t)map_col];
             // Bounds-check tile data
             uint32_t t_data_off = tile_off + (uint32_t)tile_idx * tile_bytes;
-            if (t_data_off + tile_bytes > g_vram_size) {
+            if (t_data_off < tile_off || t_data_off > g_vram_size || tile_bytes > g_vram_size - t_data_off) {
                 screen_x += tile_w; continue; // skip out-of-bounds tile
             }
             const uint8_t *tile_data = g_vram + t_data_off;

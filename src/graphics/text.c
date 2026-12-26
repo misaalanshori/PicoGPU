@@ -1,6 +1,7 @@
 #include "text.h"
 #include "../fonts/font_default_8x8.h"
 #include "effects.h"
+#include "framebuffer.h"
 #include "../state/coprocessor_state.h"
 #include "error_codes.h"
 
@@ -27,8 +28,8 @@ void handle_render_text(const uint8_t *payload, uint16_t len)
     }
 
     // Parse header
-    uint16_t x       = (uint16_t)(payload[0] | ((uint16_t)payload[1] << 8u));
-    uint16_t y       = (uint16_t)(payload[2] | ((uint16_t)payload[3] << 8u));
+    int      x       = (int16_t)(payload[0] | ((uint16_t)payload[1] << 8u));
+    int      y       = (int16_t)(payload[2] | ((uint16_t)payload[3] << 8u));
     uint8_t  font_id = payload[4];
     uint16_t color   = (uint16_t)(payload[5] | ((uint16_t)payload[6] << 8u));
     uint8_t  scale   = payload[7];
@@ -48,7 +49,7 @@ void handle_render_text(const uint8_t *payload, uint16_t len)
     const uint8_t *str     = payload + HEADER_SIZE;
     uint16_t       str_max = (uint16_t)(len - HEADER_SIZE);
 
-    uint16_t cursor_x = x;
+    int cursor_x = x;
 
     for (uint16_t si = 0; si < str_max; si++) {
         uint8_t c = str[si];
@@ -59,7 +60,7 @@ void handle_render_text(const uint8_t *payload, uint16_t len)
 
         // Map out-of-range characters to space
         if (c < FONT_8X8_FIRST_CHAR || c > FONT_8X8_LAST_CHAR) {
-            cursor_x = (uint16_t)(cursor_x + FONT_8X8_CHAR_WIDTH * scale);
+            cursor_x += FONT_8X8_CHAR_WIDTH * scale;
             continue;
         }
 
@@ -71,13 +72,12 @@ void handle_render_text(const uint8_t *payload, uint16_t len)
 
             for (uint8_t col = 0u; col < FONT_8X8_CHAR_WIDTH; col++) {
                 if ((bits >> col) & 1u) {
-                    // With scale: draw a scale×scale block
-                    for (uint8_t sy = 0u; sy < scale; sy++) {
-                        for (uint8_t sx = 0u; sx < scale; sx++) {
-                            effect_write_pixel(
-                                (uint16_t)(cursor_x + col * scale + sx),
-                                (uint16_t)(y        + row * scale + sy),
-                                color);
+                    // With scale: draw a scale×scale block, the part on the screen
+                    const int x0 = cursor_x + col * scale, x1 = x0 + scale;
+                    const int y0 = y + row * scale,        y1 = y0 + scale;
+                    for (int py = y0 < 0 ? 0 : y0; py < y1 && py < g_fb_height; py++) {
+                        for (int px = x0 < 0 ? 0 : x0; px < x1 && px < g_fb_width; px++) {
+                            effect_write_pixel((int16_t)px, (int16_t)py, color);
                         }
                     }
                 }
@@ -85,7 +85,7 @@ void handle_render_text(const uint8_t *payload, uint16_t len)
         }
 
         // Advance cursor by one character width (scaled)
-        cursor_x = (uint16_t)(cursor_x + FONT_8X8_CHAR_WIDTH * scale);
+        cursor_x += FONT_8X8_CHAR_WIDTH * scale;
     }
 
     g_state.last_error = ERR_OK;

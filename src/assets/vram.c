@@ -64,7 +64,7 @@ void handle_upload_vram(const uint8_t *payload, uint32_t len)
     }
 
     // Bounds check: decoded region must fit in VRAM
-    if ((offset + count) > g_vram_size) {
+    if (offset > g_vram_size || count > g_vram_size - offset) {
         coprocessor_set_error(ERR_VRAM_FULL);
         return;
     }
@@ -163,29 +163,26 @@ void handle_capture_region(const uint8_t *payload, uint32_t len)
     uint32_t row_bytes  = (uint32_t)w * bpp;
     uint32_t total_size = row_bytes * h;
 
-    if (voff + total_size > g_vram_size) { coprocessor_set_error(ERR_VRAM_FULL); return; }
+    if (voff > g_vram_size || (uint64_t)row_bytes * h > g_vram_size - voff) { coprocessor_set_error(ERR_VRAM_FULL); return; }
 
     for (uint16_t row = 0; row < h; row++) {
-        int16_t fy = src_y + (int16_t)row;
+        int fy = src_y + row;
         if (fy < 0 || fy >= (int16_t)g_fb_height) {
             // Fill with zeros for out-of-bounds rows
             memset(g_vram + voff + (uint32_t)row * row_bytes, 0, row_bytes);
             continue;
         }
         // Clamp columns
-        uint16_t col_start = 0;
-        int16_t  fx_start  = src_x;
-        if (fx_start < 0) { col_start = (uint16_t)(-fx_start); }
-        uint16_t copy_cols = w;
-        if (fx_start + (int16_t)copy_cols > (int16_t)g_fb_width) {
-            copy_cols = (uint16_t)(g_fb_width - (uint16_t)(fx_start > 0 ? fx_start : 0));
-        }
+        int col_start = src_x < 0 ? -src_x : 0;              // first column on the screen
+        int copy_cols = g_fb_width - src_x;                  // first one right of it
+        if (copy_cols > w)     copy_cols = w;
+        if (col_start > w)     col_start = w;
 
         uint8_t *dst_row = g_vram + voff + (uint32_t)row * row_bytes;
         // Leading zeros if src_x < 0
         if (col_start > 0) memset(dst_row, 0, (uint32_t)col_start * bpp);
         // Copy valid pixels
-        uint32_t src_col = (fx_start < 0) ? 0u : (uint32_t)fx_start;
+        uint32_t src_col = src_x < 0 ? 0u : (uint32_t)src_x;
         uint8_t *src_ptr = g_fb_back + (uint32_t)(uint16_t)fy * g_fb_stride + src_col * bpp;
         uint32_t valid   = (col_start < copy_cols) ? (uint32_t)(copy_cols - col_start) : 0u;
         if (valid > 0) memcpy(dst_row + (uint32_t)col_start * bpp, src_ptr, valid * bpp);

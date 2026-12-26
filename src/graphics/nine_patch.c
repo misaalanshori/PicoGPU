@@ -48,8 +48,8 @@ void handle_draw_9patch(const uint8_t *payload, uint16_t len) {
     }
 
     uint32_t bpp = (g_fb_bpp == 16) ? 2u : 1u;
-    uint32_t sprite_bytes = (uint32_t)sp_w * sp_h * bpp;
-    if (voff + sprite_bytes > g_vram_size) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
+    uint64_t sprite_bytes = (uint64_t)sp_w * sp_h * bpp;
+    if (voff > g_vram_size || sprite_bytes > g_vram_size - voff) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
 
     const uint8_t *spr = g_vram + voff;
 
@@ -67,15 +67,19 @@ void handle_draw_9patch(const uint8_t *payload, uint16_t len) {
     // do_tile: if non-zero, tile the source to fill the destination.
     #define BLIT_REGION(src_col0, src_row0, src_rw, src_rh, dcol0, drow0, drw, drh, do_tile) \
         do { \
-            for (uint16_t dy_ = 0; dy_ < (drh); dy_++) { \
-                for (uint16_t dx_ = 0; dx_ < (drw); dx_++) { \
+            /* only the part on the screen */ \
+            const int x0_ = (dcol0), y0_ = (drow0); \
+            const int x1_ = x0_ + (drw) < g_fb_width ? (drw) : g_fb_width - x0_; \
+            const int y1_ = y0_ + (drh) < g_fb_height ? (drh) : g_fb_height - y0_; \
+            for (int dy_ = y0_ < 0 ? -y0_ : 0; dy_ < y1_; dy_++) { \
+                for (int dx_ = x0_ < 0 ? -x0_ : 0; dx_ < x1_; dx_++) { \
                     uint16_t sx_ = (do_tile) ? (dx_ % (src_rw)) : dx_; \
                     uint16_t sy_ = (do_tile) ? (dy_ % (src_rh)) : dy_; \
                     uint32_t si_ = ((uint32_t)(src_row0 + sy_) * sp_w + (src_col0 + sx_)) * bpp; \
                     uint16_t pix_; \
                     if (bpp == 2) { pix_ = (uint16_t)spr[si_]|((uint16_t)spr[si_+1]<<8); } \
                     else          { pix_ = spr[si_]; } \
-                    effect_write_pixel((int16_t)((dcol0)+dx_), (int16_t)((drow0)+dy_), pix_); \
+                    effect_write_pixel((int16_t)(x0_ + dx_), (int16_t)(y0_ + dy_), pix_); \
                 } \
             } \
         } while(0)
