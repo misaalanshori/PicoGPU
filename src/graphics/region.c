@@ -16,6 +16,53 @@ static inline int16_t  r16s(const uint8_t *p) { return (int16_t)((uint16_t)p[0]|
 static inline uint16_t r16u(const uint8_t *p) { return (uint16_t)p[0]|((uint16_t)p[1]<<8); }
 static inline uint32_t r32u(const uint8_t *p) { return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24); }
 
+// Part of a row that may continue at the other end of the screen, to or from line
+static void move_row(uint8_t *line, int x, int y, int w, bool store) {
+    const uint32_t bpp = g_fb_bpp / 8u;
+    const uint32_t first = (uint32_t)(w < g_fb_width - x ? w : g_fb_width - x) * bpp, rest = (uint32_t)w * bpp - first;
+    uint8_t *row = g_fb_back + (uint32_t)y * g_fb_stride, *at = row + (uint32_t)x * bpp;
+    if (store) { memcpy(at, line, first); memcpy(row, line + first, rest); }
+    else       { memcpy(line, at, first); memcpy(line + first, row, rest); }
+}
+
+// Copy a region on a screen whose opposite edges are joined. Source and
+// destination may overlap in any way.
+static void copy_wrapped(int sx, int sy, int w, int h, int dx, int dy) {
+    const int W = g_fb_width, H = g_fb_height;
+    uint8_t *const line = (uint8_t *)g_draw_scratch, *const kept = line + g_fb_stride;
+    if (2 * g_fb_stride > sizeof(g_draw_scratch)) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
+    if (w > W) w = W;
+    if (h > H) h = H;
+    sx = (sx % W + W) % W;  dx = (dx % W + W) % W;
+    sy = (sy % H + H) % H;  dy = (dy % H + H) % H;
+    const int down = (dy - sy + H) % H;
+    #define COPY_ROW(i) do { move_row(line, sx, (sy + (i)) % H, w, false); move_row(line, dx, (dy + (i)) % H, w, true); } while (0)
+
+    // Copying row i overwrites the source of row i + down, if that belongs to the
+    // region: that row has to go first. So begin with the rows that overwrite no
+    // source, and from each go back by `down`.
+    int left = h;
+    for (int i = 0; i < h; i++) {
+        if (down && (i + down) % H < h) continue;
+        for (int k = i; k < h; k = (k + H - down) % H) {
+            COPY_ROW(k);
+            left--;
+            if (!down) break;
+        }
+    }
+    // What remains are closed circles, one through each of the first rows. Keep the
+    // row whose source is overwritten first and store it last.
+    for (int i = 0; left > 0; i++) {
+        const int next = (i + down) % H;
+        move_row(kept, sx, (sy + next) % H, w, false);
+        for (int k = i; k != next; k = (k + H - down) % H) { COPY_ROW(k); left--; }
+        move_row(kept, dx, (dy + next) % H, w, true);
+        left--;
+    }
+    #undef COPY_ROW
+    coprocessor_set_error(ERR_OK);
+}
+
 // ---------------------------------------------------------------------------
 // COPY_REGION (0x32)
 // Payload: src_x(2), src_y(2), w(2), h(2), dst_x(2), dst_y(2), flags(1) = 13 bytes
@@ -30,8 +77,9 @@ void handle_copy_region(const uint8_t *payload, uint16_t len) {
     int16_t h     = r16s(payload + 6);
     int16_t dst_x = r16s(payload + 8);
     int16_t dst_y = r16s(payload + 10);
-    // uint8_t flags = payload[12]; // reserved — bit0=wrap, not yet implemented
+    const bool wrap = payload[12] & 1u;
     if (w <= 0 || h <= 0) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
+    if (wrap) { copy_wrapped(src_x, src_y, w, h, dst_x, dst_y); return; }
     uint32_t bpp = (g_fb_bpp == 16) ? 2u : 1u;
     // Columns that are on the screen both at the source and at the destination
     int col_start = 0, col_end = w;
@@ -88,43 +136,6 @@ void handle_replace_color(const uint8_t *payload, uint16_t len) {
 // Payload: dx(2B LE signed), dy(2B LE signed), wrap(1B), fill_color(2B LE) = 7 bytes
 // ---------------------------------------------------------------------------
 
-// Rotate the whole framebuffer in place. Every pixel comes back in on the other
-// side.
-static void scroll_wrap(int dx, int dy) {
-    uint8_t *const line = (uint8_t *)g_draw_scratch;
-    const int H = g_fb_height;
-    const uint32_t bytes = g_fb_stride;
-    if (bytes > sizeof(g_draw_scratch)) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
-    dx = (dx % g_fb_width + g_fb_width) % g_fb_width;
-    dy = (dy % H + H) % H;
-
-    if (dx) {
-        const uint32_t moved = (uint32_t)dx * bytes / g_fb_width;
-        for (int y = 0; y < H; y++) {
-            uint8_t *row = g_fb_back + (uint32_t)y * bytes;
-            memcpy(line, row + bytes - moved, moved);
-            memmove(row + moved, row, bytes - moved);
-            memcpy(row, line, moved);
-        }
-    }
-    // Row y goes to y + dy. Following a row to its new place, the row there to
-    // the next one and so on leads back to the start; repeat until all moved.
-    int left = dy ? H : 0;
-    for (int start = 0; left > 0; start++) {
-        memcpy(line, g_fb_back + (uint32_t)start * bytes, bytes);
-        int y = start;
-        for (;;) {
-            const int from = (y - dy + H) % H;
-            left--;
-            if (from == start) break;
-            memcpy(g_fb_back + (uint32_t)y * bytes, g_fb_back + (uint32_t)from * bytes, bytes);
-            y = from;
-        }
-        memcpy(g_fb_back + (uint32_t)y * bytes, line, bytes);
-    }
-    coprocessor_set_error(ERR_OK);
-}
-
 void handle_scroll_screen(const uint8_t *payload, uint16_t len) {
     if (!g_fb_back) { coprocessor_set_error(ERR_NOT_ACTIVE); return; }
     if (len < 7)    { coprocessor_set_error(ERR_INVALID_PARAM); return; }
@@ -132,7 +143,7 @@ void handle_scroll_screen(const uint8_t *payload, uint16_t len) {
     int16_t  dy         = r16s(payload + 2);
     uint8_t  wrap       = payload[4];
     uint16_t fill_color = r16u(payload + 5);
-    if (wrap) { scroll_wrap(dx, dy); return; }
+    if (wrap) { copy_wrapped(0, 0, g_fb_width, g_fb_height, dx, dy); return; }
 
     int16_t W = (int16_t)g_fb_width;
     int16_t H = (int16_t)g_fb_height;

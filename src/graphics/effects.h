@@ -38,5 +38,5 @@ extern uint8_t   g_fb_bpp;
 extern uint32_t  g_fb_size;
 
 // Working memory for the one drawing command that runs at a time: flood fill,
-// filled shapes, gradients, wrap-around scrolling. Holds nothing between commands.
+// shapes, gradients, wrap-around copies. Holds nothing between commands.
 extern uint32_t g_draw_scratch[2048];
