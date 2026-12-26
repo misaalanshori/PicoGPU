@@ -143,7 +143,8 @@ def tests(a):
     # both cores busy and in each other's way
     yield "replay is exact: script latency", ["both", "vm", "--scenes", 3]
     yield "replay is exact: script stress", ["both", "vm", "--scenes", 10, "--seed", 2, "--ms", 3000]
-    yield "drawing", ["drawing"]
+    for bpp in (8, 16):
+        yield f"drawing, {bpp} bpp", ["drawing", bpp]
     yield "hdmi eye", ["eye"]
     yield "viewer session", ["session"]
     # The demo's boot link test must judge the wiring correctly; the simulator
@@ -157,7 +158,7 @@ def tests(a):
 def execute(args):
     """Run one case. "both": with and without replay, which must print the same."""
     if args[0] == "drawing":
-        return run([OUT / "gfx.exe"])
+        return run([OUT / "gfx.exe", args[1]])
     if args[0] != "both":
         return run([EXE, *args], SIM)
     (code, a), (slow, b) = (run([EXE, *args[1:], *x], SIM) for x in ([], ["--no-replay"]))

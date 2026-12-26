@@ -548,10 +548,15 @@ static void t_dither(void) {
     g_state.dither_mode = DITHER_NONE;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    const int only = argc > 1 ? atoi(argv[1]) : 0;  // 8 or 16 bpp; both without an argument
     use(8);
-    what = "memory"; t_memory();
-    for (int bpp = 8; bpp <= 16; bpp += 8) { use(bpp); t_shapes(); t_borders(); t_curves(); t_gradients(); t_regions(); t_sprites(); t_tiles(); t_images(); t_dither(); }
+    if (only != 16) { what = "memory"; t_memory(); }
+    for (int bpp = 8; bpp <= 16; bpp += 8) {
+        if (only && only != bpp) continue;
+        use(bpp);
+        t_shapes(); t_borders(); t_curves(); t_gradients(); t_regions(); t_sprites(); t_tiles(); t_images(); t_dither();
+    }
     printf(failures ? "%d failures\n" : "PASS\n", failures);
     return failures != 0;
 }
