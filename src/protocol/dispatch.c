@@ -25,6 +25,7 @@
 #include "../state/gpu_lock.h"
 #include "../vm/vm_core.h"
 #include "../hal/rp2350/display_rp2350.h"
+#include "../hal/rp2350/hdmi_audio.h"
 #include "error_codes.h"
 #include "opcodes.h"
 #include "feature_flags.h"
@@ -120,6 +121,7 @@ static uint32_t build_capabilities(void) {
     caps |= (1u << 19);  // GPU_CAP_VM_COOPERATIVE
 #endif
     caps |= (1u << 20);  // GPU_CAP_SURFACES
+    caps |= (1u << 21);  // GPU_CAP_AUDIO
     return caps;
 }
 
@@ -160,6 +162,16 @@ static void handle_get_sram_free(void) {
     uint8_t buf[4];
     put_u32le(buf, arena_free_bytes());
     dispatch_set_response(buf, 4);
+}
+
+static void handle_get_audio_state(void) {
+    uint32_t queued, capacity, underruns;
+    hdmi_audio_state(&queued, &capacity, &underruns);
+    uint8_t buf[8];
+    put_u16le(buf + 0, (uint16_t)queued);
+    put_u16le(buf + 2, (uint16_t)capacity);
+    put_u32le(buf + 4, underruns);
+    dispatch_set_response(buf, 8);
 }
 
 static void handle_get_link_errors(void) {
@@ -512,6 +524,7 @@ void dispatch_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
         case OP_GET_EVENTS:         handle_get_events();                        return;
         case OP_GET_FONT_METADATA:  handle_get_font_metadata(payload, len);     return;
         case OP_GET_LINK_ERRORS:    handle_get_link_errors();                   return;
+        case OP_GET_AUDIO_STATE:    handle_get_audio_state();                   return;
         default: break;
     }
 
@@ -565,6 +578,9 @@ void dispatch_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
         case OP_SET_PIXEL_FORMAT:   handle_set_pixel_format(payload, len);       return;
         case OP_BEGIN_FRAME:        handle_begin_frame();                        return;
         case OP_END_FRAME:          handle_end_frame();                          return;
+        // Sound is neither drawn nor recorded
+        case OP_AUDIO_CONFIG:       handle_audio_config(payload, len);           return;
+        case OP_AUDIO_WRITE:        handle_audio_write(payload, len);            return;
         default: break;
     }
 

@@ -365,7 +365,7 @@ impl Sdk {
 }
 
 /// What GET_CAPABILITIES must answer.
-const CAPS: u32 = 0x1df867;
+const CAPS: u32 = 0x3df867;
 
 struct Rng(u64);
 impl Rng {
@@ -398,6 +398,127 @@ fn picture_matches(h: &mut Host, w: u32, hgt: u32, bpp: u32, mono: bool) -> Resu
 }
 
 const PROFILES: [(u8, u32, u32, u32); 6] = [(0x01, 320, 240, 8), (0x02, 640, 480, 8), (0x03, 320, 180, 8), (0x04, 640, 360, 8), (0x11, 320, 240, 16), (0x12, 320, 180, 16)];
+
+/// Sound over HDMI: what the sink decodes from the packets must be what the host
+/// sent, without a gap, at the right rate, while the GPU draws. Without new
+/// samples there is silence, and the picture stays.
+fn cmd_audio(o: Opts) {
+    const CASES: [(u8, u16, u8); 7] = [(0x02, 48000, 1), (0x02, 44100, 2), (0x01, 32000, 2), (0x11, 48000, 2), (0x04, 48000, 1), (0x12, 44100, 2), (0x03, 32000, 1)];
+    let mut failed = false;
+    for &i in &o.list {
+        let (id, rate, ch) = CASES[i];
+        let mut h = boot(&o);
+        let d = Demo::load(&o.dll);
+        let api = h.api();
+        d.sym::<extern "C" fn(*const host::HostApi)>("demo_bind")(&api);
+        d.sym::<extern "C" fn()>("sdk_hal_init")();
+        let k = Sdk::new(&d);
+        let mut errs: Vec<String> = vec![];
+        (k.config)(id, 0);
+        h.sim.soc.hstx.mon.hdmi = true;
+        k.cmd(0xB0, &[rate as u8, (rate >> 8) as u8, ch]);
+        if k.q::<1>(0xE0) != Some([0]) { errs.push("AUDIO_CONFIG failed".into()) }
+        h.delay_us(80_000);
+        if !h.sim.soc.hstx.mon.locked { errs.push("no lock 80 ms after AUDIO_CONFIG".into()) }
+        h.sim.soc.hstx.mon.packets.errors.clear();
+        h.sim.soc.hstx.mon.packets.audio.clear();
+        let (t0, bad0) = (h.sim.now_fs, h.sim.soc.hstx.mon.bad);
+
+        let state = |k: &Sdk| k.q::<8>(0xEC).map(|r| (u16::from_le_bytes([r[0], r[1]]) as usize, u16::from_le_bytes([r[2], r[3]]) as usize, u32::from_le_bytes([r[4], r[5], r[6], r[7]]))).unwrap_or((0, 0, 99));
+        let capacity = state(&k).1;
+        let mut sent: Vec<[i16; 2]> = vec![];
+        let mut r = Rng(o.seed | 1);
+        let end = h.t + (o.ms.min(400.0) * FS_PER_MS as f64) as u64;
+        while h.t < end {
+            let (queued, _, _) = state(&k);
+            let mut p = vec![];
+            for _ in 0..(capacity - queued).min(480) {
+                // never both 0, so that silence is recognised
+                let l = (r.n(65535) as i16).wrapping_add(1) | 1;
+                let s = [l, if ch == 2 { r.n(65536) as i16 } else { l }];
+                sent.push(s);
+                for c in 0..ch as usize { p.extend(s[c].to_le_bytes()) }
+            }
+            if !p.is_empty() { k.cmd(0xB1, &p) }
+            // drawing in between, up to several ms of it
+            for _ in 0..r.n(4) { let c = r.n(65536) as u16; k.cmd(0x31, &c.to_le_bytes()) }
+            h.delay_us(r.n(3000));
+        }
+        let (queued, _, underruns) = state(&k);
+        let m = &h.sim.soc.hstx.mon;
+        let secs = (h.sim.now_fs - t0) as f64 / 1e15;
+        let heard = m.packets.audio.len() as f64 / secs;
+        if (heard - rate as f64).abs() > rate as f64 * 0.01 { errs.push(format!("{:.0} samples per second", heard)) }
+        let got: Vec<[i16; 2]> = m.packets.audio.iter().skip_while(|s| **s == [0, 0]).copied().collect();
+        if got.len() + 1000 < (secs * rate as f64) as usize { errs.push(format!("only {} samples heard", got.len())) }
+        if let Some(i) = got.iter().zip(&sent).position(|(a, b)| a != b) { errs.push(format!("sample {} of {} is {:?} instead of {:?}", i, got.len(), got[i], sent[i])) }
+        if underruns != 0 { errs.push(format!("{} underruns", underruns)) }
+        match m.packets.acr {
+            Some((n, cts)) => { let f = 1e15 / m.pix_fs as f64 * n as f64 / (128 * cts) as f64; if (f - rate as f64).abs() > rate as f64 * 1e-3 { errs.push(format!("audio clock of {:.1} Hz (N {}, CTS {})", f, n, cts)) } }
+            None => errs.push("no audio clock".into()),
+        }
+        let frames = secs * 60.0;
+        let te = h.sim.soc.te_log.iter().filter(|(t, up)| *up && *t > t0).count();
+        if (te as f64 - frames).abs() > 2.0 { errs.push(format!("{} TE pulses in {:.0} frames", te, frames)) }
+        for t in [0x82u8, 0x84] { let n = m.packets.count.get(&t).copied().unwrap_or(0); if (n as f64) < frames - 2.0 { errs.push(format!("InfoFrame {:02x} came {} times in {:.0} frames", t, n, frames)) } }
+        let (played, silent) = (got.len(), capacity as f64 / rate as f64);
+
+        // The host stops: the rest is played, then silence
+        h.delay_us((silent * 1e6) as u64 + 60_000);
+        let after = state(&k);
+        if after.0 >= 4 || after.2 != 1 { errs.push(format!("after the last sample: {} queued, {} underruns", after.0, after.2)) }
+        let m = &h.sim.soc.hstx.mon;
+        if m.packets.audio.iter().rev().take(200).any(|s| *s != [0, 0]) { errs.push("no silence after the last sample".into()) }
+        if !m.locked || m.bad != bad0 { errs.push(format!("{} bad frames, locked: {}", m.bad - bad0, m.locked)) }
+        errs.extend(m.packets.errors.iter().cloned());
+        let slack = h.sim.soc.hstx.min_slack;
+
+        // Core 1 does not react for three frames: that may be heard, but not seen
+        let (bad1, good1) = (h.sim.soc.hstx.mon.bad, h.sim.soc.hstx.mon.ok);
+        let te1 = h.sim.soc.te_log.len();
+        h.sim.cpu[1].primask = true;
+        h.delay_us(50_000);
+        h.sim.cpu[1].primask = false;
+        h.delay_us(70_000);
+        let te = (h.sim.soc.te_log.len() - te1) / 2;
+        if te > 5 { errs.push(format!("Core 1 still reacted: {} TE pulses in 7 frames", te)) }
+        let m = &h.sim.soc.hstx.mon;
+        if m.bad != bad1 || m.ok < good1 + 6 { errs.push(format!("{} bad and {} good frames while Core 1 did not react", m.bad - bad1, m.ok - good1)) }
+
+        // The host is restarted: RESET while the sound is on, then the same again
+        (k.reset_pin)();
+        (k.wait)(100);
+        (k.config)(id, 0);
+        h.sim.soc.hstx.mon.hdmi = false;
+        h.delay_us(80_000);
+        let te0 = h.sim.soc.te_log.len();
+        h.delay_us(40_000);
+        if h.sim.soc.te_log.len() < te0 + 4 { errs.push("no TE pulses after RESET: Core 1 is stuck".into()) }
+        h.sim.soc.hstx.mon.hdmi = true;
+        k.cmd(0xB0, &[rate as u8, (rate >> 8) as u8, ch]);
+        k.q::<1>(0xE0);
+        h.delay_us(80_000);
+        if !h.sim.soc.hstx.mon.locked { errs.push(format!("no lock after RESET and AUDIO_CONFIG: {}", h.sim.soc.hstx.mon.events.last().map_or("", |e| &e.what))) }
+
+        // Without sound it is DVI again
+        k.cmd(0xB0, &[0, 0, 1]);
+        k.q::<1>(0xE0);
+        h.sim.soc.hstx.mon.hdmi = false;
+        h.delay_us(80_000);
+        if !h.sim.soc.hstx.mon.locked { errs.push("no DVI lock after switching the sound off".into()) }
+        let c0 = counters(&h);
+        let te0 = h.sim.soc.te_log.len();
+        h.delay_us(40_000);
+        if h.sim.soc.te_log.len() < te0 + 4 { errs.push("no TE pulses after switching the sound off: Core 1 is stuck".into()) }
+        errs.extend(h.hang.iter().map(|x| format!("HANG {}", x)));
+        errs.extend(h.sim.fault().iter().map(|f| format!("FAULT: {}", f)));
+        errs.extend(h.sim.soc.warnings.iter().take(3).map(|w| format!("warn: {}", w)));
+        println!("{} sound: profile {:#04x}, {} Hz, {} channels: {} samples heard, {} left, buffer {}, FIFO slack {:.0} ns, {}", if errs.is_empty() { "PASS" } else { "FAIL" }, id, rate, ch, played, queued, capacity, slack as f64 / 1e6, video_line(&h, c0));
+        for e in &errs { println!("    {}", e) }
+        failed |= !errs.is_empty();
+    }
+    if failed { std::process::exit(1) }
+}
 
 /// Random profile switches, heavy drawing, uploads, queries with known
 /// answers, RESET pulses and wire noise. Every check must hold throughout.
@@ -521,7 +642,7 @@ fn cmd_faults(o: Opts) {
     if which < 2 || which == 6 {
         d.sym::<extern "C" fn()>("demo_setup")();
         for _ in 0..20 { d.sym::<extern "C" fn()>("demo_loop")() }
-        for want in ["Firmware version: 1.", "Capabilities: 0x000DF867", "Active profile: 0x01"] {
+        for want in ["Firmware version: 1.", &format!("Capabilities: 0x{:08X}", CAPS), "Active profile: 0x01"] {
             if !h.log.iter().any(|l| l.1.contains(want)) { errs.push(format!("log lacks '{}'", want)) }
         }
         info = format!("up after {:.0} ms", h.log.iter().find(|l| l.1.contains("ready")).map_or(0.0, |l| l.0 as f64 / FS_PER_MS as f64));
@@ -798,6 +919,7 @@ fn main() {
         "demo" => cmd_demo(o),
         "profiles" => cmd_profiles(o),
         "stress" => cmd_stress(o),
+        "audio" => cmd_audio(o),
         "faults" => cmd_faults(o),
         "link" => cmd_link(o),
         "eye" => cmd_eye(o),
@@ -807,6 +929,6 @@ fn main() {
         "isa" => cmd_isa(o),
         "session" => cmd_session(o),
         "shapes" => vmtest::cmd_shapes(o),
-        _ => println!("usage: picogpu-sim boot|run|replay|demo|profiles|stress|faults|link|eye|linktest|vm [options]"),
+        _ => println!("usage: picogpu-sim boot|run|replay|demo|profiles|stress|audio|faults|link|eye|linktest|vm [options]"),
     }
 }

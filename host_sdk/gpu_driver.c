@@ -599,6 +599,33 @@ void gpu_draw_glyphs(uint16_t color, uint8_t opacity, uint8_t format, const gpu_
 }
 
 // =============================================================================
+// Sound
+// =============================================================================
+void gpu_audio_config(uint16_t rate, uint8_t channels) {
+    uint8_t p[3] = { (uint8_t)rate, (uint8_t)(rate >> 8), channels };
+    gpu_send_command(GPU_OP_AUDIO_CONFIG, p, 3);
+}
+
+void gpu_audio_write(const int16_t *samples, uint32_t count) {
+    enum { PER_PACKET = 480 };  // fits a batch
+    while (count > 0) {
+        const uint32_t n = count < PER_PACKET ? count : PER_PACKET;
+        send_packet(GPU_OP_AUDIO_WRITE, NULL, 0, (const uint8_t *)samples, n * 2u);
+        samples += n;
+        count   -= n;
+    }
+}
+
+bool gpu_audio_get_state(uint16_t *queued, uint16_t *capacity, uint32_t *underruns) {
+    uint8_t r[8];
+    if (!gpu_query(GPU_OP_GET_AUDIO_STATE, NULL, 0, r, 8)) return false;
+    if (queued)    *queued    = (uint16_t)(r[0] | r[1] << 8);
+    if (capacity)  *capacity  = (uint16_t)(r[2] | r[3] << 8);
+    if (underruns) *underruns = (uint32_t)r[4] | ((uint32_t)r[5]<<8) | ((uint32_t)r[6]<<16) | ((uint32_t)r[7]<<24);
+    return true;
+}
+
+// =============================================================================
 // Text
 // =============================================================================
 void gpu_render_text(int16_t x, int16_t y, uint8_t font_id, uint16_t color,

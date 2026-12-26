@@ -58,6 +58,9 @@
 #define GPU_OP_SET_CHROMA_KEY       0xA0u
 #define GPU_OP_ENABLE_TRANSPARENCY  0xA1u
 
+#define GPU_OP_AUDIO_CONFIG         0xB0u
+#define GPU_OP_AUDIO_WRITE          0xB1u
+
 #define GPU_OP_GET_STATUS           0xE0u
 #define GPU_OP_GET_PROFILE          0xE1u
 #define GPU_OP_GET_VRAM_FREE        0xE2u
@@ -70,6 +73,7 @@
 #define GPU_OP_GET_EVENTS           0xE9u
 #define GPU_OP_GET_FONT_METADATA    0xEAu
 #define GPU_OP_GET_LINK_ERRORS      0xEBu
+#define GPU_OP_GET_AUDIO_STATE      0xECu
 
 // =============================================================================
 // DRAW_PRIMITIVE sub-opcodes (spec §6.1)
@@ -184,6 +188,7 @@
 #define GPU_CAP_VM_PARALLEL_CORE1   (1u << 18)
 #define GPU_CAP_VM_COOPERATIVE      (1u << 19)
 #define GPU_CAP_SURFACES            (1u << 20)  // render targets, blended images
+#define GPU_CAP_AUDIO               (1u << 21)  // sound over HDMI
 
 // =============================================================================
 // Transform flags for DRAW_VRAM_SPRITE (spec §7.2)

@@ -64,7 +64,11 @@
 #define OP_SET_CHROMA_KEY       0xA0
 #define OP_ENABLE_TRANSPARENCY  0xA1
 
-// --- Query Opcodes 0xE0-0xEB ---
+// --- Sound 0xB0-0xB1 ---
+#define OP_AUDIO_CONFIG         0xB0
+#define OP_AUDIO_WRITE          0xB1
+
+// --- Query Opcodes 0xE0-0xEC ---
 #define OP_GET_STATUS           0xE0
 #define OP_GET_PROFILE          0xE1
 #define OP_GET_VRAM_FREE        0xE2
@@ -77,6 +81,7 @@
 #define OP_GET_EVENTS           0xE9
 #define OP_GET_FONT_METADATA    0xEA
 #define OP_GET_LINK_ERRORS      0xEB
+#define OP_GET_AUDIO_STATE      0xEC
 
 // =============================================================================
 // DRAW_PRIMITIVE Sub-Opcodes (spec §6.1)

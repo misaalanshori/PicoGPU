@@ -3,6 +3,7 @@
 
 #include "display_rp2350.h"
 #include "dvi_scanout.h"
+#include "hdmi_audio.h"
 #include "memory/profiles.h"
 #include "graphics/framebuffer.h"
 #include "graphics/target.h"
@@ -57,10 +58,15 @@ void display_rp2350_init(void) {
 
 void display_rp2350_core1_entry(bool (*background)(void)) {
     dvi_scanout_install_irq(on_vblank);
+    hdmi_audio_install_irq();
     multicore_fifo_push_blocking(1u);
     while (true) {
         if (!background()) __wfe();
     }
+}
+
+static const video_mode_t *mode_of(const profile_t *prof) {
+    return prof->timing_id == TIMING_640x480_60 ? &video_mode_480_p : &video_mode_720_p_cea;
 }
 
 static uint32_t tmds_for_format(uint8_t format_enum) {
@@ -71,6 +77,35 @@ static uint32_t tmds_for_format(uint8_t format_enum) {
         case PIXEL_FORMAT_RGB565: return HSTX_EXPAND_TMDS_RGB565;
         default:                  return 0;
     }
+}
+
+static void start(const profile_t *prof, uint32_t tmds) {
+    const dvi_config_t cfg = {
+        .mode            = mode_of(prof),
+        .fb_width        = prof->logical_w,
+        .fb_height       = prof->logical_h,
+        .fb_stride       = (uint32_t)prof->logical_w * prof->bpp_class / 8u,
+        .bytes_per_pixel = (uint8_t)(prof->bpp_class / 8u),
+        .scale_x         = prof->scale_x,
+        .scale_y         = prof->scale_y,
+        .hdmi            = hdmi_audio_line_memory(),
+    };
+    s_format_pending = false;
+    const bool ok = dvi_scanout_start(&cfg, g_fb_front, tmds);
+    GPU_LOG("[display] profile 0x%02X: %ux%u at %ux%u: %s", prof->profile_id, prof->logical_w,
+            prof->logical_h, cfg.mode->h_active_pixels, cfg.mode->v_active_lines, ok ? "running" : "FAILED");
+}
+
+bool display_rp2350_set_audio(uint32_t rate, uint32_t channels) {
+    const profile_t *prof = profile_lookup(g_state.active_profile_id);
+    if (!prof) return false;
+    // DVI or HDMI is a property of the whole signal: start it anew
+    display_rp2350_wait_swap();
+    display_rp2350_stop();
+    const bool ok = rate == 0 ? (hdmi_audio_off(), true)
+                              : hdmi_audio_configure(rate, channels, mode_of(prof), prof->clk_hstx_hz / 5u);
+    start(prof, tmds_for_format(g_state.active_pixel_format));
+    return ok;
 }
 
 void display_rp2350_apply_profile(const profile_t *prof) {
@@ -87,21 +122,8 @@ void display_rp2350_apply_profile(const profile_t *prof) {
         s_hstx_hz = prof->clk_hstx_hz;
     }
 
-    const dvi_config_t cfg = {
-        .mode            = prof->timing_id == TIMING_640x480_60 ? &video_mode_480_p : &video_mode_720_p_cea,
-        .fb_width        = prof->logical_w,
-        .fb_height       = prof->logical_h,
-        .fb_stride       = g_fb_stride,
-        .bytes_per_pixel = (uint8_t)(prof->bpp_class / 8u),
-        .scale_x         = prof->scale_x,
-        .scale_y         = prof->scale_y,
-    };
-    s_format_pending = false;
-    const bool ok = dvi_scanout_start(
-        &cfg, g_fb_front,
-        prof->bpp_class == 16 ? HSTX_EXPAND_TMDS_RGB565 : HSTX_EXPAND_TMDS_RGB332);
-    GPU_LOG("[display] profile 0x%02X: %ux%u at %ux%u: %s", prof->profile_id, prof->logical_w,
-            prof->logical_h, cfg.mode->h_active_pixels, cfg.mode->v_active_lines, ok ? "running" : "FAILED");
+    hdmi_audio_reset();  // its memory has been given away
+    start(prof, prof->bpp_class == 16 ? HSTX_EXPAND_TMDS_RGB565 : HSTX_EXPAND_TMDS_RGB332);
 }
 
 void display_rp2350_stop(void) {

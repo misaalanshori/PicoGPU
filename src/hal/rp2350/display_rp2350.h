@@ -24,6 +24,11 @@ void display_rp2350_core1_entry(bool (*background)(void));
 // pointers and geometry must be valid. Output must be stopped.
 void display_rp2350_apply_profile(const profile_t *prof);
 
+// Sound with the active profile, see hdmi_audio.h; rate 0 = off. The output starts
+// anew, so the monitor may go dark for a moment. Returns false if there is no
+// memory left for it.
+bool display_rp2350_set_audio(uint32_t rate, uint32_t channels);
+
 // Finish the current frame and stop DVI output. No-op when already stopped.
 void display_rp2350_stop(void);
 

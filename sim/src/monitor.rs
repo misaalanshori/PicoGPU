@@ -28,6 +28,110 @@ const TERC4: [u32; 16] = [0x29c, 0x263, 0x2e4, 0x2e2, 0x171, 0x11e, 0x18e, 0x13c
 pub const M480: Mode = Mode { name: "640x480p60", w: 640, h: 480, htot: 800, hsw: 96, hoff: 144, vtot: 525, vsw: 2, voff: 35, positive: false, khz: 25_175 };
 pub const M720: Mode = Mode { name: "1280x720p60", w: 1280, h: 720, htot: 1650, hsw: 40, hoff: 260, vtot: 750, vsw: 5, voff: 25, positive: true, khz: 74_250 };
 
+/// What an HDMI sink reads from the blanking: preambles, guard bands, packets.
+#[derive(Default)]
+pub struct Packets {
+    /// Consecutive pixels of a preamble: 1 = data island, 2 = video.
+    preamble: (u8, u32),
+    /// Position in a data island, guard bands included.
+    at: Option<u32>,
+    sym: [[u8; 3]; 32],
+    video_guard: u32,
+    pub errors: Vec<String>,
+    /// By packet type.
+    pub count: std::collections::BTreeMap<u8, u64>,
+    pub audio: Vec<[i16; 2]>,
+    /// (N, CTS) of the audio clock.
+    pub acr: Option<(u32, u32)>,
+    /// Position in the block of 192 samples, once known.
+    block: Option<u32>,
+}
+
+impl Packets {
+    fn error(&mut self, e: String) { if self.errors.len() < 20 { self.errors.push(e) } }
+
+    /// n pixels of the symbols in w, outside of active video.
+    fn raw(&mut self, n: u32, w: u32) {
+        let (l0, l1, l2) = (w & 0x3ff, w >> 10 & 0x3ff, w >> 20 & 0x3ff);
+        if let Some(at) = self.at {
+            if n != 1 { self.error("data island cut short".into()); self.at = None; return }
+            let v = |s: u32| TERC4.iter().position(|x| *x == s).map(|x| x as u8);
+            if at < 2 || at >= 34 {
+                if l1 != 0x133 || l2 != 0x133 || v(l0).map_or(true, |x| x & 12 != 12) { self.error(format!("guard band wrong at pixel {} of a data island", at)) }
+            } else {
+                match (v(l0), v(l1), v(l2)) {
+                    (Some(a), Some(b), Some(c)) => self.sym[at as usize - 2] = [a, b, c],
+                    _ => self.error("data island holds a symbol that is not TERC4".into()),
+                }
+            }
+            self.at = if at == 35 { self.decode(); None } else { Some(at + 1) };
+            return;
+        }
+        if l0 == 0x2cc && l1 == 0x133 && l2 == 0x2cc {
+            if self.preamble.0 == 2 && self.preamble.1 < 8 || self.preamble.0 != 2 && self.video_guard == 0 { self.error("video guard band without its preamble".into()) }
+            self.video_guard += n;
+            self.preamble = (0, 0);
+            return;
+        }
+        self.video_guard = 0;
+        if self.preamble.0 == 1 && l1 == 0x133 {
+            if self.preamble.1 < 8 { self.error(format!("data island after a preamble of {} pixels", self.preamble.1)) }
+            self.preamble = (0, 0);
+            self.at = Some(0);
+            return self.raw(n, w);
+        }
+        let kind = match (l1, l2) { (0x0ab, 0x0ab) => 1, (0x0ab, 0x354) => 2, (0x354, 0x354) => 0, _ => { self.error(format!("control codes {:03x} and {:03x} on lanes 1 and 2", l1, l2)); 0 } };
+        self.preamble = if kind == self.preamble.0 { (kind, self.preamble.1 + n) } else { (kind, n) };
+    }
+
+    fn video(&mut self) {
+        if self.video_guard != 2 { self.error(format!("active video after {} pixels of guard band", self.video_guard)) }
+        self.video_guard = 0;
+        self.preamble = (0, 0);
+    }
+
+    fn decode(&mut self) {
+        let mut head = 0u32;
+        let mut sub = [0u64; 4];
+        for (i, s) in self.sym.iter().enumerate() {
+            head |= (s[0] as u32 >> 2 & 1) << i;
+            if (s[0] >> 3 & 1 == 0) != (i == 0) { self.error("start bit of a packet wrong".into()); break }
+            for (k, b) in sub.iter_mut().enumerate() { *b |= ((s[1] >> k & 1) as u64) << (2 * i) | ((s[2] >> k & 1) as u64) << (2 * i + 1) }
+        }
+        // BCH code, x^8 + x^7 + x^6 + 1, least significant bit first
+        let ecc = |v: u64, bits: u32| (0..bits).fold(0u8, |c, i| c >> 1 ^ if (c ^ (v >> i) as u8) & 1 != 0 { 0x83 } else { 0 });
+        if ecc(head as u64, 24) != (head >> 24) as u8 || sub.iter().any(|s| ecc(*s, 56) != (s >> 56) as u8) { return self.error("checksum of a packet wrong".into()) }
+        let h = head.to_le_bytes();
+        *self.count.entry(h[0]).or_default() += 1;
+        let b: Vec<[u8; 8]> = sub.iter().map(|s| s.to_le_bytes()).collect();
+        match h[0] {
+            0x01 => {
+                self.acr = Some(((b[0][4] as u32 & 15) << 16 | (b[0][5] as u32) << 8 | b[0][6] as u32, (b[0][1] as u32 & 15) << 16 | (b[0][2] as u32) << 8 | b[0][3] as u32));
+                if b.iter().any(|x| *x != b[0]) { self.error("copies in the audio clock packet differ".into()) }
+            }
+            0x02 => for s in 0..4 {
+                if h[1] >> s & 1 == 0 { continue }
+                let x = b[s];
+                for (k, o) in [(0, 0), (3, 4)] {
+                    let ones = (0..3).map(|i| x[k + i].count_ones()).sum::<u32>() + (x[6] >> o & 15).count_ones();
+                    if ones & 1 != 0 { self.error("parity of an audio sample wrong".into()) }
+                }
+                let start = h[2] >> (4 + s) & 1 != 0;
+                if let Some(p) = self.block { if start != (p == 0) { self.error("start of an audio block misplaced".into()) } }
+                if start { self.block = Some(0) }
+                self.block = self.block.map(|p| (p + 1) % 192);
+                self.audio.push([i16::from_le_bytes([x[1], x[2]]), i16::from_le_bytes([x[4], x[5]])]);
+            }
+            0x82..=0x84 => {
+                let len = h[2] as usize & 31;
+                let sum = (0..=len).fold(h[0].wrapping_add(h[1]).wrapping_add(h[2]), |s, i| s.wrapping_add(b[i / 7][i % 7]));
+                if sum != 0 { self.error(format!("checksum of InfoFrame {:02x} wrong", h[0])) }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Event {
     pub t: u64,
@@ -49,6 +153,7 @@ pub struct Monitor {
     pub pads_ok: bool,
     /// Accept HDMI framing (preambles, guard bands, data islands), not only DVI.
     pub hdmi: bool,
+    pub packets: Packets,
     connected: bool,
     pos: u64,
     hs: bool,
@@ -103,7 +208,7 @@ const GRID: (u32, u32) = (32, 24);
 impl Monitor {
     pub fn new() -> Monitor {
         Monitor {
-            pix_fs: 0, lanes_ok: false, pads_ok: false, hdmi: false, connected: false, pos: 0, hs: false, vs: false, hs_idle: None,
+            pix_fs: 0, lanes_ok: false, pads_ok: false, hdmi: false, packets: Packets::default(), connected: false, pos: 0, hs: false, vs: false, hs_idle: None,
             vs_idle: false, line_start: None, hs_end: 0, act_start: 0, act_n: 0, in_frame: false, lines: 0, vs_lines: 0,
             act_lines: 0, first_act: 0, vs_prev: false, problem: None, mode: None, ok: 0, bad: 0, run_ok: 0, locked: false,
             events: vec![], last_frame: 0, first_ok: 0, capture_req: false, capturing: false, cur: Image::default(), image: None,
@@ -307,6 +412,7 @@ impl Monitor {
 
     #[inline]
     pub fn raw(&mut self, t: u64, n: u32, w: u32) {
+        if self.hdmi { self.packets.raw(n, w) }
         let (hs, vs) = match w & 0x3ff {
             0x354 => (false, false),
             0x0ab => (true, false),
@@ -358,6 +464,7 @@ impl Monitor {
     #[inline]
     pub fn pixels(&mut self, _t: u64, n: u32, c: u32) {
         if self.act_n == 0 {
+            if self.hdmi { self.packets.video() }
             self.act_start = self.pos;
             if self.hs_idle.is_none() {
                 // Sync is at its idle level right before active video.

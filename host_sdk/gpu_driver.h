@@ -199,6 +199,23 @@ typedef struct {
 void gpu_draw_glyphs(uint16_t color, uint8_t opacity, uint8_t format, const gpu_glyph_t *glyphs, uint16_t count);
 
 // =============================================================================
+// Sound over HDMI (GPU_CAP_AUDIO)
+// =============================================================================
+
+// AUDIO_CONFIG (0xB0): 32000, 44100 or 48000 samples per second, 1 or 2 channels.
+// The signal turns from DVI into HDMI, so the monitor may go dark for a moment.
+// Rate 0 switches the sound off. gpu_system_config() does too.
+void gpu_audio_config(uint16_t rate, uint8_t channels);
+
+// AUDIO_WRITE (0xB1): append samples to the GPU's buffer; `count` counts both
+// channels, which alternate. What does not fit is lost: ask for the state first.
+void gpu_audio_write(const int16_t *samples, uint32_t count);
+
+// GET_AUDIO_STATE (0xEC), in samples per channel. Playing starts when a quarter of
+// the capacity is queued; an underrun is when the buffer ran empty after that.
+bool gpu_audio_get_state(uint16_t *queued, uint16_t *capacity, uint32_t *underruns);
+
+// =============================================================================
 // Text
 // =============================================================================
 void gpu_render_text(int16_t x, int16_t y, uint8_t font_id, uint16_t color,

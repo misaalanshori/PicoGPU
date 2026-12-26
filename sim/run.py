@@ -123,6 +123,14 @@ def tests(a):
     # Extreme arguments to every drawing command, once per profile.
     for s in range(6):
         yield f"extreme shapes {s}", ["shapes", "--toggle-serial", "--seed", s, "--ms", 4000]
+    # Sound: the packets are decoded and compared with what was sent. At 720p the
+    # signal needs one word per pixel for a while, which leaves no room for DMA
+    # requests that take ten times longer than on the chip.
+    for i in range(7):
+        yield f"sound {i}", ["audio", "--scenes", i, "--ms", 200]
+    for i, (n, o) in enumerate(list(margins.items())[:5]):
+        for case in (0,) if n.startswith("dreq") else (0, 4):
+            yield f"sound {case}, margin: {n}", ["audio", "--scenes", case, "--ms", 100, *o]
 
     # Analog wires: ringing, crosstalk and part-to-part spread (see si.rs).
     strong, bundle = "spread=0.65", "couple=0.3,ground=0.15"

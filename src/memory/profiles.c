@@ -9,6 +9,7 @@
 #include "../graphics/target.h"
 #include "../assets/vram.h"
 #include "../hal/rp2350/display_rp2350.h"
+#include "../hal/rp2350/hdmi_audio.h"
 #include "error_codes.h"
 #include "opcodes.h"
 #include "feature_flags.h"
@@ -313,6 +314,7 @@ void handle_soft_reset(void) {
     vm_shutdown();
 #endif
     display_rp2350_stop();
+    hdmi_audio_reset();
     arena_reset();
     g_fb_back = g_fb_front = NULL;
     g_fb_width = g_fb_height = 0;
