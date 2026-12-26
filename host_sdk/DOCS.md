@@ -578,7 +578,7 @@ void gpu_set_blend_mode(uint8_t mode);
 
 Applied to all pixel writes, filled shapes included. Only `FILL_SCREEN` and the strip uncovered by `SCROLL_SCREEN` always overwrite. Default: OVERWRITE. Chroma key check happens before blend; transparent pixels are not written regardless of blend mode.
 
-Filled shapes, rectangles, triangles, lines and text write each of their pixels once, so drawing the same shape twice with XOR restores what was there. The outlines of circles, ellipses and rounded rectangles, and curves that cross themselves, touch some pixels twice and leave small gaps in XOR mode.
+Every shape, its outline and text write each of their pixels once, so drawing the same thing twice with XOR restores what was there. Exceptions: where the sides of a very flat triangle outline or a curve run over themselves, XOR leaves gaps.
 
 ---
 
@@ -1213,9 +1213,7 @@ void gpu_copy_region(int16_t src_x, int16_t src_y, int16_t w, int16_t h,
 
 Copies a rectangular region of the framebuffer from `(src_x, src_y)` to `(dst_x, dst_y)`. `flags = GPU_REGION_FLAGS_WRAP` enables wrapping at framebuffer edges. `flags = GPU_REGION_FLAGS_NONE` for a plain copy.
 
-Source and destination may overlap: the destination always receives what the source held before the copy.
-
-> `GPU_REGION_FLAGS_WRAP` is accepted but not implemented yet; the copy is cut off at the edges. `SCROLL_SCREEN` does wrap.
+Source and destination may overlap: the destination always receives what the source held before the copy, with and without wrapping. A wrapped region that is larger than the screen counts as one screen.
 
 ### 17.2 Scroll Screen
 
@@ -2146,15 +2144,11 @@ The firmware supports an optional 432 MHz / 1.40 V overclock via `CPU_SPEED_FAST
 
 The hardware RESET handler (`GPIO_IRQ_EDGE_FALL` on GP7) sets a flag that is polled by the main loop. If Core 0 is stuck in an infinite loop inside a command handler (e.g. a pathological flood fill), the RESET flag will not be processed until the handler returns. The watchdog timer is not yet implemented. For stuck scenarios, power-cycle the GPU.
 
-### 30.13 COPY_REGION Does Not Wrap
-
-The wrap flag of `COPY_REGION` is accepted but ignored: the part of the destination beyond an edge is cut off. `SCROLL_SCREEN` with `GPU_SCROLL_WRAP` works.
-
-### 30.14 Deferred Queue Fixed at 8 KB
+### 30.13 Deferred Queue Fixed at 8 KB
 
 The deferred draw queue (single-deferred profiles) is a flat 8 KB SRAM ring allocated from the arena. The deferred command format is `[opcode(1B)][len_lo(1B)][len_hi(1B)][payload(len B)]`. If the queue is full when a draw command arrives, `ERR_OVERFLOW` is returned and the command is dropped. For deferred profiles, budget your per-frame commands to stay within 8 KB total payload.
 
-### 30.15 SWAP_BUFFERS Is Deferred to VBLANK
+### 30.14 SWAP_BUFFERS Is Deferred to VBLANK
 
 `SWAP_BUFFERS` sets `g_state.swap_pending = true` and returns immediately. The actual pointer swap happens inside the VBLANK scanline callback (`line == 0`). There is a 1-frame window where `swap_pending` is true but the swap has not yet occurred. `SWAP_BUFFERS_IMMEDIATE` calls `display_rp2350_swap_buffers()` synchronously and can tear.
 
