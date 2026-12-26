@@ -147,20 +147,7 @@ void handle_blit_sprite(const uint8_t *payload, uint16_t len) {
         // Raw path
         uint32_t expected = (uint32_t)w * h * bpp;
         if (src_len < expected) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
-        for (uint8_t row = 0; row < h; row++) {
-            int16_t dst_row = dst_y + row;
-            if (dst_row < 0 || dst_row >= (int16_t)g_fb_height) {
-                src += (uint32_t)w * bpp;
-                continue;
-            }
-            for (uint8_t col = 0; col < w; col++) {
-                int16_t dst_col = dst_x + col;
-                uint16_t pix;
-                if (bpp == 2) { pix = rd16u_bl(src); src += 2; }
-                else          { pix = *src++; }
-                effect_write_pixel(dst_col, dst_row, pix);
-            }
-        }
+        for (uint8_t row = 0; row < h; row++, src += (uint32_t)w * bpp) effect_blit_row(dst_x, dst_y + row, src, w);
     }
 blit_done:
     coprocessor_set_error(ERR_OK);
@@ -197,6 +184,12 @@ void handle_draw_vram_sprite(const uint8_t *payload, uint16_t len) {
     }
 
     const uint8_t *sprite = g_vram + offset;
+
+    if ((flags & (TRANSFORM_ROT_MASK | TRANSFORM_HFLIP | TRANSFORM_VFLIP | TRANSFORM_PALETTE)) == 0) {
+        for (uint32_t row = 0; row < src_h; row++) effect_blit_row(dst_x, dst_y + (int)row, sprite + row * src_w * bytes_per_px, src_w);
+        coprocessor_set_error(ERR_OK);
+        return;
+    }
 
     // Iterate over the unrotated sprite: flip the source, rotate the destination
     for (uint16_t dy = 0; dy < src_h; dy++) {

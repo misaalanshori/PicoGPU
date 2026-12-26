@@ -134,7 +134,12 @@ void effect_overwrite_hspan(int16_t x0, int16_t x1, int16_t y, uint16_t color) {
                (uint8_t)(color & 0xFF), count);
     } else { // 16bpp
         uint16_t *row = (uint16_t *)g_fb_back + (uint32_t)y * g_fb_width + (uint32_t)x0;
-        for (uint32_t i = 0; i < count; i++) row[i] = color;
+        if (((uintptr_t)row & 2u) && count) { *row++ = color; count--; }
+        uint32_t *pair = (uint32_t *)(void *)row;
+        const uint32_t two = color * 0x10001u;
+        for (; count >= 8; count -= 8, pair += 4) { pair[0] = two; pair[1] = two; pair[2] = two; pair[3] = two; }
+        row = (uint16_t *)(void *)pair;
+        while (count--) *row++ = color;
     }
 }
 
