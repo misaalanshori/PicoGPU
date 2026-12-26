@@ -66,6 +66,8 @@ void lv_port_disp_init(void) {
     // 1. Initialize HDMI Library (640x480 standard VGA DVI/HDMI signal)
     hstx_di_queue_init();
     video_output_set_mode(&video_mode_480_p);
+    // main.c runs clk_hstx from pll_usb at 126 MHz: leave it there
+    video_output_set_hstx_source(VIDEO_OUTPUT_HSTX_SOURCE_PLL_USB, 126000000);
     video_output_init(640, 480);
     video_output_set_scanline_callback(scanline_callback);
     video_output_set_pixel_format(HSTX_EXPAND_TMDS_RGB332, HSTX_EXPAND_SHIFT_8BPP);
