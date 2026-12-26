@@ -264,13 +264,15 @@ static void t_regions(void) {
 // Host driver and firmware together: what the driver sends goes to the
 // firmware's handlers.
 static uint8_t wire[4200];
-static uint32_t wired;
+static uint32_t wired, transfers, collected;
 void gpu_hal_cs_assert(void) { wired = 0; }
 void gpu_hal_spi_write(const uint8_t *d, uint32_t len) { if (wired + len <= sizeof wire) memcpy(wire + wired, d, len); wired += len; }
 void gpu_hal_spi_read(uint8_t *d, uint32_t len) { (void)d; (void)len; }
 bool gpu_hal_busy(void) { return false; }
 void gpu_hal_delay_us(uint32_t us) { (void)us; }
 void gpu_hal_cs_deassert(void) {
+    transfers++;
+    CHECK(wired <= GPU_BATCH_MAX, "transfer of %u bytes", wired);
     for (uint32_t at = 0, size; at < wired && failures == 0; at += size) {
         const uint8_t *w = wire + at;
         const uint16_t len = (uint16_t)(w[2] | w[3] << 8);
@@ -278,6 +280,7 @@ void gpu_hal_cs_deassert(void) {
         CHECK(w[0] == GPU_SYNC_BYTE && at + size <= wired, "packet of %u bytes says %u", wired - at, len);
         if (failures) return;
         CHECK((w[4 + len] | w[5 + len] << 8) == crc16_add(0xFFFF, w + 1, len + 3u), "wrong checksum");
+        collected += at > 0;
         switch (w[1]) {
             case GPU_OP_BLIT_SPRITE:       handle_blit_sprite(w + 4, len); break;
             case GPU_OP_UPLOAD_VRAM:       handle_upload_vram(w + 4, len); break;
@@ -415,18 +418,38 @@ static uint16_t ref_blend(uint16_t color, int alpha, uint16_t was) {
     return alpha == 0 ? was : down(lv_mix(color, up((uint8_t)was), (uint8_t)alpha));
 }
 
+// Two buffers, filled in turn; the one that has been sent is wiped
+static uint8_t batch[2][GPU_BATCH_MAX];
+static uint8_t *batch_send(uint8_t *buf, uint32_t len) {
+    if (len == 0) return buf;
+    gpu_hal_cs_assert(); gpu_hal_spi_write(buf, len); gpu_hal_cs_deassert();
+    memset(buf, 0xEE, GPU_BATCH_MAX);
+    return buf == batch[0] ? batch[1] : batch[0];
+}
+
 static void t_images(void) {
     static uint8_t vram[200000];
     static const uint8_t formats[5] = { GPU_IMAGE_RGB332, GPU_IMAGE_RGB565, GPU_IMAGE_RGB565A8, GPU_IMAGE_A8, GPU_IMAGE_A4 };
     for (int i = 0; i < 2500; i++) {
         vram_init(vram, sizeof vram);
         for (unsigned k = 0; k < sizeof vram; k += 4) { const uint32_t r = (uint32_t)rnd(0, 0x7fffffff) * 3u; memcpy(vram + k, &r, 4); }
+        const bool batched = rnd(0, 1);
+        if (batched) gpu_batch_begin(batch[0], (uint32_t)rnd(64, GPU_BATCH_MAX), batch_send);
+        what = "uploads in a batch";
+        static uint8_t data[9000];
+        for (unsigned k = 0; k < sizeof data; k++) data[k] = (uint8_t)rnd(0, 255);
+        const uint32_t parts[3] = { (uint32_t)rnd(1, 300), (uint32_t)rnd(1, 300), (uint32_t)rnd(1, 8000) }, sent = parts[0] + parts[1] + parts[2];
+        gpu_upload_vram(150000, GPU_BLIT_RAW, data, parts[0]);
+        gpu_upload_vram(150000 + parts[0], GPU_BLIT_RAW, data + parts[0], parts[1]);
+        gpu_upload_vram(150000 + parts[0] + parts[1], GPU_BLIT_RAW, data + parts[0] + parts[1], parts[2]);
         // Onto the screen, or into VRAM
         const int screen = rnd(0, 1), tw = screen ? W : rnd(1, 200), th = screen ? H : rnd(1, 100), tbpp = screen ? g_fb_bpp : rnd(1, 2) * 8;
         const uint32_t target = 120000;
         noise();
         static uint8_t before[200000];
         if (!screen) gpu_set_render_target(target, (uint16_t)tw, (uint16_t)th, tbpp == 16 ? GPU_PIXEL_FORMAT_RGB565 : GPU_PIXEL_FORMAT_RGB332);
+        gpu_batch_flush();
+        CHECK(!memcmp(vram + 150000, data, sent), "%u bytes damaged", sent);
         const int cx = rnd(-10, 60), cy = rnd(-10, 60), cw = rnd(1, 300), ch = rnd(1, 200), clip = rnd(0, 1);
         if (clip) scissor_push((int16_t)cx, (int16_t)cy, (int16_t)cw, (int16_t)ch);
         const uint8_t *out = screen ? (const uint8_t *)fb : vram + target;
@@ -461,6 +484,7 @@ static void t_images(void) {
         } else {
             gpu_draw_image(&(gpu_image_t){ (int16_t)x, (int16_t)y, (uint16_t)w, (uint16_t)h, offset, (uint16_t)m.w, (uint16_t)m.h, (uint16_t)m.stride, (uint8_t)m.format, (uint8_t)flags, opacity, c, turned ? &t : NULL });
         }
+        gpu_batch_flush();
         CHECK(g_state.last_error == ERR_OK, "error %d", g_state.last_error);
         CHECK(g_fb_width == tw && g_fb_height == th && g_fb_bpp == tbpp, "target %dx%d", g_fb_width, g_fb_height);
         for (int k = 0; k < tw * th; k++) {
@@ -492,9 +516,11 @@ static void t_images(void) {
         }
         if (clip) scissor_pop();
         if (!screen) CHECK(!memcmp(fb, copy, sizeof fb), "drawing off-screen changed the screen");
+        gpu_batch_end();
         gpu_set_render_target_screen();
         CHECK(g_fb_back == (uint8_t *)fb && g_fb_width == W, "not back at the screen");
     }
+    CHECK(collected > 100, "nothing was sent in batches");
 }
 
 // Dithering an RGB565 image down to RGB332 keeps its colour on average, as far

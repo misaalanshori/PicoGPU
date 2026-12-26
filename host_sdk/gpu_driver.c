@@ -61,11 +61,76 @@ bool gpu_wait_not_busy(uint32_t timeout_ms) {
 #define GPU_RESP_ACK 0xA5u
 #define GPU_RESP_NAK 0x5Au
 
+// Commands waiting to be sent, see gpu_batch_begin()
+static struct {
+    uint8_t         *buf;
+    uint32_t         size, used;
+    gpu_batch_send_t send;
+} s_batch;
+
+void gpu_batch_flush(void) {
+    if (!s_batch.buf || s_batch.used == 0) return;
+    const uint32_t len = s_batch.used;
+    s_batch.used = 0;
+    if (s_batch.send) {
+        s_batch.buf = s_batch.send(s_batch.buf, len);
+    } else {
+        gpu_wait_not_busy(0);
+        gpu_hal_cs_assert();
+        gpu_hal_spi_write(s_batch.buf, len);
+        gpu_hal_cs_deassert();
+    }
+}
+
+// Everything collected so far is with the GPU
+static void batch_sync(void) {
+    if (!s_batch.buf) return;
+    gpu_batch_flush();
+    if (s_batch.send) s_batch.send(s_batch.buf, 0);
+}
+
+void gpu_batch_begin(uint8_t *buf, uint32_t size, gpu_batch_send_t send) {
+    gpu_batch_end();
+    s_batch.buf  = buf;
+    s_batch.size = size < GPU_BATCH_MAX ? size : GPU_BATCH_MAX;
+    s_batch.used = 0;
+    s_batch.send = send;
+}
+
+void gpu_batch_end(void) {
+    batch_sync();
+    s_batch.buf = NULL;
+}
+
+// The GPU answers these, or is busy with them for long: they travel alone
+static bool travels_alone(uint8_t opcode) {
+    return opcode >= 0xE0u || opcode == GPU_OP_SYSTEM_CONFIG || opcode == GPU_OP_SOFT_RESET ||
+           opcode == GPU_OP_VRAM_ALLOC_NAMED || opcode == GPU_OP_VRAM_LOOKUP;
+}
+
 // Send one packet whose payload is `head` followed by `body` (either may be
 // empty). Small packets go out in a single SPI call; large bodies are streamed
 // from the caller's memory without copying.
 static void send_packet(uint8_t opcode, const uint8_t *head, uint32_t head_len,
                         const uint8_t *body, uint32_t body_len) {
+    const uint32_t total = 4u + head_len + body_len + 2u;
+    if (s_batch.buf && !travels_alone(opcode) && total <= s_batch.size) {
+        if (total > s_batch.size - s_batch.used) gpu_batch_flush();
+        uint8_t *p = s_batch.buf + s_batch.used;
+        p[0] = GPU_SYNC_BYTE;
+        p[1] = opcode;
+        p[2] = (uint8_t)(head_len + body_len);
+        p[3] = (uint8_t)((head_len + body_len) >> 8);
+        if (head_len) memcpy(p + 4, head, head_len);
+        if (body_len) memcpy(p + 4 + head_len, body, body_len);
+        const uint16_t c = crc16_add(0xFFFF, p + 1, total - 3u);
+        p[total - 2u] = (uint8_t)c;
+        p[total - 1u] = (uint8_t)(c >> 8);
+        s_batch.used += total;
+        return;
+    }
+    batch_sync();
+
     uint8_t  buf[4 + 64 + 2];
     uint32_t n   = 0;
     uint32_t len = head_len + body_len;
@@ -418,7 +483,16 @@ void gpu_upload_vram(uint32_t byte_offset, uint8_t rle_flag,
     // Split into chunks of at most UPLOAD_VRAM_DATA_MAX bytes. Each is a complete
     // UPLOAD_VRAM packet with its own CRC and offset, so none depends on another.
     while (byte_count > 0) {
-        uint32_t chunk = byte_count < UPLOAD_VRAM_DATA_MAX ? byte_count : UPLOAD_VRAM_DATA_MAX;
+        uint32_t most = UPLOAD_VRAM_DATA_MAX;
+        const uint32_t around = 4u + UPLOAD_VRAM_HDR_SIZE + 2u;
+        if (s_batch.buf && s_batch.size >= around + 512u) {
+            // Fill up the batch, unless there is hardly any room left (a token of
+            // compressed data has up to 512 bytes)
+            const uint32_t few = rle_flag != GPU_BLIT_RAW ? 512u : 256u;
+            if (s_batch.size - s_batch.used < around + (byte_count < few ? byte_count : few)) gpu_batch_flush();
+            most = s_batch.size - s_batch.used - around;
+        }
+        uint32_t chunk = byte_count < most ? byte_count : most;
         uint32_t vram_bytes = chunk;
         if (rle_flag != GPU_BLIT_RAW) {
             // As many whole tokens as fit, and what they unpack to

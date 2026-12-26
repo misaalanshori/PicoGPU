@@ -65,6 +65,27 @@ typedef enum {
 gpu_link_result_t gpu_link_probe(const uint8_t *pattern, uint16_t len);
 
 // =============================================================================
+// Batches — many commands in one SPI transfer
+// =============================================================================
+// Each packet on its own costs the host a look at BUSY, two edges on CS and the
+// start of a transfer, which takes longer than the 20 bytes of a typical drawing
+// command. Between gpu_batch_begin() and gpu_batch_end() commands are collected
+// in `buf` and sent when it is full, or by gpu_batch_flush(). Queries and
+// gpu_system_config() send what has been collected first, so their answer is
+// right. If a transfer is damaged, the rest of its commands is lost.
+#define GPU_BATCH_MAX 4102u  // the longest transfer that the GPU accepts
+
+// Sends a full buffer, whose `len` bytes belong to one CS LOW period, and returns
+// the buffer to fill next: with DMA and two buffers the host can go on
+// meanwhile. With len = 0: wait until everything has been sent; return buf.
+typedef uint8_t *(*gpu_batch_send_t)(uint8_t *buf, uint32_t len);
+
+// size: at most GPU_BATCH_MAX. send: NULL uses the gpu_hal_* functions.
+void gpu_batch_begin(uint8_t *buf, uint32_t size, gpu_batch_send_t send);
+void gpu_batch_flush(void);
+void gpu_batch_end(void);
+
+// =============================================================================
 // System control commands
 // =============================================================================
 void gpu_system_config(uint8_t profile_id, uint8_t reserve_vm);
