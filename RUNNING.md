@@ -56,6 +56,13 @@ git clone --depth 1 https://github.com/maxgerhardt/platform-raspberrypi
 git clone https://codeberg.org/compuphase/pawn
 ```
 
+For LVGL, also:
+
+```powershell
+git clone https://github.com/misaalanshori/PicoGPU_LVGL_Driver
+git clone https://github.com/misaalanshori/PicoGPU_LVGL_Demo
+```
+
 ### One path to change
 
 `PicoGPU/platformio.ini` contains the full path of `pico_hdmi` on the author's PC.
