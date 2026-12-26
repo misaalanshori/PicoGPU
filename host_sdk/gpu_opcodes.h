@@ -224,6 +224,9 @@
 // FNV-1a 32-bit hash — use gpu_fnv1a32() to compute the name hash that the
 // GPU firmware expects in VRAM_ALLOC_NAMED / VRAM_LOOKUP / VRAM_FREE_NAMED.
 // The function is provided in gpu_driver.c.
+#ifdef __cplusplus
+extern "C"
+#endif
 uint32_t gpu_fnv1a32(const char *name);
 
 // =============================================================================

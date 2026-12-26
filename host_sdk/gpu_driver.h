@@ -7,6 +7,10 @@
 #include "gpu_opcodes.h"
 #include "gpu_profiles.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 // =============================================================================
 // Platform HAL — implement these for your host MCU
 // =============================================================================
@@ -370,4 +374,6 @@ void gpu_set_vm_mode(uint8_t mode);
 // that the script and its stack occupy. Returns false if there was no answer.
 bool gpu_get_vm_state(uint8_t *state, uint8_t *heap_pct);
 
-
+#ifdef __cplusplus
+}  // extern "C"
+#endif
