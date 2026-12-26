@@ -64,18 +64,25 @@ static inline bool column_visible(int x) { return x >= 0 && x < g_fb_width; }
 // afterwards and writes every pixel once. (XOR would undo itself otherwise.)
 // Runs are not cut down to the screen, and the rows just above and below it are
 // kept too: an outline must know where a shape really ends.
-#define MAX_ROWS 480  // tallest profile
+//
+// There is memory for 480 rows. On taller screens a shape is drawn once for each
+// band of that height; what lies outside of the band is left out.
+#define MAX_ROWS 480
+static int s_band, s_band_end;  // rows s_band to s_band_end - 1 are drawn
+#define IN_BANDS(draw) \
+    for (s_band = 0; s_band < g_fb_height; s_band += MAX_ROWS) { s_band_end = imin(s_band + MAX_ROWS, g_fb_height); draw; }
 typedef struct { int from, to; } run_t;
 typedef enum { OUTER, INNER } shape_t;  // a border is the outer shape without the inner one
 static run_t (*const s_run)[MAX_ROWS + 2] = (void *)g_draw_scratch;
 _Static_assert(2 * sizeof(*s_run) <= sizeof(g_draw_scratch), "a run for every row of both shapes");
-static struct { int top, bottom; } s_rows[2];
+static struct { int top, bottom; } s_rows[2];  // counted from s_band; top > bottom: nothing
 static const run_t k_empty = { INT_MAX, INT_MIN };
 
-static void begin_shape(shape_t s) { s_rows[s].top = INT_MAX; s_rows[s].bottom = INT_MIN; }
+static void begin_shape(shape_t s) { s_rows[s].top = 1; s_rows[s].bottom = 0; }
 
 static void add_run(shape_t s, int x0, int x1, int y) {
-    if (y < -1 || y > g_fb_height || g_fb_height > MAX_ROWS || x0 > x1) return;
+    if (y < s_band - 1 || y > s_band_end || x0 > x1) return;
+    y -= s_band;
     int *top = &s_rows[s].top, *bottom = &s_rows[s].bottom;
     if (*top > *bottom) { *top = y; *bottom = y - 1; }
     // Rows between the shape so far and this one start out empty
@@ -87,11 +94,12 @@ static void add_run(shape_t s, int x0, int x1, int y) {
 }
 
 static run_t run_of(shape_t s, int y) {
+    y -= s_band;
     return y >= s_rows[s].top && y <= s_rows[s].bottom ? s_run[s][y + 1] : k_empty;
 }
 
 static void fill_shape(uint16_t c) {
-    for (int y = imax(s_rows[OUTER].top, 0); y <= imin(s_rows[OUTER].bottom, g_fb_height - 1); y++) {
+    for (int y = s_band + imax(s_rows[OUTER].top, 0); y < s_band_end && y <= s_band + s_rows[OUTER].bottom; y++) {
         const run_t r = run_of(OUTER, y);
         effect_fill_hspan((int16_t)imax(r.from, 0), (int16_t)imin(r.to, g_fb_width - 1), (int16_t)y, c);
     }
@@ -117,7 +125,7 @@ static void border_run(int x0, int x1, int y, const sector_t *sector, uint16_t c
 
 // thin: the outer shape's pixels with a neighbour outside of it, no INNER needed
 static void draw_border(bool thin, const sector_t *sector, uint16_t c) {
-    for (int y = imax(s_rows[OUTER].top, 0); y <= imin(s_rows[OUTER].bottom, g_fb_height - 1); y++) {
+    for (int y = s_band + imax(s_rows[OUTER].top, 0); y < s_band_end && y <= s_band + s_rows[OUTER].bottom; y++) {
         const run_t out = run_of(OUTER, y);
         run_t in = run_of(INNER, y);
         if (thin) {
@@ -306,7 +314,7 @@ static void rounded_rect_shape(shape_t s, int x, int y, int w, int h, int r) {
     begin_shape(s);
     if (w <= 0 || h <= 0) return;
     r = imax(imin(r, imin(w, h) / 2), 0);
-    for (int row = imax(y + r, -1); row < imin(y + h - r, g_fb_height + 1); row++) add_run(s, x, x + w - 1, row);
+    for (int row = imax(y + r, s_band - 1); row < imin(y + h - r, s_band_end + 1); row++) add_run(s, x, x + w - 1, row);
     int px = r, py = 0, err = 1 - r;
     while (px >= py) {
         add_run(s, x + r - px, x + w - 1 - r + px, y + r - py);
@@ -478,7 +486,7 @@ static void prim_triangle_filled(const uint8_t *p, uint16_t len) {
     if (y0 == y2) { // Degenerate: single horizontal line
         int16_t xa = x0, xb = x2;
         if (xa > xb) swap_i16(&xa, &xb);
-        effect_fill_hspan(xa, xb, y0, c);
+        if (y0 >= s_band && y0 < s_band_end) effect_fill_hspan(xa, xb, y0, c);
         return;
     }
 
@@ -651,15 +659,15 @@ void handle_draw_primitive(const uint8_t *payload, uint16_t len) {
         case PRIM_LINE_DASHED:          prim_line_dashed(payload, len);          break;
         case PRIM_RECT:                 prim_rect(payload, len);                 break;
         case PRIM_RECT_FILLED:          prim_rect_filled(payload, len);          break;
-        case PRIM_RECT_ROUNDED:         prim_rect_rounded(payload, len);         break;
-        case PRIM_RECT_ROUNDED_FILLED:  prim_rect_rounded_filled(payload, len);  break;
-        case PRIM_CIRCLE:               prim_circle(payload, len);               break;
-        case PRIM_CIRCLE_FILLED:        prim_circle_filled(payload, len);        break;
-        case PRIM_ELLIPSE:              prim_ellipse(payload, len);              break;
-        case PRIM_ELLIPSE_FILLED:       prim_ellipse_filled(payload, len);       break;
-        case PRIM_ARC:                  prim_arc(payload, len);                  break;
+        case PRIM_RECT_ROUNDED:         IN_BANDS(prim_rect_rounded(payload, len));         break;
+        case PRIM_RECT_ROUNDED_FILLED:  IN_BANDS(prim_rect_rounded_filled(payload, len));  break;
+        case PRIM_CIRCLE:               IN_BANDS(prim_circle(payload, len));               break;
+        case PRIM_CIRCLE_FILLED:        IN_BANDS(prim_circle_filled(payload, len));        break;
+        case PRIM_ELLIPSE:              IN_BANDS(prim_ellipse(payload, len));              break;
+        case PRIM_ELLIPSE_FILLED:       IN_BANDS(prim_ellipse_filled(payload, len));       break;
+        case PRIM_ARC:                  IN_BANDS(prim_arc(payload, len));                  break;
         case PRIM_TRIANGLE:             prim_triangle(payload, len);             break;
-        case PRIM_TRIANGLE_FILLED:      prim_triangle_filled(payload, len);      break;
+        case PRIM_TRIANGLE_FILLED:      IN_BANDS(prim_triangle_filled(payload, len));      break;
         case PRIM_POLYGON_FILLED:       prim_polygon_filled(payload, len);       break;
         case PRIM_FLOOD_FILL:           prim_flood_fill(payload, len);           break;
         // FPU-only sub-opcodes — dispatch to primitives_fpu.c (RP2350 only)

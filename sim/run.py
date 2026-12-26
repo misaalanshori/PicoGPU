@@ -68,7 +68,12 @@ def build_drawing():
     """The firmware's drawing code for this PC, with the checks in host/gfx.c."""
     src = [FW / "src/graphics" / f"{n}.c" for n in ("effects", "primitives", "primitives_fpu", "region", "scissor", "blit", "target", "image", "palette")] + [FW / "src/assets/vram.c"]
     flags = ["-O2", "-w", "-DFEATURE_TARGET_RP2350=1", "-DFEATURE_FPU_PRIMITIVES=1", f"-I{FW / 'include'}", f"-I{FW / 'src'}", f"-I{FW / 'src/graphics'}"]
-    return run([tool("zig"), "cc", *flags, "-o", OUT / "gfx.exe", SIM / "host/gfx.c", *src])
+    # Once more on a screen that is larger than the working memory of the shapes
+    for name, size in (("gfx.exe", []), ("gfx_large.exe", ["-DWIDTH=1104", "-DHEIGHT=1060"])):
+        code, text = run([tool("zig"), "cc", *flags, *size, "-o", OUT / name, SIM / "host/gfx.c", *src])
+        if code:
+            break
+    return code, text
 
 
 def build_scripts(demo):
@@ -154,7 +159,8 @@ def tests(a):
     yield "replay is exact: script latency", ["both", "vm", "--scenes", 3]
     yield "replay is exact: script stress", ["both", "vm", "--scenes", 10, "--seed", 2, "--ms", 3000]
     for f in FORMATS:
-        yield f"drawing, {f}", ["drawing", f]
+        yield f"drawing, {f}", ["drawing", "gfx.exe", f]
+        yield f"drawing, {f}, large screen", ["drawing", "gfx_large.exe", f]
     yield "hdmi eye", ["eye"]
     yield "viewer session", ["session"]
     # The demo's boot link test must judge the wiring correctly; the simulator
@@ -168,7 +174,7 @@ def tests(a):
 def execute(args):
     """Run one case. "both": with and without replay, which must print the same."""
     if args[0] == "drawing":
-        return run([OUT / "gfx.exe", FORMATS.index(args[1])])
+        return run([OUT / args[1], FORMATS.index(args[2])])
     if args[0] != "both":
         return run([EXE, *args], SIM)
     (code, a), (slow, b) = (run([EXE, *args[1:], *x], SIM) for x in ([], ["--no-replay"]))

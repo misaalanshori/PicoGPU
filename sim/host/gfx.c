@@ -46,7 +46,15 @@ static const char *what;
 static uint32_t seed = 1;
 static int rnd(int from, int to) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return (int)((uint32_t)from + seed % ((uint32_t)to - (uint32_t)from + 1u)); }
 
-enum { W = 320, H = 240 };
+#ifndef WIDTH
+#define WIDTH  320
+#define HEIGHT 240
+#define RUNS(n) (n)
+#else
+#define RUNS(n) ((n) / 20)  // a large screen takes longer
+#endif
+enum { W = WIDTH, H = HEIGHT };
+#define SIZE(n) ((n) * H / 240)  // of a shape on this screen
 static uint32_t fb[W * H / 2 + 64], copy[W * H / 2 + 64];
 static void use(int bpp, int format) {
     memset(&g_state, 0, sizeof g_state);
@@ -75,7 +83,7 @@ static void draw(void) { handle_draw_primitive(p, n); }
 
 static void t_memory(void) {
     static uint8_t a[700], b[700];
-    for (int i = 0; i < 40000; i++) {
+    for (int i = 0; i < RUNS(40000); i++) {
         for (int k = 0; k < 700; k++) a[k] = b[k] = (uint8_t)rnd(0, 255);
         const int len = rnd(0, rnd(0, 3) ? 70 : 340), to = rnd(0, 340), from = rnd(0, 3) ? to + rnd(-20, 20) : rnd(0, 340);
         const int s = from < 0 ? 0 : from, op = i % 3;
@@ -89,17 +97,17 @@ static void t_memory(void) {
 enum { KINDS = 13, TRIANGLE = 5 };
 static const char *const names[KINDS] = { "rect", "filled rect", "filled rounded rect", "filled circle", "filled ellipse", "triangle", "filled triangle", "filled polygon", "line", "circle", "ellipse", "rounded rect", "arc" };
 static void shape(int kind, uint16_t c) {
-    const int x = rnd(-40, W), y = rnd(-40, H), w = rnd(1, 150), h = rnd(1, 150), r = rnd(0, 90);
+    const int x = rnd(-40, W), y = rnd(-40, H), w = rnd(1, SIZE(150)), h = rnd(1, SIZE(150)), r = rnd(0, SIZE(90));
     switch (kind) {
         case 0: begin(PRIM_RECT); b2(x); b2(y); b2(w); b2(h); b1(rnd(1, 6)); break;
         case 1: begin(PRIM_RECT_FILLED); b2(x); b2(y); b2(w); b2(h); break;
         case 2: begin(PRIM_RECT_ROUNDED_FILLED); b2(x); b2(y); b2(w); b2(h); b1(rnd(0, 30)); break;
         case 3: begin(PRIM_CIRCLE_FILLED); b2(x); b2(y); b2(r); break;
-        case 4: begin(PRIM_ELLIPSE_FILLED); b2(x); b2(y); b2(r + 1); b2(rnd(1, 90)); break;
+        case 4: begin(PRIM_ELLIPSE_FILLED); b2(x); b2(y); b2(r + 1); b2(rnd(1, SIZE(90))); break;
         case 5: case 6: begin(kind == 5 ? PRIM_TRIANGLE : PRIM_TRIANGLE_FILLED); for (int i = 0; i < 3; i++) { b2(rnd(-30, W + 30)); b2(rnd(-30, H + 30)); } break;
-        case 7: { const int k = rnd(3, 9); begin(PRIM_POLYGON_FILLED); b1(k); b2(c); for (int i = 0; i < k; i++) { const double a = 6.2832 * i / k; b2(x + (int)(cos(a) * rnd(5, 90))); b2(y + (int)(sin(a) * rnd(5, 90))); } return; }
+        case 7: { const int k = rnd(3, 9); begin(PRIM_POLYGON_FILLED); b1(k); b2(c); for (int i = 0; i < k; i++) { const double a = 6.2832 * i / k; b2(x + (int)(cos(a) * rnd(5, SIZE(90)))); b2(y + (int)(sin(a) * rnd(5, SIZE(90)))); } return; }
         case 9: begin(PRIM_CIRCLE); b2(x); b2(y); b2(r); b1(rnd(0, 9)); break;
-        case 10: begin(PRIM_ELLIPSE); b2(x); b2(y); b2(r + 1); b2(rnd(1, 90)); b1(rnd(0, 9)); break;
+        case 10: begin(PRIM_ELLIPSE); b2(x); b2(y); b2(r + 1); b2(rnd(1, SIZE(90))); b1(rnd(0, 9)); break;
         case 11: begin(PRIM_RECT_ROUNDED); b2(x); b2(y); b2(w); b2(h); b1(rnd(0, 30)); b1(rnd(0, 9)); break;
         case 12: begin(PRIM_ARC); b2(x); b2(y); b2(r); b2(rnd(0, 400)); b2(rnd(0, 400)); b1(rnd(0, 9)); break;
         default: begin(PRIM_LINE); b2(rnd(-30, W + 30)); b2(rnd(-30, H + 30)); b2(x); b2(y); b1(rnd(1, 7)); break;
@@ -111,7 +119,7 @@ static void shape(int kind, uint16_t c) {
 // as overwriting, and drawing twice with XOR restores what was there.
 static void t_shapes(void) {
     static uint32_t plain[sizeof fb / 4];
-    for (int i = 0; i < 2600; i++) {
+    for (int i = 0; i < RUNS(2600); i++) {
         const int kind = i % KINDS;
         const uint16_t c = color();
         what = names[kind];
@@ -142,8 +150,8 @@ static void t_shapes(void) {
 
 // Borders have the requested width all around, without holes
 static void t_borders(void) {
-    for (int i = 0; i < 600; i++) {
-        const int r = rnd(5, 110), bw = rnd(1, 8) % (r - 1) + 1, cx = rnd(0, W - 1), cy = rnd(0, H - 1), arc = i % 3 == 2;
+    for (int i = 0; i < RUNS(600); i++) {
+        const int r = rnd(5, SIZE(110)), bw = rnd(1, 8) % (r - 1) + 1, cx = rnd(0, W - 1), cy = rnd(0, H - 1), arc = i % 3 == 2;
         const int start = rnd(0, 359), span = rnd(5, 355), wide = i % 3 == 1 ? 3 * r / 2 : r;
         const double pi = acos(-1);
         what = arc ? "arc's border" : wide != r ? "ellipse's border" : "circle's border";
@@ -196,7 +204,7 @@ static void t_flood(void) {
     static uint8_t seen[W * H];
     static int queue[W * H];
     what = "flood fill";
-    for (int i = 0; i < 700; i++) {
+    for (int i = 0; i < RUNS(700); i++) {
         const uint16_t mask = all_bits(), two[2] = { color(), color() };
         clear();
         for (int k = rnd(0, 30); k > 0; k--) { shape(rnd(0, KINDS - 1), two[k & 1]); draw(); }
@@ -226,7 +234,7 @@ static void t_flood(void) {
 }
 
 static void t_curves(void) {
-    for (int i = 0; i < 400; i++) {
+    for (int i = 0; i < RUNS(400); i++) {
         const int cubic = i & 1, x0 = rnd(0, W - 1), y0 = rnd(0, H - 1), x1 = rnd(0, W - 1), y1 = rnd(0, H - 1);
         what = cubic ? "cubic curve" : "quadratic curve";
         begin(cubic ? PRIM_BEZIER_CUBIC : PRIM_BEZIER_QUAD);
@@ -240,8 +248,8 @@ static void t_curves(void) {
 }
 
 static void t_gradients(void) {
-    for (int i = 0; i < 300; i++) {
-        const int vertical = i & 1, dither = i / 2 % 3, w = rnd(4, 200), h = rnd(4, 200), x = rnd(0, W - w), y = rnd(0, H - h);
+    for (int i = 0; i < RUNS(300); i++) {
+        const int vertical = i & 1, dither = i / 2 % 3, w = rnd(4, SIZE(200)), h = rnd(4, SIZE(200)), x = rnd(0, W - w), y = rnd(0, H - h);
         const uint16_t a = color(), b = color();
         float from[3], to[3];
         effect_unpack(a, from); effect_unpack(b, to);
@@ -272,7 +280,7 @@ static void t_gradients(void) {
 }
 
 static void t_regions(void) {
-    for (int i = 0; i < 400; i++) {
+    for (int i = 0; i < RUNS(400); i++) {
         what = "scroll";
         const int wrap = i & 1, dx = rnd(0, 9) ? rnd(-W, W) : 0, dy = rnd(0, 9) ? rnd(-H, H) : 0;
         const uint16_t fill = color();
@@ -292,7 +300,7 @@ static void t_regions(void) {
             if (px(fb, x, y) != px(copy, in ? sx : x, in ? sy : y)) { CHECK(0, "overlapping copy wrong at %d,%d", x, y); break; }
         }
         what = "wrapping copy";
-        const int ww = rnd(0, 5) ? rnd(1, W) : rnd(W, 400), hh = rnd(0, 3) ? rnd(1, H) : rnd(H - 2, 300), xx = rnd(-400, 400), yy = rnd(-300, 300), ox = rnd(-400, 400), oy = rnd(0, 4) ? rnd(-300, 300) : yy;
+        const int ww = rnd(0, 5) ? rnd(1, W) : rnd(W, W + 80), hh = rnd(0, 3) ? rnd(1, H) : rnd(H - 2, H + 60), xx = rnd(-W - 80, W + 80), yy = rnd(-H - 60, H + 60), ox = rnd(-W - 80, W + 80), oy = rnd(0, 4) ? rnd(-H - 60, H + 60) : yy;
         noise(); n = 0; b2(ox); b2(oy); b2(ww); b2(hh); b2(xx); b2(yy); b1(1); handle_copy_region(p, n);
         for (int k = 0; k < W * H; k++) {
             const int x = k % W, y = k / W, rx = ((x - xx) % W + W) % W, ry = ((y - yy) % H + H) % H;
@@ -355,7 +363,7 @@ static void t_sprites(void) {
     static uint8_t img[130 * 130 * 2], rle[130 * 130 * 4], vram[70000];
     const uint32_t b = g_fb_bpp == 16 ? 2 : 1;
     gpu_system_config(b == 2 ? GPU_PROFILE_320x240_16BPP : GPU_PROFILE_320x240_DOUBLE, 0);
-    for (int i = 0; i < 300; i++) {
+    for (int i = 0; i < RUNS(300); i++) {
         const int w = rnd(1, 130), h = rnd(1, 130), x = rnd(0, W - w), y = rnd(0, H - h), smooth = rnd(0, 40);
         for (uint32_t k = 0; k < (uint32_t)(w * h); k++) for (uint32_t q = 0; q < b; q++) img[k * b + q] = k && rnd(0, 40) < smooth ? img[(k - 1) * b + q] : (uint8_t)rnd(0, 255);
         const uint32_t size = (uint32_t)(w * h) * b, packed = pack(rle, img, (uint32_t)(w * h), b);
@@ -380,7 +388,7 @@ static void t_sprites(void) {
 
 static void t_tiles(void) {
     static uint8_t vram[40000];
-    for (int i = 0; i < 300; i++) {
+    for (int i = 0; i < RUNS(300); i++) {
         const int b = g_fb_bpp == 16 ? 2 : 1, tw = rnd(1, 20), th = rnd(1, 20), cols = rnd(1, 30), rows = rnd(1, 30), tiles = 12, sx = rnd(-500, 500), sy = rnd(-500, 500);
         const uint32_t map = (uint32_t)(tw * th * tiles * b);
         for (unsigned k = 0; k < map; k++) vram[k] = (uint8_t)rnd(0, 3);
@@ -485,7 +493,7 @@ static uint8_t *batch_send(uint8_t *buf, uint32_t len) {
 static void t_images(void) {
     static uint8_t vram[200000];
     static const uint8_t formats[5] = { GPU_IMAGE_RGB332, GPU_IMAGE_RGB565, GPU_IMAGE_RGB565A8, GPU_IMAGE_A8, GPU_IMAGE_A4 };
-    for (int i = 0; i < 2500; i++) {
+    for (int i = 0; i < RUNS(2500); i++) {
         vram_init(vram, sizeof vram);
         for (unsigned k = 0; k < sizeof vram; k += 4) { const uint32_t r = (uint32_t)rnd(0, 0x7fffffff) * 3u; memcpy(vram + k, &r, 4); }
         const bool batched = rnd(0, 1);
@@ -501,7 +509,7 @@ static void t_images(void) {
         const int screen = rnd(0, 1), tw = screen ? W : rnd(1, 200), th = screen ? H : rnd(1, 100), tbpp = screen ? g_fb_bpp : rnd(1, 2) * 8;
         const uint32_t target = 120000;
         noise();
-        static uint8_t before[200000];
+        static uint8_t before[sizeof fb > 200000 ? sizeof fb : 200000];
         if (!screen) gpu_set_render_target(target, (uint16_t)tw, (uint16_t)th, tbpp == 16 ? GPU_PIXEL_FORMAT_RGB565 : GPU_PIXEL_FORMAT_RGB332);
         gpu_batch_flush();
         CHECK(!memcmp(vram + 150000, data, sent), "%u bytes damaged", sent);
@@ -519,7 +527,7 @@ static void t_images(void) {
         const uint8_t opacity = (uint8_t)(rnd(0, 1) ? 255 : rnd(1, 254));
         const uint16_t c = color();
         const uint16_t c565 = tbpp == 16 ? c : numbers ? g_palette[c] : up((uint8_t)c);
-        int x = rnd(-40, tw), y = rnd(-30, th), w = scaled ? rnd(1, 330) : m.w, h = scaled ? rnd(1, 200) : m.h;
+        int x = rnd(-40, tw), y = rnd(-30, th), w = scaled ? rnd(1, SIZE(330)) : m.w, h = scaled ? rnd(1, SIZE(200)) : m.h;
         int flags = rnd(0, 3) * GPU_IMAGE_HFLIP | rnd(0, 1) * GPU_IMAGE_SMOOTH;
         gpu_transform_t t = { m.w * 65536 / w / 2, m.h * 65536 / h / 2, m.w * 65536 / w, 0, 0, m.h * 65536 / h };
         if (turned) t = (gpu_transform_t){ rnd(-9, 9) * 65536 + rnd(0, 65535), rnd(-9, 9) * 65536 + rnd(0, 65535), rnd(-90000, 90000), rnd(-90000, 90000), rnd(-90000, 90000), rnd(-90000, 90000) };
@@ -579,7 +587,7 @@ static void t_images(void) {
         gpu_set_render_target_screen();
         CHECK(g_fb_back == (uint8_t *)fb && g_fb_width == W, "not back at the screen");
     }
-    CHECK(collected > 100, "nothing was sent in batches");
+    CHECK(collected > RUNS(100), "nothing was sent in batches");
 }
 
 // Dithering an RGB565 image down to RGB332 keeps its colour on average, as far
