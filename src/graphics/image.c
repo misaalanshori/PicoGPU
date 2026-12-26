@@ -99,6 +99,17 @@ static void put_numbers(int x, int y, int n, const uint16_t *c, uint32_t solid, 
     for (int i = 0; i < 4; i++) {
         round_up[i] = g_state.dither_mode == DITHER_NONE ? 8 : g_state.dither_mode == DITHER_BAYER2 ? (uint8_t)((bayer[y & 3][i] & 12) + 2) : bayer[y & 3][i];
     }
+    if (!c && !a && g_fb_bpp < 8 && n > 64 && weight(opa) - 1u < 31u) {
+        // One color over few others: there are not many results in a row
+        uint8_t result[4][16];
+        const uint32_t s = spread(solid), w = weight(opa);
+        for (uint32_t k = 0; k <= packed_mask(); k++) {
+            const uint32_t mixed = pack(mix(s, spread(g_palette[k]), w));
+            for (int i = 0; i < 4; i++) result[i][k] = (uint8_t)palette_number(mixed, round_up[i]);
+        }
+        for (uint32_t at = (uint32_t)x; at < (uint32_t)(x + n); at++) packed_put(row, at, result[at & 3u][packed_get(row, at)]);
+        return;
+    }
     for (int i = 0; i < n; i++) {
         const uint32_t at = (uint32_t)(x + i), w = weight(!a ? opa : opa == 255u ? a[i] : a[i] * opa >> 8);
         if (w == 0) continue;

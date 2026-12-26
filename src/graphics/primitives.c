@@ -582,6 +582,37 @@ typedef struct { int16_t x, y; } flood_pt_t;
 static flood_pt_t *const s_flood_stack = (flood_pt_t *)g_draw_scratch;
 _Static_assert(FLOOD_STACK_MAX * sizeof(flood_pt_t) <= sizeof(g_draw_scratch), "flood fill stack");
 
+// The first pixel of row y, from x on, that has the color (`same` false) or does not
+// have it (`same` true); `end` if there is none before.
+static int run_end(int x, int end, int y, uint32_t color, bool same) {
+    const uint8_t *const row = g_fb_back + (uint32_t)y * g_fb_stride;
+    if (g_fb_bpp == 16) {
+        const uint16_t *const pixel = (const uint16_t *)(const void *)row;
+        while (x < end && (pixel[x] == color) == same) x++;
+        return x;
+    }
+    if (!same) {
+        if (g_fb_bpp > 1) {
+            while (x < end && effect_read_pixel((int16_t)x, (int16_t)y) != color) x++;
+            return x;
+        }
+        color ^= 1u;  // the only other one
+    }
+    // Four bytes at a time where all their pixels have the color
+    const int      word    = 32 / g_fb_bpp;
+    const uint32_t pattern = (g_fb_bpp == 8 ? color : packed_byte(color)) * 0x01010101u;
+    while (x < end) {
+        if (x % word == 0) {
+            const uint32_t *w = (const uint32_t *)(const void *)(row + x * g_fb_bpp / 8);
+            while (x + word <= end && *w == pattern) { w++; x += word; }
+            if (x >= end) break;
+        }
+        if (effect_read_pixel((int16_t)x, (int16_t)y) != color) break;
+        x++;
+    }
+    return x;
+}
+
 static void prim_flood_fill(const uint8_t *p, uint16_t len) {
     if (len < 7) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
     const int16_t sx = rd16s(p+1), sy = rd16s(p+3);
@@ -609,17 +640,14 @@ static void prim_flood_fill(const uint8_t *p, uint16_t len) {
     while (depth > 0) {
         const flood_pt_t at = s_flood_stack[--depth];
         if (effect_read_pixel(at.x, at.y) != seed) continue;
-        int x0 = at.x, x1 = at.x;
-        while (x0 > left  && effect_read_pixel((int16_t)(x0 - 1), at.y) == seed) x0--;
-        while (x1 < right && effect_read_pixel((int16_t)(x1 + 1), at.y) == seed) x1++;
+        int x0 = at.x;
+        while (x0 > left && effect_read_pixel((int16_t)(x0 - 1), at.y) == seed) x0--;
+        const int x1 = run_end(at.x, right + 1, at.y, seed, true) - 1;
         effect_overwrite_hspan((int16_t)x0, (int16_t)x1, at.y, color);
         for (int y = at.y - 1; y <= at.y + 1; y += 2) {
             if (y < top || y > bottom) continue;
-            bool inside = false;
-            for (int x = x0; x <= x1; x++) {
-                const bool match = effect_read_pixel((int16_t)x, (int16_t)y) == seed;
-                if (match && !inside && depth < FLOOD_STACK_MAX) s_flood_stack[depth++] = (flood_pt_t){ (int16_t)x, (int16_t)y };
-                inside = match;
+            for (int x = x0; (x = run_end(x, x1 + 1, y, seed, false)) <= x1; x = run_end(x, x1 + 1, y, seed, true)) {
+                if (depth < FLOOD_STACK_MAX) s_flood_stack[depth++] = (flood_pt_t){ (int16_t)x, (int16_t)y };
             }
         }
     }
