@@ -1,0 +1,236 @@
+//! ESP32-S3 side of the link. The demo application and the host SDK are the
+//! real sources, compiled natively into a DLL; its Arduino / HAL calls land
+//! here and turn into pin waveforms against the emulated RP2350.
+
+use crate::sim::Sim;
+use crate::soc::*;
+use std::ffi::c_void;
+
+pub const NS: u64 = 1_000_000;
+
+#[repr(C)]
+pub struct HostApi {
+    ctx: *mut c_void,
+    digital_write: extern "C" fn(*mut c_void, i32, i32),
+    digital_read: extern "C" fn(*mut c_void, i32) -> i32,
+    delay_us: extern "C" fn(*mut c_void, u32),
+    micros: extern "C" fn(*mut c_void) -> u64,
+    spi: extern "C" fn(*mut c_void, *const u8, *mut u8, u32, u32, i32),
+    log: extern "C" fn(*mut c_void, *const u8, u32),
+    attach_te: extern "C" fn(*mut c_void, Option<extern "C" fn()>),
+}
+
+pub struct Host {
+    pub sim: Sim,
+    pub t: u64,
+    /// Scales every ESP32 software overhead (percent), for speed sweeps.
+    pub overhead_pct: u64,
+    rng: u64,
+    pub jitter: bool,
+    te_isr: Option<extern "C" fn()>,
+    te_seen: usize,
+    pub te_missed_short: u32,
+    pub te_isr_calls: u64,
+    pub log: Vec<(u64, String)>,
+    linebuf: String,
+    pub echo: bool,
+    pub t0: u64,
+    pub spi_bytes: u64,
+    pub hang: Option<String>,
+    /// Host hard deadline; when passed, HAL calls stop advancing.
+    pub deadline: u64,
+    /// Extra MISO sampling delay at the ESP32, fs (positive = later).
+    pub miso_sample_delay: i64,
+    /// Bit positions to corrupt (noise injection): flips MOSI on that bit index.
+    pub glitch: Option<Box<dyn FnMut(u64) -> bool>>,
+    pub bitno: u64,
+    pub undriven_reads: u64,
+}
+
+// ESP32 GPIO numbers used by the demo -> RP2350 GPIOs
+fn map(pin: i32) -> Option<u32> {
+    Some(match pin { 11 => PIN_MOSI, 12 => PIN_SCK, 13 => PIN_MISO, 10 => PIN_CS, 9 => PIN_DC, 8 => PIN_BUSY, 3 => PIN_TE, 4 => PIN_RESET, _ => return None })
+}
+
+impl Host {
+    pub fn new(sim: Sim) -> Host {
+        Host {
+            t: sim.now_fs, sim, overhead_pct: 100, rng: 0x9e37_79b9_7f4a_7c15, jitter: true, te_isr: None, te_seen: 0, te_missed_short: 0,
+            te_isr_calls: 0, log: vec![], linebuf: String::new(), echo: false, t0: 0, spi_bytes: 0, hang: None, deadline: u64::MAX,
+            miso_sample_delay: 0, glitch: None, bitno: 0, undriven_reads: 0,
+        }
+    }
+
+    pub fn seed(&mut self, s: u64) { self.rng = s.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1 }
+    fn rand(&mut self, n: u64) -> u64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        self.rng % n.max(1)
+    }
+
+    /// Spend ESP32 CPU time (ns nominal, scaled and jittered).
+    pub fn spend(&mut self, ns: u64) {
+        let mut d = ns * self.overhead_pct / 100;
+        if self.jitter { let j = self.rand(d / 4 + 1); d += j }
+        self.t += d * NS;
+    }
+
+    pub fn attach(&mut self) {
+        let s = &mut self.sim.soc;
+        s.ext_mask = 1 << PIN_MOSI | 1 << PIN_CS | 1 << PIN_SCK | 1 << PIN_DC | 1 << PIN_RESET;
+        s.ext_val = 1 << PIN_CS | 1 << PIN_DC | 1 << PIN_RESET;
+        let now = s.now;
+        s.update_pins(now);
+        self.t = self.sim.now_fs;
+    }
+
+    pub fn catch_up(&mut self) {
+        let w = self.sim.soc.p.wire_delay;
+        if self.t > w { let t = self.t - w; if t > self.sim.now_fs { self.sim.run_until(t) } }
+        if self.sim.fault().is_some() && self.hang.is_none() { self.hang = Some("GPU fault".into()) }
+        // TE interrupts: the ESP32 input synchroniser needs a pulse of >= 2 APB clocks.
+        while self.te_seen < self.sim.soc.te_log.len() {
+            let (t, up) = self.sim.soc.te_log[self.te_seen];
+            if up {
+                match self.sim.soc.te_log.get(self.te_seen + 1) {
+                    Some((e, _)) if e - t < 40 * NS => self.te_missed_short += 1,
+                    None if self.sim.now_fs - t < 40 * NS => break,
+                    _ => if let Some(f) = self.te_isr { self.te_isr_calls += 1; f() },
+                }
+            }
+            self.te_seen += 1;
+        }
+    }
+
+    fn pin(&mut self, p: u32, v: bool) {
+        let at = self.t + self.sim.soc.p.wire_delay;
+        self.sim.soc.push_host(at, HostEv::Pin(p, v));
+    }
+
+    pub fn dwrite(&mut self, pin: i32, v: bool) {
+        self.spend(120);
+        if let Some(p) = map(pin) { self.pin(p, v) }
+        self.catch_up();
+    }
+
+    pub fn dread(&mut self, pin: i32) -> bool {
+        self.spend(120);
+        self.catch_up();
+        map(pin).map_or(false, |p| self.sim.soc.pins >> p & 1 != 0)
+    }
+
+    /// Mode-0, MSB-first transfer the way Arduino-ESP32 does it: a transaction
+    /// preamble, then the 64-byte hardware FIFO refilled by software.
+    pub fn spi(&mut self, tx: Option<&[u8]>, mut rx: Option<&mut [u8]>, len: usize, hz: u32, per_byte: bool) {
+        let half = 1_000_000_000_000_000 / hz as u64 / 2;
+        let w = self.sim.soc.p.wire_delay;
+        self.spend(900);
+        let chunk = if per_byte { 1 } else { 64 };
+        let mut i = 0;
+        while i < len {
+            self.spend(if per_byte { 700 } else { 1100 });
+            let n = chunk.min(len - i);
+            self.sim.soc.miso_bits.clear();
+            self.sim.soc.miso_driven.clear();
+            let mut t = self.t;
+            for b in 0..n {
+                let v = tx.map_or(0, |x| x[i + b]);
+                for k in (0..8).rev() {
+                    let mut bit = v >> k & 1 != 0;
+                    self.bitno += 1;
+                    if let Some(g) = &mut self.glitch { if g(self.bitno) { bit = !bit } }
+                    self.sim.soc.push_host(t + w, HostEv::Pin(PIN_MOSI, bit));
+                    let rise = t + half;
+                    if rx.is_some() {
+                        self.sim.soc.push_host((rise as i64 - w as i64 + self.miso_sample_delay) as u64, HostEv::SampleMiso);
+                    }
+                    self.sim.soc.push_host(rise + w, HostEv::Pin(PIN_SCK, true));
+                    self.sim.soc.push_host(rise + half + w, HostEv::Pin(PIN_SCK, false));
+                    t = rise + half;
+                }
+            }
+            self.t = t;
+            self.sim.run_until(t + w);
+            if let Some(r) = rx.as_deref_mut() {
+                let bits = std::mem::take(&mut self.sim.soc.miso_bits);
+                for b in 0..n {
+                    let mut v = 0u8;
+                    for k in 0..8 { v = v << 1 | *bits.get(b * 8 + k).unwrap_or(&false) as u8 }
+                    r[i + b] = v;
+                }
+                self.undriven_reads += self.sim.soc.miso_driven.iter().filter(|d| !**d).count() as u64;
+            }
+            i += n;
+        }
+        self.t = self.t.max(self.sim.now_fs);
+        self.spi_bytes += len as u64;
+        self.spend(400);
+        self.catch_up();
+    }
+
+    pub fn delay_us(&mut self, us: u64) {
+        self.t += us * FS_PER_US;
+        self.catch_up();
+    }
+
+    pub fn api(&mut self) -> HostApi {
+        extern "C" fn dw(c: *mut c_void, p: i32, v: i32) { unsafe { (*(c as *mut Host)).dwrite(p, v != 0) } }
+        extern "C" fn dr(c: *mut c_void, p: i32) -> i32 { unsafe { (*(c as *mut Host)).dread(p) as i32 } }
+        extern "C" fn du(c: *mut c_void, u: u32) { unsafe { (*(c as *mut Host)).delay_us(u as u64) } }
+        extern "C" fn mi(c: *mut c_void) -> u64 { unsafe { let h = &mut *(c as *mut Host); h.spend(60); (h.t - h.t0) / FS_PER_US } }
+        extern "C" fn sp(c: *mut c_void, tx: *const u8, rx: *mut u8, n: u32, hz: u32, pb: i32) {
+            unsafe {
+                let h = &mut *(c as *mut Host);
+                let t = if tx.is_null() { None } else { Some(std::slice::from_raw_parts(tx, n as usize)) };
+                let r = if rx.is_null() { None } else { Some(std::slice::from_raw_parts_mut(rx, n as usize)) };
+                h.spi(t, r, n as usize, hz, pb != 0);
+            }
+        }
+        extern "C" fn lg(c: *mut c_void, p: *const u8, n: u32) {
+            unsafe {
+                let h = &mut *(c as *mut Host);
+                h.spend(2000);
+                let s = String::from_utf8_lossy(std::slice::from_raw_parts(p, n as usize)).to_string();
+                h.linebuf += &s;
+                while let Some(i) = h.linebuf.find('\n') {
+                    let l: String = h.linebuf.drain(..=i).collect();
+                    let l = l.trim_end().to_string();
+                    if h.echo { println!("  [{:9.3} ms] {}", h.t as f64 / FS_PER_MS as f64, l) }
+                    h.log.push((h.t, l));
+                }
+            }
+        }
+        extern "C" fn at(c: *mut c_void, f: Option<extern "C" fn()>) {
+            unsafe { let h = &mut *(c as *mut Host); h.catch_up(); h.te_seen = h.sim.soc.te_log.len(); h.te_isr = f }
+        }
+        HostApi { ctx: self as *mut Host as *mut c_void, digital_write: dw, digital_read: dr, delay_us: du, micros: mi, spi: sp, log: lg, attach_te: at }
+    }
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryA(name: *const u8) -> *mut c_void;
+    fn GetProcAddress(h: *mut c_void, name: *const u8) -> *mut c_void;
+    fn GetLastError() -> u32;
+}
+
+pub struct Demo {
+    h: *mut c_void,
+}
+
+impl Demo {
+    pub fn load(path: &str) -> Demo {
+        let p = std::fs::canonicalize(path).unwrap_or_else(|e| panic!("{}: {}", path, e));
+        let s = p.to_string_lossy().trim_start_matches(r"\\?\").to_string() + "\0";
+        let h = unsafe { LoadLibraryA(s.as_ptr()) };
+        assert!(!h.is_null(), "LoadLibrary({}) failed: {}", path, unsafe { GetLastError() });
+        Demo { h }
+    }
+    pub fn sym<T: Copy>(&self, name: &str) -> T {
+        let n = format!("{}\0", name);
+        let p = unsafe { GetProcAddress(self.h, n.as_ptr()) };
+        assert!(!p.is_null(), "demo DLL has no {}", name);
+        unsafe { std::mem::transmute_copy(&p) }
+    }
+}

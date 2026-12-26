@@ -1,0 +1,307 @@
+//! Virtual DVI sink. Measures every line and frame from decoded TMDS control
+//! symbols and declares a frame valid only when all timing is exact, the TMDS
+//! clock never paused, and the pins are driven correctly. Real monitors are
+//! more forgiving; if this one stays locked, timing is not the problem.
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mode {
+    pub name: &'static str,
+    pub w: u32,
+    pub h: u32,
+    pub htot: u32,
+    pub hsw: u32,
+    pub hoff: u32, // hsync leading edge -> first active pixel
+    pub vtot: u32,
+    pub vsw: u32,
+    pub voff: u32, // vsync leading line -> first active line
+    pub positive: bool,
+    pub khz: u32,
+}
+
+pub const M480: Mode = Mode { name: "640x480p60", w: 640, h: 480, htot: 800, hsw: 96, hoff: 144, vtot: 525, vsw: 2, voff: 35, positive: false, khz: 25_175 };
+pub const M720: Mode = Mode { name: "1280x720p60", w: 1280, h: 720, htot: 1650, hsw: 40, hoff: 260, vtot: 750, vsw: 5, voff: 25, positive: true, khz: 74_250 };
+
+#[derive(Clone, Debug)]
+pub struct Event {
+    pub t: u64,
+    pub what: String,
+}
+
+#[derive(Default, Clone)]
+pub struct Image {
+    pub w: u32,
+    pub h: u32,
+    pub px: Vec<u32>,
+    pub t: u64,
+    pub valid: bool,
+}
+
+pub struct Monitor {
+    pub pix_fs: u64,
+    pub lanes_ok: bool,
+    pub pads_ok: bool,
+    connected: bool,
+    pos: u64,
+    hs: bool,
+    vs: bool,
+    hs_idle: Option<bool>,
+    vs_idle: bool,
+    // current line
+    line_start: Option<u64>,
+    hs_end: u64,
+    act_start: u64,
+    act_n: u32,
+    // current frame
+    in_frame: bool,
+    lines: u32,
+    vs_lines: u32,
+    act_lines: u32,
+    first_act: u32,
+    vs_prev: bool,
+    problem: Option<String>,
+    pub mode: Option<Mode>,
+    pub ok: u64,
+    pub bad: u64,
+    pub run_ok: u64,
+    pub locked: bool,
+    pub events: Vec<Event>,
+    pub last_frame: u64,
+    pub first_ok: u64,
+    /// Longest stretch without a valid frame while locked was expected.
+    pub capture_req: bool,
+    pub capturing: bool,
+    cur: Image,
+    pub image: Option<Image>,
+    pub polarity_warned: bool,
+    pub polarity_ok: bool,
+    pub garbage_syms: u64,
+    /// Frame start times, for refresh-rate checks.
+    pub frame_times: Vec<u64>,
+}
+
+impl Monitor {
+    pub fn new() -> Monitor {
+        Monitor {
+            pix_fs: 0, lanes_ok: false, pads_ok: false, connected: false, pos: 0, hs: false, vs: false, hs_idle: None,
+            vs_idle: false, line_start: None, hs_end: 0, act_start: 0, act_n: 0, in_frame: false, lines: 0, vs_lines: 0,
+            act_lines: 0, first_act: 0, vs_prev: false, problem: None, mode: None, ok: 0, bad: 0, run_ok: 0, locked: false,
+            events: vec![], last_frame: 0, first_ok: 0, capture_req: false, capturing: false, cur: Image::default(), image: None,
+            polarity_warned: false, polarity_ok: true, garbage_syms: 0, frame_times: vec![],
+        }
+    }
+
+    fn log(&mut self, t: u64, what: String) {
+        if self.events.len() < 5000 { self.events.push(Event { t, what }) }
+    }
+
+    fn lose(&mut self, t: u64, why: &str) {
+        if self.locked {
+            self.locked = false;
+            self.log(t, format!("SIGNAL LOST: {}", why));
+        }
+        self.run_ok = 0;
+    }
+
+    fn fail(&mut self, why: String) {
+        if self.problem.is_none() { self.problem = Some(why) }
+    }
+
+    fn resync(&mut self) {
+        self.hs_idle = None;
+        self.line_start = None;
+        self.in_frame = false;
+        self.act_n = 0;
+        self.problem = None;
+        self.capturing = false;
+        self.mode = None;
+    }
+
+    pub fn signal_off(&mut self, t: u64, why: &str) {
+        self.lose(t, why);
+        self.resync();
+    }
+
+    pub fn set_connected(&mut self, on: bool, t: u64) {
+        if on != self.connected {
+            self.connected = on;
+            if !on { self.lose(t, "HSTX pins disconnected") }
+            self.resync();
+        }
+    }
+
+    pub fn clock_change(&mut self, t: u64) {
+        self.lose(t, "TMDS clock changed while running");
+        self.resync();
+    }
+
+    pub fn stall(&mut self, t: u64, gap: u64) {
+        self.fail(format!("HSTX FIFO underrun: TMDS clock stopped for {:.0} ns", gap as f64 / 1e6));
+        if self.locked { self.lose(t, &format!("HSTX FIFO underrun ({:.0} ns clock gap)", gap as f64 / 1e6)) }
+    }
+
+    pub fn garbage(&mut self, t: u64) {
+        self.garbage_syms += 1;
+        self.fail("garbage HSTX command".into());
+        self.lose(t, "pixel data executed as HSTX commands");
+    }
+
+    pub fn timeout(&mut self, now: u64) {
+        if self.locked && now.saturating_sub(self.last_frame) > 40_000_000_000_000 {
+            self.lose(now, "no complete frame for 40 ms");
+        }
+    }
+
+    fn end_line(&mut self, end: u64, t: u64) {
+        let Some(st) = self.line_start else { return };
+        let len = (end - st) as u32;
+        let hsw = (self.hs_end.max(st) - st) as u32;
+        if self.mode.is_none() && self.pix_fs != 0 {
+            let khz = 1_000_000_000_000 / self.pix_fs;
+            for m in [M480, M720] {
+                if (khz as i64 - m.khz as i64).abs() * 1000 < m.khz as i64 * 10 { self.mode = Some(m) }
+            }
+            if self.mode.is_none() { self.fail(format!("pixel clock {} kHz matches no mode", khz)) }
+        }
+        let vs = self.vs_prev != self.vs_idle;
+        if let Some(m) = self.mode {
+            if len != m.htot { self.fail(format!("line of {} px, expected {}", len, m.htot)) }
+            if hsw != m.hsw { self.fail(format!("hsync {} px wide, expected {}", hsw, m.hsw)) }
+            if self.act_n > 0 {
+                if self.act_n != m.w { self.fail(format!("{} active px, expected {}", self.act_n, m.w)) }
+                if (self.act_start - st) as u32 != m.hoff { self.fail(format!("active starts {} px after hsync, expected {}", self.act_start - st, m.hoff)) }
+            }
+        }
+        if self.in_frame {
+            if self.act_n > 0 {
+                if self.act_lines == 0 { self.first_act = self.lines }
+                self.act_lines += 1;
+            }
+            self.lines += 1;
+            if vs { self.vs_lines += 1 }
+            if self.lines > 2000 { self.fail("no vsync".into()); self.end_frame(t) }
+        }
+        self.act_n = 0;
+    }
+
+    fn end_frame(&mut self, t: u64) {
+        if let Some(m) = self.mode {
+            if self.lines != m.vtot { let l = self.lines; self.fail(format!("frame of {} lines, expected {}", l, m.vtot)) }
+            if self.vs_lines != m.vsw { let l = self.vs_lines; self.fail(format!("vsync {} lines, expected {}", l, m.vsw)) }
+            if self.act_lines != m.h { let l = self.act_lines; self.fail(format!("{} active lines, expected {}", l, m.h)) }
+            else if self.first_act != m.voff { let l = self.first_act; self.fail(format!("active video starts on line {}, expected {}", l, m.voff)) }
+            let hp = self.hs_idle == Some(false);
+            let vp = !self.vs_idle;
+            self.polarity_ok = hp == m.positive && vp == m.positive;
+            if !self.polarity_ok && !self.polarity_warned {
+                self.polarity_warned = true;
+                self.log(t, format!("note: {} sent with {}H/{}V sync, CEA-861 wants {}", m.name, if hp { '+' } else { '-' }, if vp { '+' } else { '-' }, if m.positive { "+/+" } else { "-/-" }));
+            }
+        }
+        if !self.lanes_ok { self.fail("TMDS lane mapping wrong".into()) }
+        if !self.pads_ok { self.fail("HSTX pads not fast-slew/12mA".into()) }
+        if !self.connected { self.fail("pins not connected".into()) }
+        self.last_frame = t;
+        if self.capturing {
+            self.cur.t = t;
+            self.cur.valid = self.problem.is_none();
+            self.image = Some(std::mem::take(&mut self.cur));
+            self.capturing = false;
+        }
+        match self.problem.take() {
+            None => {
+                self.ok += 1;
+                self.run_ok += 1;
+                if self.run_ok == 3 && !self.locked {
+                    self.locked = true;
+                    let m = self.mode.unwrap();
+                    self.first_ok = t;
+                    self.log(t, format!("LOCKED {} at {:.3} MHz", m.name, 1e9 / self.pix_fs as f64));
+                }
+            }
+            Some(p) => {
+                self.bad += 1;
+                self.lose(t, &p);
+                if self.run_ok == 0 && self.bad < 40 { self.log(t, format!("bad frame: {}", p)) }
+            }
+        }
+        if self.frame_times.len() < 100_000 { self.frame_times.push(t) }
+    }
+
+    fn start_frame(&mut self) {
+        self.in_frame = true;
+        self.lines = 0;
+        self.vs_lines = 0;
+        self.act_lines = 0;
+        self.first_act = 0;
+        if self.capture_req {
+            if let Some(m) = self.mode {
+                self.capture_req = false;
+                self.capturing = true;
+                self.cur = Image { w: m.w, h: m.h, px: vec![0xff00ff; (m.w * m.h) as usize], t: 0, valid: false };
+            }
+        }
+    }
+
+    #[inline]
+    pub fn raw(&mut self, t: u64, n: u32, w: u32) {
+        let (hs, vs) = match w & 0x3ff {
+            0x354 => (false, false),
+            0x0ab => (true, false),
+            0x154 => (false, true),
+            0x2ab => (true, true),
+            _ => {
+                self.garbage_syms += 1;
+                self.fail("invalid control symbol".into());
+                self.pos += n as u64;
+                return;
+            }
+        };
+        let c = |x: u32| matches!(x & 0x3ff, 0x354 | 0x0ab | 0x154 | 0x2ab);
+        if !c(w >> 10) || !c(w >> 20) { self.fail("invalid symbol on lane 1/2".into()) }
+        if let Some(idle) = self.hs_idle {
+            if hs != self.hs {
+                if hs != idle {
+                    // hsync leading edge: a line ends here
+                    self.end_line(self.pos, t);
+                    let was = self.vs_prev != self.vs_idle;
+                    let is = vs != self.vs_idle;
+                    if is && !was {
+                        if self.in_frame { self.end_frame(t) } else { self.problem = None }
+                        self.start_frame();
+                    }
+                    self.vs_prev = vs;
+                    self.line_start = Some(self.pos);
+                    self.hs_end = self.pos;
+                } else {
+                    self.hs_end = self.pos;
+                }
+            }
+        }
+        self.hs = hs;
+        self.vs = vs;
+        self.pos += n as u64;
+    }
+
+    #[inline]
+    pub fn pixels(&mut self, _t: u64, n: u32, c: u32) {
+        if self.act_n == 0 {
+            self.act_start = self.pos;
+            if self.hs_idle.is_none() {
+                // Sync is at its idle level right before active video.
+                self.hs_idle = Some(self.hs);
+                self.vs_idle = self.vs;
+                self.vs_prev = self.vs;
+            }
+        } else if self.act_start + self.act_n as u64 != self.pos {
+            self.fail("active video interrupted".into());
+        }
+        if self.capturing && self.act_lines < self.cur.h {
+            let y = self.act_lines;
+            for x in self.act_n..(self.act_n + n).min(self.cur.w) { self.cur.px[(y * self.cur.w + x) as usize] = c }
+        }
+        self.act_n += n;
+        self.pos += n as u64;
+    }
+
+    pub fn total(&self) -> u64 { self.ok + self.bad }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "picogpu-sim"
+version = "0.1.0"
+edition = "2021"
+description = "Runs the real PicoGPU firmware.elf on an emulated RP2350 and checks its timing"
+
+[[bin]]
+name = "picogpu-sim"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+debug = 1
+panic = "abort"
+lto = true
+codegen-units = 1
+
+[profile.dev]
+opt-level = 2
