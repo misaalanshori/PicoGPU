@@ -99,7 +99,7 @@ All features are enabled or disabled at compile time via `-D` flags in `platform
 | Flag | Default | Description |
 |---|---|---|
 | `CPU_SPEED_FAST` | `0` | `1` = 432 MHz @ 1.40 V (overclock). `0` = 384 MHz @ 1.30 V |
-| `SPI_MAX_HZ` | `24000000` | Fastest SPI clock accepted. Higher values leave less protection against ringing |
+| `SPI_MAX_HZ` | `40000000` | Fastest SPI clock accepted. Lower values protect better against ringing on long wires |
 | `GPU_LOG_COMMANDS` | `0` | Log every received command over USB serial (slow) |
 | `FEATURE_TARGET_RP2350` | `1` | RP2350 build — enables HSTX, hardware FPU paths |
 | `FEATURE_RGB565` | `1` | 16bpp profiles available |

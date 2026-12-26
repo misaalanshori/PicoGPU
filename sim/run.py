@@ -94,10 +94,10 @@ def tests(a):
         "cpu 2x slower": ["--slow", 100], "cpu 4x slower": ["--slow", 300], "flash +500 cycles": ["--flash-extra", 500],
         "dreq 10x slower": ["--dreq", 40], "30 more cycles per DMA start": ["--chain", 30], "fifo flush on EN=0": ["--fifo-flush"],
         "host 5x faster": ["--overhead", 20], "host 4x slower": ["--overhead", 400], "wire 20 ns": ["--wire", 20],
-        "SM_RESTART leaves OSR full": ["--osr-full"], "spi 24 MHz": ["--spi-mhz", 24], "read 20 MHz": ["--read-mhz", 20],
+        "SM_RESTART leaves OSR full": ["--osr-full"], "spi 40 MHz": ["--spi-mhz", 40], "read 20 MHz": ["--read-mhz", 20],
         # GPIO matrix and input delay make the ESP32 sample MISO early
         "MISO sampled 5 ns early": ["--miso-ns", -5], "MISO sampled 15 ns early": ["--miso-ns", -15],
-        "other cache evictions": ["--cache-seed", 99], "no floating-input erratum": ["--no-e9"], "serial port stuck": ["--serial-stuck"],
+        "other cache evictions": ["--cache-seed", 99], "no floating-input erratum": ["--no-e9"], "no DMA abort erratum": ["--no-e5"], "serial port stuck": ["--serial-stuck"],
     }
     for i, (n, o) in enumerate(margins.items()):
         yield f"margin: {n}", ["stress", "--seed", 7 + i, "--ms", 900, *o]
@@ -125,6 +125,7 @@ def tests(a):
     for cm in (10, 20, 30):
         for n, o in corners.items():
             yield f"wires {cm} cm: {n}", ["link", "--ms", 14, "--wires-cm", cm, "--wire-opt", o]
+            yield f"wires {cm} cm at 40 MHz: {n}", ["link", "--ms", 14, "--spi-mhz", 40, "--wires-cm", cm, "--wire-opt", o]
     for s in (1, 2, 3):
         yield f"stress on 20 cm wires {s}", ["stress", "--seed", s, "--ms", 250, "--wires-cm", 20, "--wire-opt", bundle]
     yield "hdmi eye", ["eye"]

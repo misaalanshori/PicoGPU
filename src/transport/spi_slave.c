@@ -26,13 +26,13 @@
 static uint s_rx_pc, s_tx_pc, s_flow_pc;
 #define FLOW_WAIT_RELEASE (s_flow_pc + 10u)  // the `pull block` instruction
 
-// Wires of 10-30 cm ring for 10-15 ns after every edge, and the ringing can
-// cross the input threshold again: one clock pulse would count as two. After
-// acting on an SCK edge the state machines therefore ignore SCK until just
-// before the opposite edge is due at the highest supported clock. The delay is
-// computed from clk_sys at init. A faster SPI_MAX_HZ leaves less protection.
+// Wires ring after every edge, and the ringing can cross the input threshold
+// again: one clock pulse would count as two. After acting on an SCK edge the
+// state machines therefore ignore SCK until just before the opposite edge is
+// due at the highest supported clock. The delay is computed from clk_sys at
+// init: 8 ns for 40 MHz. A lower SPI_MAX_HZ protects long wires better.
 #ifndef SPI_MAX_HZ
-  #define SPI_MAX_HZ 24000000u
+  #define SPI_MAX_HZ 40000000u
 #endif
 #define CS_BLANK 15u  // cycles; all the FLOW program's side-set leaves room for
 
@@ -245,7 +245,7 @@ void spi_slave_init(void) {
     if (blank > 16u) blank = 16u;
     // MOSI is sampled halfway through the high phase's blanking, when crosstalk
     // from the SCK edge has settled; the host changes it on the falling edge.
-    const uint32_t to_sample = blank > 3u ? blank / 2u : 1u;
+    const uint32_t to_sample = (blank + 1u) / 2u;
     const uint32_t to_fall   = blank > to_sample ? blank - to_sample : 1u;
 
     // --- RX: once CS is low: wait for SCK high, sample MOSI, wait for SCK low
@@ -285,18 +285,18 @@ void spi_slave_init(void) {
     // transactions and can never fight another device.
     //
     // CS runs between MOSI and SCK and picks up spikes from both. A spike must
-    // not end a packet, so CS has to read HIGH three more times, 8, 13 and 19
-    // cycles after it first did (20-50 ns). SCK edges are at least 20 ns apart
-    // and never at those intervals from each other for all three samples.
+    // not end a packet, so CS has to read HIGH three more times, 8, 11 and 14
+    // cycles after it first did (20-36 ns). At no clock up to 40 MHz do the
+    // spikes of successive SCK edges fall on all three, unless they last 8 ns.
     #define FLOW_OP(ins, miso_on, delay) \
         ((uint16_t)((ins) | pio_encode_sideset(1, (miso_on)) | pio_encode_delay(delay)))
     const uint16_t flow[] = {
         /* 0*/ FLOW_OP(pio_encode_wait_gpio(false, PIN_CS), 0, 0),
         /* 1*/ FLOW_OP(pio_encode_set(pio_pins, 1), 1, CS_BLANK),
         /* 2*/ FLOW_OP(pio_encode_wait_gpio(true, PIN_CS), 1, 7),
-        /* 3*/ FLOW_OP(pio_encode_jmp_pin(5), 1, 4),
+        /* 3*/ FLOW_OP(pio_encode_jmp_pin(5), 1, 2),
         /* 4*/ FLOW_OP(pio_encode_jmp(2), 1, 0),
-        /* 5*/ FLOW_OP(pio_encode_jmp_pin(7), 1, 5),
+        /* 5*/ FLOW_OP(pio_encode_jmp_pin(7), 1, 2),
         /* 6*/ FLOW_OP(pio_encode_jmp(2), 1, 0),
         /* 7*/ FLOW_OP(pio_encode_jmp_pin(9), 1, 0),
         /* 8*/ FLOW_OP(pio_encode_jmp(2), 1, 0),
