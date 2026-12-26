@@ -8,14 +8,14 @@ The host sends commands. The GPU draws. Your main MCU never touches a pixel.
 
 ## What It Is
 
-PicoGPU turns a Raspberry Pi Pico 2 into a standalone display controller. Connect it to a monitor via DVI/HDMI, connect your host MCU via SPI, and drive it using the [host SDK](host_sdk/).
+PicoGPU turns a Raspberry Pi Pico 2 into a standalone display controller. Connect it to a monitor via DVI/HDMI (with sound, if you like), connect your host MCU via SPI, and drive it using the [host SDK](host_sdk/).
 
 ```
 Your MCU  ──── SPI ────►  PicoGPU (RP2350)  ──── DVI/HDMI ────►  Monitor
               ◄──── MISO ─────                ◄──── BUSY/TE ─────
 ```
 
-**Current implementation status:** Phases 0–4 complete. Every output profile and demo scene passes the [timing simulator](sim/README.md), which runs the real firmware on a PC.
+**Current implementation status:** Phases 0–5 complete. Every output profile and demo scene passes the [timing simulator](sim/README.md), which runs the real firmware on a PC.
 
 With [scripts](#scripts), the host does not even have to send the drawing commands: the GPU runs a small program of yours at every display refresh.
 
@@ -80,7 +80,7 @@ pio run -e rp2350_fast     # build it
 Then hold BOOTSEL on the Pico 2 while plugging it in, and copy
 `.pio/build/rp2350_fast/firmware.uf2` to the drive named `RP2350`.
 
-The default `rp2350_fast` environment builds with all Phase 0–4 features enabled at 384 MHz / 1.30 V.
+The default `rp2350_fast` environment builds with all Phase 0–5 features enabled at 384 MHz / 1.30 V.
 
 ---
 
@@ -228,6 +228,12 @@ Dithering comes earlier: gradients compute colors with a fraction, and `effect_p
 
 No CPU code runs per line, so drawing, USB, flash access and interrupts cannot disturb the signal. A buffer flip rewrites the pixel addresses during vertical blanking, which leaves over 500 µs of slack. Output starts and stops on frame boundaries.
 
+With sound switched on (`AUDIO_CONFIG`) the signal is HDMI. `hdmi_audio.c` puts the samples into packets, 200 per frame, which some lines carry in their blanking. The command list of each such line is prepared once and only the packet inside it changes. Core 1 fills them about a millisecond ahead with low priority; if it is late, the sound has a glitch and the picture does not.
+
+### Off-Screen Drawing
+
+`target.c` can point all drawing code at an area of VRAM instead of the screen, also in another pixel format. `image.c` copies such areas and any other image back with scaling, rotation, opacity and alpha. That is what user interface libraries need; [PicoGPU_LVGL_Driver](#project-structure) uses it to draw LVGL's widgets.
+
 ### Memory Layout (typical, 320×240 double-buffer, 8bpp, no VM)
 
 ```
@@ -270,7 +276,7 @@ Power-on / RESET / SOFT_RESET
 | Core | Role |
 |---|---|
 | **Core 0** | Command processing: drains SPI ring buffer, parses packets, routes opcodes, executes draw commands, manages MISO responses |
-| **Core 1** | Two interrupts per frame: flips buffers and raises TE when vertical blanking starts, lowers TE when it ends. Runs scripts in parallel mode, otherwise asleep |
+| **Core 1** | Two interrupts per frame: flips buffers and raises TE when vertical blanking starts, lowers TE when it ends. Prepares sound packets. Runs scripts in parallel mode, otherwise asleep |
 
 `SWAP_BUFFERS` and `END_FRAME` set `g_state.swap_pending`; Core 1 flips the pointers at the next VBLANK. Until then, commands that draw wait, so the frame about to be shown is never overwritten.
 
@@ -328,7 +334,7 @@ picoGPU/
 │   │   ├── state/                  ← GPU state struct
 │   │   ├── transport/              ← SPI PIO slave, DMA ring, flow control
 │   │   ├── vm/                     ← Scripts: loading, scheduling, protection, functions
-│   │   └── hal/rp2350/             ← Display HAL, DMA scanout engine
+│   │   └── hal/rp2350/             ← Display HAL, DMA scanout engine, sound over HDMI
 │   ├── lib/pawn_amx/               ← Pawn interpreter (CompuPhase, Apache 2.0)
 │   ├── tools/                      ← Script compiler and include file
 │   ├── sim/                        ← PC simulator: runs firmware.elf, checks timing; ui/ shows it live
@@ -340,6 +346,8 @@ picoGPU/
 │       └── DOCS.md                 ← Full integration reference
 │
 ├── PicoGPU_Demo/                   ← Demo for the ESP32-S3 (separate repository)
+├── PicoGPU_LVGL_Driver/            ← LVGL on PicoGPU, for any host (separate repository)
+├── PicoGPU_LVGL_Demo/              ← LVGL demo for the ESP32-S3 (separate repository)
 ├── pico_hdmi/                      ← DVI/HDMI output library (fork, separate repository)
 ├── platform-raspberrypi/           ← Provides a build script (separate repository)
 └── pawn/                           ← Script compiler sources (separate repository)
@@ -373,3 +381,4 @@ The SDK is MCU-agnostic. Implement six HAL functions (`gpu_hal_spi_write`, `gpu_
 | 2 | ✅ Complete | Scissor stack, pixel formats, dither, blend, BEGIN/END_FRAME, frame stats, event buffer |
 | 3 | ✅ Complete | FPU primitives, named VRAM, display lists, region ops (copy/scroll/tilemap/9-patch/capture) |
 | 4 | ✅ Complete | Pawn scripts: load, exec, schedule on VBLANK / BEGIN_FRAME / END_FRAME; blocking, cooperative and parallel modes |
+| 5 | ✅ Complete | Off-screen drawing, images with alpha, scaling and rotation, smooth letters, sound over HDMI |

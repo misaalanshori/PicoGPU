@@ -39,6 +39,8 @@ The projects expect each other side by side:
 picoGPU/                    any name, any place
 ├── PicoGPU/                firmware for the RP2350, simulator
 ├── PicoGPU_Demo/           demo for the ESP32-S3
+├── PicoGPU_LVGL_Driver/    optional: LVGL on PicoGPU
+├── PicoGPU_LVGL_Demo/      optional: LVGL demo for the ESP32-S3
 ├── pico_hdmi/              HDMI library (fork)
 ├── platform-raspberrypi/   a build script of the firmware comes from here
 └── pawn/                   script compiler sources (simulator and own scripts)
@@ -91,7 +93,7 @@ normal: until then the chip mostly sleeps, and a sleeping chip is quick to simul
 python sim/run.py
 ```
 
-Takes about three minutes and must end with something like `169/169 passed`, with
+Takes about three minutes and must end with something like `196/196 passed`, with
 both numbers the same. Do this before flashing.
 
 ### Look at one scene
@@ -193,6 +195,16 @@ the Pico 2 `2E8A:...`. Without `--upload-port`, PlatformIO may pick the wrong bo
 If the upload cannot connect: hold **BOOT**, press **RST** once, release **BOOT**,
 and upload again.
 
+### Flash the LVGL demo instead
+
+The same wiring runs a user interface made with LVGL, with sound over HDMI. The
+README of `PicoGPU_LVGL_Demo` explains it:
+
+```powershell
+cd ..\PicoGPU_LVGL_Demo
+pio run -e esp32s3 -t upload --upload-port COM10
+```
+
 ### Measure the GPU's speed
 
 ```powershell
@@ -222,7 +234,7 @@ power-up before it starts.
 GPU log, once it is ready (parts of the log can be missing, it never waits for the PC):
 
 ```
-[GPU]  v1.2.0  GPU_LOGGING=ON
+[GPU]  v1.3.0  GPU_LOGGING=ON
 [GPU] [main] Core 1 launched. GPU state = UNINITIALIZED. Waiting for SYSTEM_CONFIG.
 ```
 
@@ -232,8 +244,8 @@ ESP32 log:
 [DEMO] RESET complete, GPU ready: YES
 [DEMO] [LINK] Fastest error-free: write 40.0 MHz, read 26.7 MHz
 [DEMO] [LINK] Using: write 20.0 MHz, read 8.0 MHz
-[DEMO] Firmware version: 1.2.0
-[DEMO] Capabilities: 0x000DF867
+[DEMO] Firmware version: 1.3.0
+[DEMO] Capabilities: 0x003DF867
 ```
 
 The fastest clocks depend on your wires. 20 MHz or more for writing is good.

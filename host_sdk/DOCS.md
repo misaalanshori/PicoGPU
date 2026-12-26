@@ -38,6 +38,7 @@
 29. [Integration Patterns and Recipes](#29-integration-patterns-and-recipes)
 30. [Known Limitations and Caveats](#30-known-limitations-and-caveats)
 31. [Wire-Format Quick Reference](#31-wire-format-quick-reference)
+32. [Sound over HDMI](#32-sound-over-hdmi)
 
 ---
 
@@ -280,6 +281,8 @@ Both hardware RESET (GP7 active LOW) and `SOFT_RESET` (opcode `0x11`) return the
 - Protocol parser state
 - Display list recording session (if any)
 - Scheduled VM procedures (if any)
+- Render target → the screen
+- Sound → off (the signal is DVI again)
 
 **QSPI flash is never touched by RESET.**
 
@@ -460,6 +463,30 @@ Sends up to 4096 bytes once, without retrying, and reports whether the GPU recei
 ### 8.3 BUSY During INITIALIZING
 
 When the host sends `SYSTEM_CONFIG`, BUSY goes HIGH for the full duration of the INITIALIZING sequence (PLL retuning + arena reset + DVI restart). This can take tens of milliseconds. The SDK's `gpu_system_config()` waits up to 5 seconds.
+
+### 8.4 Batches — Many Commands in One Transfer
+
+*Firmware 1.3.0 or newer.*
+
+```c
+void gpu_batch_begin(uint8_t *buf, uint32_t size, gpu_batch_send_t send);
+void gpu_batch_flush(void);
+void gpu_batch_end(void);
+```
+
+Every packet on its own costs the host a look at BUSY, two edges on CS and the start of an SPI transfer. That takes longer than the 20 bytes of a typical drawing command. Between `gpu_batch_begin()` and `gpu_batch_end()` commands are collected in `buf` and sent together when it is full or when you call `gpu_batch_flush()`. No other call changes.
+
+```c
+static uint8_t buf[GPU_BATCH_MAX];
+gpu_batch_begin(buf, sizeof buf, NULL);  // NULL: send with the gpu_hal_* functions
+for (int i = 0; i < 500; i++) gpu_fill_rect(x[i], y[i], 8, 8, color[i]);
+gpu_batch_flush();                       // nothing appears before this
+```
+
+- Queries and `gpu_system_config()` send what has been collected first, so their answers are right.
+- `size` is at most `GPU_BATCH_MAX` (4102) bytes. A command that is longer than the buffer is sent on its own.
+- If a transfer is damaged on the wire, **the rest of its commands is lost**, not only one. `gpu_get_link_errors()` ([section 18.8](#188-damaged-transfers)) tells whether that happened.
+- `send` can start a DMA transfer and return a second buffer, so the host computes while the bytes go out. With `len = 0` it must wait until everything has been sent. `PicoGPU_LVGL_Driver/src/port/lv_picogpu_esp32.c` does this for the ESP32-S3.
 
 ---
 
@@ -808,6 +835,18 @@ Barycentric color interpolation — each vertex has its own color. The interior 
 
 **Payload:** `[0x0F][x0(2)][y0(2)][c0(2)][x1(2)][y1(2)][c1(2)][x2(2)][y2(2)][c2(2)]` — 19 bytes.
 
+### 11.18 Transparent Rectangle
+
+*Firmware 1.3.0 or newer. Check `GPU_CAP_SURFACES`.*
+
+```c
+void gpu_blend_rect(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t color, uint8_t opacity);
+```
+
+Mixes `color` with what is there. `opacity` goes from 0 (nothing) to 255 (`GPU_OPAQUE`). Ignores the blend mode.
+
+**Opcode `0x36`, payload:** `[x(2)][y(2)][w(2)][h(2)][color(2)][opacity(1)]` — 11 bytes.
+
 ---
 
 ## 12. Sprite and Blit Operations
@@ -959,6 +998,48 @@ The captured data is stored in the profile's native pixel format. VRAM size cons
 
 **Payload:** `[src_x(2)][src_y(2)][w(2)][h(2)][vram_offset(4)]` — 12 bytes.
 
+### 12.7 `DRAW_IMAGE` — Images with Transparency, Scaling and Rotation
+
+*Firmware 1.3.0 or newer. Check `GPU_CAP_SURFACES`.*
+
+```c
+void gpu_draw_image(const gpu_image_t *img);
+```
+
+Draws an image from VRAM at any size, with an opacity, and with an alpha value for each pixel if it has one.
+
+```c
+const gpu_image_t img = {
+    .x = 40, .y = 30, .w = 128, .h = 128,       // place and size on the screen
+    .offset = 0, .src_w = 64, .src_h = 64,      // the image in VRAM: scaled 2x here
+    .format = GPU_IMAGE_RGB565A8,
+    .flags = GPU_IMAGE_SMOOTH,
+    .opacity = GPU_OPAQUE,
+};
+gpu_draw_image(&img);
+```
+
+| `format` | In VRAM |
+|---|---|
+| `GPU_IMAGE_RGB332` | One byte per pixel |
+| `GPU_IMAGE_RGB565` | Two bytes per pixel, low byte first |
+| `GPU_IMAGE_RGB565A8` | All RGB565 rows, then one byte of alpha for each pixel |
+| `GPU_IMAGE_A8` | One byte of alpha per pixel, drawn in `color` |
+| `GPU_IMAGE_A4` | Two pixels per byte, the left one in the high bits, drawn in `color`. Rows start on a byte |
+
+| `flags` | Effect |
+|---|---|
+| `GPU_IMAGE_HFLIP`, `GPU_IMAGE_VFLIP` | Mirrored |
+| `GPU_IMAGE_SMOOTH` | Mixes neighbouring pixels when scaling or rotating; slower |
+| `GPU_IMAGE_NO_TEAR` | Waits with each part until the display is elsewhere. For copies onto a screen without a second buffer |
+
+- The image's format does not have to be the screen's. RGB565 images on an 8bpp target use the dither mode.
+- `stride` is the distance from one row to the next in bytes, so that a part of a larger picture can be drawn; 0 means no gaps.
+- `transform` turns the image: it says where in the image the top left pixel of the target rectangle comes from, and how far that moves for each step to the right and down, in 1/65536 pixels. Outside of the image nothing is drawn, and its edges become soft.
+- Ignores the blend mode and the chroma key.
+
+**Opcode `0x54`, payload:** `[x(2)][y(2)][w(2)][h(2)][offset(4)][src_w(2)][src_h(2)][stride(2)][format(1)][flags(1)][opacity(1)][color(2)]` — 23 bytes; with bit 7 of `flags` followed by `[u(4)][v(4)][ux(4)][vx(4)][uy(4)][vy(4)]` — 47 bytes.
+
 ---
 
 ## 13. Text Rendering
@@ -1016,6 +1097,19 @@ gpu_render_text(tx, ty, 0, 0xFFFF, 1, my_string);
 
 If `font_id` is invalid, the response is all zeros and `GET_STATUS` returns `ERR_INVALID_PARAM`.
 
+### 13.3 Smooth Fonts of Your Own — `gpu_draw_glyphs()`
+
+*Firmware 1.3.0 or newer. Check `GPU_CAP_SURFACES`.*
+
+```c
+void gpu_draw_glyphs(uint16_t color, uint8_t opacity, uint8_t format,
+                     const gpu_glyph_t *glyphs, uint16_t count);
+```
+
+Draws any number of small alpha bitmaps from VRAM in one colour. Upload each letter once with `gpu_upload_vram()`, as `GPU_IMAGE_A4` or `GPU_IMAGE_A8`; after that a letter costs 10 bytes. Each entry has a place, a size of up to 255×255 and the offset in VRAM.
+
+**Opcode `0x61`, payload:** `[color(2)][opacity(1)][format(1)]`, then for each letter `[x(2)][y(2)][w(1)][h(1)][offset(4)]`.
+
 ---
 
 ## 14. Framebuffer and Buffer Management
@@ -1055,9 +1149,36 @@ void te_irq_handler(void) {
 
 The VBLANK window is approximately:
 - **640×480@60:** ~1.4 ms (45 lines × 31.8 µs/line)
-- **1280×720@60:** ~0.67 ms (30 lines × 22.2 µs/line)
+- **1280×720@60:** ~0.69 ms (31 lines × 22.2 µs/line)
 
 For single-buffer profiles, budget your frame to fit within this window for tear-free output.
+
+### 14.4 Drawing Off-Screen — `gpu_set_render_target()`
+
+*Firmware 1.3.0 or newer. Check `GPU_CAP_SURFACES`.*
+
+```c
+void gpu_set_render_target(uint32_t offset, uint16_t w, uint16_t h, uint8_t format);
+void gpu_set_render_target_screen(void);
+```
+
+From the first call on all drawing commands draw into `w` × `h` pixels of VRAM instead of the screen, with (0, 0) at its top left corner. The second call goes back.
+
+```c
+gpu_set_render_target(0, 200, 100, GPU_PIXEL_FORMAT_RGB565);
+draw_panel();
+gpu_set_render_target_screen();
+gpu_draw_image(&(gpu_image_t){ .x = 20, .y = 20, .w = 200, .h = 100, .offset = 0, .src_w = 200, .src_h = 100,
+                               .format = GPU_IMAGE_RGB565, .flags = GPU_IMAGE_NO_TEAR, .opacity = GPU_OPAQUE });
+```
+
+- With `GPU_IMAGE_NO_TEAR` this gives flicker-free drawing on profiles without a second buffer: nobody sees the panel while it is put together. This is how `PicoGPU_LVGL_Driver` works.
+- The format can differ from the screen's, for example RGB565 with an 8bpp profile. Colours are then given in the format of the target.
+- `offset` must be a multiple of 4, `w` at most 640.
+- Both calls remove all clip rectangles. A swap of the screen's buffers still works meanwhile.
+- Scripts have a target of their own.
+
+**Opcode `0x23`, payload:** `[offset(4)][w(2)][h(2)][format(1)]` — 9 bytes, or nothing for the screen.
 
 ---
 
@@ -1348,6 +1469,18 @@ bool gpu_get_vm_state(uint8_t *state, uint8_t *heap_pct);
 | `GPU_VM_LOADED` (2) | Script loaded and ready |
 
 `heap_pct` is the share of the VM heap that the script and its stack occupy, 0–100. See [section 26](#26-scripts--pawn-vm).
+
+### 18.8 Damaged Transfers
+
+*Firmware 1.3.0 or newer.*
+
+```c
+uint32_t gpu_get_link_errors(void);
+```
+
+The number of transfers that arrived damaged since the GPU was switched on. The commands in them were not executed. Ask now and then, and draw everything again if the number has changed. `gpu_get_status()` does not tell reliably, because the next good command replaces the error.
+
+**Response:** 4 bytes.
 
 ---
 
@@ -1811,6 +1944,8 @@ if (caps & GPU_CAP_NAMED_VRAM)      { /* Named VRAM slot management available */
 if (caps & GPU_CAP_DITHERING)       { /* SET_DITHER_MODE available */ }
 if (caps & GPU_CAP_EVENT_BUFFER)    { /* GET_EVENTS available */ }
 if (caps & GPU_CAP_FRAME_STATS)     { /* GET_FRAME_STATS available after ENABLE_FRAME_STATS */ }
+if (caps & GPU_CAP_SURFACES)        { /* Render targets, DRAW_IMAGE, DRAW_GLYPHS, BLEND_RECT */ }
+if (caps & GPU_CAP_AUDIO)           { /* Sound over HDMI */ }
 ```
 
 ### 27.1 Full Capabilities Bitmask
@@ -1833,6 +1968,8 @@ if (caps & GPU_CAP_FRAME_STATS)     { /* GET_FRAME_STATS available after ENABLE_
 | 16 | `GPU_CAP_EVENT_BUFFER` | Unsolicited event buffer and GET_EVENTS |
 | 18 | `GPU_CAP_VM_PARALLEL_CORE1` | VM_MODE_PARALLEL_CORE1 available |
 | 19 | `GPU_CAP_VM_COOPERATIVE` | VM_MODE_COOPERATIVE_CORE0 available |
+| 20 | `GPU_CAP_SURFACES` | Off-screen drawing, images with transparency (sections 11.18, 12.7, 13.3, 14.4) |
+| 21 | `GPU_CAP_AUDIO` | Sound over HDMI (section 32) |
 
 ---
 
@@ -2173,6 +2310,7 @@ All multi-byte integers are little-endian. All coordinates are signed 16-bit. Op
 | `0x20` | PUSH_CLIP_RECT | 8 | `[x(2)][y(2)][w(2)][h(2)]` |
 | `0x21` | POP_CLIP_RECT | 0 | *(empty)* |
 | `0x22` | SET_BLEND_MODE | 1 | `[mode(1)]` |
+| `0x23` | SET_RENDER_TARGET | 9 or 0 | `[offset(4)][w(2)][h(2)][format(1)]`; empty = the screen |
 
 ### Drawing Commands (opcode `0x30` with sub-opcode byte 0)
 
@@ -2204,11 +2342,14 @@ All multi-byte integers are little-endian. All coordinates are signed 16-bit. Op
 | Opcode | Name | Payload bytes | Format |
 |---|---|---|---|
 | `0x31` | FILL_SCREEN | 2 | `[color(2)]` |
+| `0x36` | BLEND_RECT | 11 | `[x(2)][y(2)][w(2)][h(2)][color(2)][opacity(1)]` |
 | `0x50` | BLIT_SPRITE | 7+N | `[x(2)][y(2)][w(1)][h(1)][rle(1)][pixels(N)]` |
 | `0x51` | DRAW_VRAM_SPRITE | 15 | `[x(2)][y(2)][w(2)][h(2)][offset(4)][flags(1)][palette(2)]` |
 | `0x52` | DRAW_9PATCH | 18 | `[offset(4)][sw(2)][sh(2)][cw(1)][ch(1)][dx(2)][dy(2)][dw(2)][dh(2)]` |
 | `0x53` | CAPTURE_REGION | 12 | `[sx(2)][sy(2)][w(2)][h(2)][vram_offset(4)]` |
+| `0x54` | DRAW_IMAGE | 23 or 47 | `[x(2)][y(2)][w(2)][h(2)][offset(4)][src_w(2)][src_h(2)][stride(2)][format(1)][flags(1)][opacity(1)][color(2)]`, with flag `0x80` + `[u(4)][v(4)][ux(4)][vx(4)][uy(4)][vy(4)]` |
 | `0x60` | RENDER_TEXT | 8+str+1 | `[x(2)][y(2)][font_id(1)][color(2)][scale(1)][text...][0x00]` |
+| `0x61` | DRAW_GLYPHS | 4+n×10 | `[color(2)][opacity(1)][format(1)]` + n × `[x(2)][y(2)][w(1)][h(1)][offset(4)]` |
 | `0x70` | SWAP_BUFFERS | 0 | *(empty)* |
 | `0x71` | SWAP_BUFFERS_IMM | 0 | *(empty)* |
 
@@ -2240,6 +2381,13 @@ All multi-byte integers are little-endian. All coordinates are signed 16-bit. Op
 | `0xA0` | SET_CHROMA_KEY | 2 | `[color(2)]` |
 | `0xA1` | ENABLE_TRANSPARENCY | 1 | `[enable(1)]` |
 
+### Sound
+
+| Opcode | Name | Payload bytes | Format |
+|---|---|---|---|
+| `0xB0` | AUDIO_CONFIG | 3 | `[rate(2)][channels(1)]`; rate 0 = off |
+| `0xB1` | AUDIO_WRITE | n×2 | `[sample(2)]×n` |
+
 ### Query Responses (MISO)
 
 | Opcode | Name | Response bytes | Format |
@@ -2255,8 +2403,49 @@ All multi-byte integers are little-endian. All coordinates are signed 16-bit. Op
 | `0xE8` | GET_FRAME_STATS | 8 | `[render_ms(2)][peak_pct(1)][missed(1)][frame_count(4)]` |
 | `0xE9` | GET_EVENTS | 1+N×8 | `[count(1)][event_type(1)][reserved(1)][ts_ms(2)][payload(4)]×N` |
 | `0xEA` | GET_FONT_METADATA | 7 | `[char_w(2)][char_h(2)][baseline(2)][scalable(1)]`; query payload: `[font_id(1)]` |
+| `0xEB` | GET_LINK_ERRORS | 4 | `[count(uint32 LE)]` |
+| `0xEC` | GET_AUDIO_STATE | 8 | `[queued(2)][capacity(2)][underruns(4)]` |
 
 ---
+
+## 32. Sound over HDMI
+
+*Firmware 1.3.0 or newer. Check `GPU_CAP_AUDIO`.*
+
+```c
+void gpu_audio_config(uint16_t rate, uint8_t channels);
+void gpu_audio_write(const int16_t *samples, uint32_t count);
+bool gpu_audio_get_state(uint16_t *queued, uint16_t *capacity, uint32_t *underruns);
+```
+
+`gpu_audio_config()` switches sound on: 32000, 44100 or 48000 samples per second, one or two channels. A rate of 0 switches it off. `gpu_audio_write()` appends signed 16-bit samples to a buffer on the GPU, from which they are played at a constant speed.
+
+```c
+gpu_system_config(GPU_PROFILE_640x480_SINGLE, 0);  // switches sound off, so do this first
+gpu_audio_config(48000, 1);
+
+for (;;) {                                         // at least every 10 ms or so
+    uint16_t queued, capacity;
+    if (gpu_audio_get_state(&queued, &capacity, NULL)) {
+        int16_t s[1024];
+        const int n = min(capacity - queued, 1024);
+        make_sound(s, n);
+        gpu_audio_write(s, n);
+    }
+    draw_something();
+}
+```
+
+- `queued` and `capacity` are in samples per channel; the `count` of `gpu_audio_write()` includes both channels, which alternate.
+- What does not fit in the buffer is lost, so ask first.
+- Playing starts when a quarter of the capacity is queued. When the buffer runs empty there is silence until a quarter is queued again, and `underruns` goes up.
+- The buffer takes memory that the profile left over, up to 16 KB. On profile `0x02` there is room for 43 ms of mono at 48 kHz, on `0x03` with 32 kHz for only 16 ms. `gpu_audio_config()` fails with `ERR_OUT_OF_MEMORY` if there is no room at all, which happens if a script heap takes the rest.
+- The answer of `gpu_audio_get_state()` waits for all drawing that was sent before. If that takes too long, ask once a second and compute the rest from the time. Round so that you never send more than fits: a lost sample is a click.
+- Without sound the signal is DVI, with it HDMI. The monitor may go dark for a moment at the change.
+
+---
+
+*Document generated from PicoGPU---
 
 *Document generated from PicoGPU firmware v1.x and host_sdk source.*
 *For bug reports or corrections, see the project repository.*
