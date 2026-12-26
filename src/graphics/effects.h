@@ -39,6 +39,10 @@ void effect_blit_row(int x, int y, const uint8_t *src, int n);
 void     effect_unpack(uint16_t color, float ch[3]);
 uint16_t effect_pack(const float ch[3], int x, int y);
 
+// Pixels x0 to x1 of row y, whose channels start with ch[] and change by step[] from
+// one to the next. Uses g_draw_scratch.
+void effect_gradient_row(int x0, int x1, int y, const float ch[3], const float step[3]);
+
 // Framebuffer globals — defined in profiles.c, declared here for graphics code.
 extern uint8_t  *g_fb_back;
 extern uint8_t  *g_fb_front;

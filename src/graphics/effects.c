@@ -220,6 +220,41 @@ void effect_write_row(int x0, int x1, int y, const uint16_t *color, unsigned mas
     }
 }
 
+// Like effect_pack() and effect_write_pixel() for each of them, but much faster
+void effect_gradient_row(int x0, int x1, int y, const float ch[3], const float step[3]) {
+    enum { PART = 1024 };
+    uint16_t *const color = (uint16_t *)g_draw_scratch;
+    int max[3];
+    channel_max(max);
+    const bool rgb = max[1] != 0;
+    const unsigned r_at = g_fb_bpp == 16 ? 11 : g_fb_bpp == 8 ? 5 : 3, g_at = g_fb_bpp == 16 ? 5 : g_fb_bpp == 8 ? 2 : 1;
+    float round_up[4];
+    for (int x = 0; x < 4; x++) {
+        round_up[x] = g_state.dither_mode == DITHER_BAYER2 ? ((float)s_bayer2[y & 1][x & 1] + 0.5f) / 4.0f
+                    : g_state.dither_mode == DITHER_BAYER4 ? ((float)s_bayer4[y & 3][x] + 0.5f) / 16.0f : 0.5f;
+    }
+    float r = ch[0], g = ch[1], b = ch[2];
+    const float dr = step[0], dg = step[1], db = step[2];
+    #define ROUNDED(value, top) ({ int v_ = (int)((value) + up); v_ < 0 ? 0 : v_ > (top) ? (top) : v_; })
+    for (int from = x0; from <= x1;) {
+        const int end = (from | (PART - 1)) < x1 ? (from | (PART - 1)) : x1;
+        if (rgb) {
+            for (int x = from; x <= end; x++, r += dr, g += dg, b += db) {
+                const float up = round_up[x & 3];
+                color[x & (PART - 1)] = (uint16_t)(ROUNDED(r, max[0]) << r_at | ROUNDED(g, max[1]) << g_at | ROUNDED(b, max[2]));
+            }
+        } else {
+            for (int x = from; x <= end; x++, r += dr) {
+                const float up = round_up[x & 3];
+                color[x & (PART - 1)] = (uint16_t)ROUNDED(r, max[0]);
+            }
+        }
+        effect_write_row(from, end, y, color, PART - 1u);
+        from = end + 1;
+    }
+    #undef ROUNDED
+}
+
 void effect_blit_row(int x, int y, const uint8_t *src, int n) {
     if (y < 0 || y >= g_fb_height || x + n <= 0 || x >= g_fb_width) return;
     int16_t from = (int16_t)(x < 0 ? 0 : x), to = (int16_t)(x + n < g_fb_width ? x + n - 1 : g_fb_width - 1);

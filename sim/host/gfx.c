@@ -275,6 +275,23 @@ static void t_gradients(void) {
         what = "gradient triangle";
         begin(PRIM_TRIANGLE_GRADIENT); for (int k = 0; k < 3; k++) { b2(rnd(0, W - 1)); b2(rnd(0, H - 1)); b2(a); } clear(); draw();
         for (int k = 0; k < W * H; k++) if (px(fb, k % W, k / W) != 0 && px(fb, k % W, k / W) != a) { CHECK(0, "colour %x became %x", a, px(fb, k % W, k / W)); break; }
+        // Three colours: every pixel inside gets the weighted mean, no other one is drawn
+        int64_t tx[3], ty[3];
+        float tc[3][3];
+        begin(PRIM_TRIANGLE_GRADIENT);
+        for (int k = 0; k < 3; k++) { const uint16_t c = color(); tx[k] = rnd(-50, W + 50); ty[k] = rnd(-50, H + 50); effect_unpack(c, tc[k]); b2((int)tx[k]); b2((int)ty[k]); b2(c); }
+        noise(); draw();
+        const int64_t area = (ty[1] - ty[2]) * (tx[0] - tx[2]) + (tx[2] - tx[1]) * (ty[0] - ty[2]);
+        for (int k = 0; k < W * H; k++) {
+            const int64_t X = k % W, Y = k / W;
+            const int64_t n0 = (ty[1] - ty[2]) * (X - tx[2]) + (tx[2] - tx[1]) * (Y - ty[2]), n1 = (ty[2] - ty[0]) * (X - tx[2]) + (tx[0] - tx[2]) * (Y - ty[2]), n2 = area - n0 - n1;
+            const bool in = area > 0 ? n0 >= 0 && n1 >= 0 && n2 >= 0 : area < 0 && n0 <= 0 && n1 <= 0 && n2 <= 0;
+            if (!in) { if (px(fb, (int)X, (int)Y) != px(copy, (int)X, (int)Y)) { CHECK(0, "drawn outside at %d,%d", (int)X, (int)Y); break; } continue; }
+            effect_unpack(px(fb, (int)X, (int)Y), ch);
+            bool off = false;
+            for (int q = 0; q < 3; q++) off |= fabs(ch[q] - ((double)n0 * tc[0][q] + (double)n1 * tc[1][q] + (double)n2 * tc[2][q]) / (double)area) > (dither ? 1.01 : 0.51);
+            if (off) { CHECK(0, "wrong colour %x at %d,%d", px(fb, (int)X, (int)Y), (int)X, (int)Y); break; }
+        }
         g_state.dither_mode = 0;
     }
 }

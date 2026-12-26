@@ -156,9 +156,9 @@ void prim_triangle_gradient(const uint8_t *payload, uint16_t len) {
     int16_t  y2 = rd16s_fpu(payload + 15);
     uint16_t c2 = rd16u_fpu(payload + 17);
 
-    // Compute signed area denominator for barycentric coords
-    float denom = (float)((int64_t)(y1 - y2) * (x0 - x2) + (int64_t)(x2 - x1) * (y0 - y2));
-    if (denom == 0.0f) { coprocessor_set_error(ERR_OK); return; } // degenerate triangle
+    // Twice the signed area
+    int64_t area = (int64_t)(y1 - y2) * (x0 - x2) + (int64_t)(x2 - x1) * (y0 - y2);
+    if (area == 0) { coprocessor_set_error(ERR_OK); return; } // degenerate triangle
 
     float v0[3], v1[3], v2[3];
     effect_unpack(c0, v0);
@@ -177,19 +177,31 @@ void prim_triangle_gradient(const uint8_t *payload, uint16_t len) {
     if (xmax >= g_fb_width)  xmax = (int16_t)(g_fb_width - 1);
     if (ymax >= g_fb_height) ymax = (int16_t)(g_fb_height - 1);
 
-    // Same values as computing each pixel from scratch, one addition apart
+    // The weight of each corner times the area: 0 on the opposite edge, positive
+    // inside, and it changes by the same amount from one pixel of a row to the next.
+    const int sign = area < 0 ? -1 : 1;
+    area *= sign;
+    const int32_t d0 = sign * (y1 - y2), d1 = sign * (y2 - y0), d2 = sign * (y0 - y1);
+    float step[3];
+    for (int i = 0; i < 3; i++) step[i] = ((float)d0 * v0[i] + (float)d1 * v1[i] + (float)d2 * v2[i]) / (float)area;
     for (int py = ymin; py <= ymax; py++) {
-        int64_t n0 = (int64_t)(y1 - y2) * (xmin - x2) + (int64_t)(x2 - x1) * (py - y2);
-        int64_t n1 = (int64_t)(y2 - y0) * (xmin - x2) + (int64_t)(x0 - x2) * (py - y2);
-        for (int px = xmin; px <= xmax; px++, n0 += y1 - y2, n1 += y2 - y0) {
-            float w0 = (float)n0 / denom;
-            float w1 = (float)n1 / denom;
-            float w2 = 1.0f - w0 - w1;
-            if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
-            float ch[3];
-            for (int i = 0; i < 3; i++) ch[i] = w0 * v0[i] + w1 * v1[i] + w2 * v2[i];
-            effect_write_pixel((int16_t)px, (int16_t)py, effect_pack(ch, px, py));
+        const int64_t n0 = sign * ((int64_t)(y1 - y2) * (xmin - x2) + (int64_t)(x2 - x1) * (py - y2));
+        const int64_t n1 = sign * ((int64_t)(y2 - y0) * (xmin - x2) + (int64_t)(x0 - x2) * (py - y2));
+        const int64_t n[3] = { n0, n1, area - n0 - n1 };
+        const int32_t d[3] = { d0, d1, d2 };
+        int from = 0, to = xmax - xmin;  // where all three are positive
+        for (int i = 0; i < 3 && from <= to; i++) {
+            if (d[i] == 0) { if (n[i] < 0) to = -1; continue; }
+            const int64_t zero = n[i] / d[i];  // towards 0
+            if (d[i] > 0 && n[i] < 0)   { const int64_t first = (-n[i] + d[i] - 1) / d[i]; if (first > from) from = first > to ? to + 1 : (int)first; }
+            else if (d[i] < 0 && n[i] < 0) to = -1;
+            else if (d[i] < 0 && -zero < to) to = (int)-zero;
         }
+        if (from > to) continue;
+        float ch[3];
+        const float w0 = (float)(n[0] + (int64_t)from * d0), w1 = (float)(n[1] + (int64_t)from * d1), w2 = (float)(n[2] + (int64_t)from * d2);
+        for (int i = 0; i < 3; i++) ch[i] = (w0 * v0[i] + w1 * v1[i] + w2 * v2[i]) / (float)area;
+        effect_gradient_row(xmin + from, xmin + to, py, ch, step);
     }
     coprocessor_set_error(ERR_OK);
 }
