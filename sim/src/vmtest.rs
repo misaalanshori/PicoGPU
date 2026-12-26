@@ -816,6 +816,52 @@ fn random_draw(r: &mut Rng, k: usize, w: u32, extreme: bool) -> (u8, Vec<u8>) {
     (op, p)
 }
 
+/// Render targets, blended rectangles, images and letters: half of them possible,
+/// so that they do not all end at the parameter checks.
+fn random_image(r: &mut Rng, k: usize) -> (u8, Vec<u8>) {
+    let wild = [i16::MIN, -16384, -1, 0, 1, 255, 640, 16384, i16::MAX];
+    let any = |r: &mut Rng| if r.n(3) == 0 { r.n(65536) as u16 as i16 } else { wild[r.n(9) as usize] };
+    let near = |r: &mut Rng| r.n(700) as i16 - 100;
+    let good = r.n(2) == 0;
+    let mut p: Vec<u8> = vec![];
+    let offset = if good { r.n(40_000) as u32 & !3 } else { [0u32, 5000, 70_001, 0xffff_fff0, r.n(1u64 << 32) as u32][r.n(5) as usize] };
+    match k {
+        0 => {
+            let (w, h) = if good { (1 + r.n(150) as i16, 1 + r.n(60) as i16) } else { (any(r), any(r)) };
+            p.extend(offset.to_le_bytes());
+            for v in [w, h] { p.extend(v.to_le_bytes()) }
+            p.push([0u8, 0x10, 0x40][r.n(if good { 2 } else { 3 }) as usize]);
+            (0x23, p)
+        }
+        1 => {
+            for _ in 0..5 { let v = if good { near(r) } else { any(r) }; p.extend(v.to_le_bytes()) }
+            p.push(r.n(256) as u8);
+            (0x36, p)
+        }
+        2 => {
+            for _ in 0..4 { let v = if r.n(2) == 0 { near(r) } else { any(r) }; p.extend(v.to_le_bytes()) }
+            let format = [0u8, 0x10, 0x11, 0x40, 0x41][r.n(5) as usize];
+            let (w, h) = if good { (1 + r.n(100) as i16, 1 + r.n(60) as i16) } else { (any(r), any(r)) };
+            let stride = if good { w * 2 + 2 * r.n(3) as i16 } else { any(r) };
+            p.extend(offset.to_le_bytes());
+            for v in [w, h, stride] { p.extend(v.to_le_bytes()) }
+            let flags = r.n(256) as u8;
+            p.extend([format, flags, r.n(256) as u8, r.n(256) as u8, r.n(256) as u8]);
+            if flags & 0x80 != 0 { for _ in 0..6 { let v = if good { r.n(400_000) as i32 - 200_000 } else { r.n(1u64 << 32) as u32 as i32 }; p.extend(v.to_le_bytes()) } }
+            (0x54, p)
+        }
+        _ => {
+            p.extend([r.n(256) as u8, r.n(256) as u8, r.n(256) as u8, 0x40 + r.n(2) as u8]);
+            for _ in 0..r.n(30) {
+                for _ in 0..2 { let v = if r.n(2) == 0 { near(r) } else { any(r) }; p.extend(v.to_le_bytes()) }
+                p.extend([r.n(256) as u8, r.n(256) as u8]);
+                p.extend(offset.wrapping_add(r.n(3000) as u32).to_le_bytes());
+            }
+            (0x61, p)
+        }
+    }
+}
+
 /// `shapes`: print a checksum of the back buffer after every few random
 /// drawing commands, to compare two firmware versions with each other.
 /// `shapes --toggle-serial`: extreme arguments instead; every command must
@@ -854,8 +900,10 @@ pub fn cmd_shapes(o: Opts) {
             for x in &h.sim.soc.ram[b as usize..(b + w * hgt * bpp / 8) as usize] { s = (s ^ *x as u64).wrapping_mul(0x100_0000_01b3) }
             println!("{:#x} {} {:016x}", id, block, s);
         } else {
-            let i = block % DRAWS.len();
-            let (op, p) = random_draw(&mut r, i, w, true);
+            let i = block % (DRAWS.len() + 6);
+            let (op, p) = if i < DRAWS.len() { random_draw(&mut r, i, w, true) } else { random_image(&mut r, 1 + i % 3) };
+            // Sometimes off-screen; one that is refused leaves the screen as it is
+            if r.n(4) == 0 { let (op, p) = random_image(&mut r, 0); k.cmd(op, &p) }
             // what lies behind the video memory: the VM heap, unused here
             let heap = h.sim.var32("s_heap").unwrap() - 0x2000_0000;
             let front = h.sim.var32("g_fb_front").unwrap() - 0x2000_0000;
@@ -866,7 +914,9 @@ pub fn cmd_shapes(o: Opts) {
             let t = h.t;
             k.cmd(op, &p);
             let ok = k.q::<1>(0xE1) == Some([id]);
-            worst[i] = worst[i].max(h.t - t);
+            if i < DRAWS.len() { worst[i] = worst[i].max(h.t - t) }
+            k.cmd(0x23, &[]);
+            k.q::<1>(0xE1);
             h.deadline = u64::MAX;
             if !ok || h.hang.is_some() { errs.push(format!("{:02x?} {:02x?} did not finish: {:?}", op, p, h.hang)) }
             if sum(h) != before { errs.push(format!("{:02x?} {:02x?} wrote outside its memory", op, p)) }
