@@ -109,18 +109,26 @@ static void fill_shape(uint16_t c) {
 // (x1, y1). y points up.
 typedef struct { int cx, cy, x0, y0, x1, y1; bool more_than_half; } sector_t;
 
-static bool in_sector(const sector_t *s, int x, int y) {
-    const int dx = x - s->cx, dy = s->cy - y;
-    const bool after_start = (int64_t)s->x0 * dy >= (int64_t)s->y0 * dx;
-    const bool before_end  = (int64_t)dx * s->y1 >= (int64_t)dy * s->x1;
-    return s->more_than_half ? after_start || before_end : after_start && before_end;
+// The pixels of a row that belong to the sector, in runs. What decides changes by the
+// same amount from one pixel to the next. The directions are at most 1000 long, so
+// that 32 bits are enough.
+static void sector_run(const sector_t *s, int x0, int x1, int y, uint16_t c) {
+    const int dx = x0 - s->cx, dy = s->cy - y;
+    int32_t after_start = s->x0 * dy - s->y0 * dx, before_end = dx * s->y1 - dy * s->x1;
+    int from = x0;
+    for (int x = x0; x <= x1 + 1; x++, after_start -= s->y0, before_end += s->y1) {
+        const bool in = x <= x1 && (s->more_than_half ? after_start >= 0 || before_end >= 0 : after_start >= 0 && before_end >= 0);
+        if (in) continue;
+        if (from < x) effect_fill_hspan((int16_t)from, (int16_t)(x - 1), (int16_t)y, c);
+        from = x + 1;
+    }
 }
 
 static void border_run(int x0, int x1, int y, const sector_t *sector, uint16_t c) {
     x0 = imax(x0, 0);
     x1 = imin(x1, g_fb_width - 1);
-    if (!sector) { effect_fill_hspan((int16_t)x0, (int16_t)x1, (int16_t)y, c); return; }
-    for (int x = x0; x <= x1; x++) if (in_sector(sector, x, y)) effect_write_pixel((int16_t)x, (int16_t)y, c);
+    if (!sector) effect_fill_hspan((int16_t)x0, (int16_t)x1, (int16_t)y, c);
+    else         sector_run(sector, x0, x1, y, c);
 }
 
 // thin: the outer shape's pixels with a neighbour outside of it, no INNER needed
@@ -148,6 +156,7 @@ static bool line_visible(int x0, int y0, int x1, int y1) {
 // line or left and right of a steep one.
 static void thick_line(int x0, int y0, int x1, int y1, int extra, bool last, uint16_t color) {
     if (!line_visible(imin(x0, x1) - extra, imin(y0, y1) - extra, imax(x0, x1) + extra, imax(y0, y1) + extra)) return;
+    if (extra == 0 && effect_line(x0, y0, x1, y1, last, color)) return;
     const bool flat = abs(x1 - x0) > abs(y1 - y0);
     int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
     int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
@@ -259,11 +268,7 @@ static void prim_rect_filled(const uint8_t *p, uint16_t len) {
     int16_t  w = rd16s(p + 5);
     int16_t  h = rd16s(p + 7);
     uint16_t c = read_color(p + 9);
-    int from = y, to = y + h;
-    clip_rows(&from, &to);
-    for (int row = from; row < to; row++) {
-        effect_fill_hspan(x, (int16_t)imin(x + w - 1, INT16_MAX), row, c);
-    }
+    effect_fill_rect(x, y, w, h, c);
 }
 
 // =============================================================================
@@ -444,6 +449,7 @@ static void prim_arc(const uint8_t *p, uint16_t len) {
     if (span < 0) span += 360;
     if (span == 0 || span > 360) span = 360;
     const sector_t sector = { cx, cy, icos(start), isin(start), icos(start + span), isin(start + span), span > 180 };
+    if (span != 360 && effect_transparent(c)) return;  // unlike other shapes
     circle_shape(OUTER, cx, cy, r);
     circle_shape(INNER, cx, cy, r - bw);
     draw_border(bw == 1, span == 360 ? NULL : &sector, c);

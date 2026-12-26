@@ -116,27 +116,38 @@ void prim_gradient_rect(const uint8_t *payload, uint16_t len) {
     const int left = rx < 0 ? -rx : 0, right  = rw < g_fb_width  - rx ? rw : g_fb_width  - rx;
 
     // Across the gradient the dither matrix repeats every 4 pixels
-    // Sideways: 4 rows for the columns from one multiple of 1024 to the next
-    enum { COLUMNS = 1024 };
-    uint16_t (*const rows)[COLUMNS] = (void *)g_draw_scratch;
-    _Static_assert(4 * sizeof(*rows) <= sizeof(g_draw_scratch), "4 rows");
-    const int first = dir == 1 ? top : left, last = dir == 1 ? bottom : right;
-    for (int i = first, begun = rx + first; i < last; i++) {
-        const float t = steps > 0 ? (float)i / (float)steps : 0.0f;
-        const float ch[3] = { from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t, from[2] + (to[2] - from[2]) * t };
-        if (dir == 1) {
-            uint16_t color[4];
-            for (int x = 0; x < 4; x++) color[x] = effect_pack(ch, x, ry + i);
-            effect_write_row(rx, rx + rw - 1, ry + i, color, 3);
-            continue;
+    #define COLOR_AT(i) \
+        const float t = steps > 0 ? (float)(i) / (float)steps : 0.0f; \
+        const float ch[3] = { from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t, from[2] + (to[2] - from[2]) * t }
+    float up[4][4];
+    effect_round_up(up);
+    uint16_t color[4];
+    if (dir == 1) {
+        for (int i = top; i < bottom; i++) {
+            COLOR_AT(i);
+            effect_pack4(ch, up[(ry + i) & 3], color);
+            effect_pattern_row(rx, rx + rw - 1, ry + i, color);
         }
-        const int x = rx + i;
-        for (int y = 0; y < 4; y++) rows[y][x % COLUMNS] = effect_pack(ch, x, y);
-        if (i + 1 == last || (x + 1) % COLUMNS == 0) {
-            for (int y = ry + top; y < ry + bottom; y++) effect_write_row(begun, x, y, rows[y & 3], COLUMNS - 1u);
-            begun = x + 1;
-        }
+        coprocessor_set_error(ERR_OK);
+        return;
     }
+    // Sideways all rows are one of four. As many columns at once as fit into the memory
+    enum { COLUMNS = sizeof(g_draw_scratch) / 8 };
+    uint16_t (*const wide)[COLUMNS]     = (void *)g_draw_scratch;  // 16bpp
+    uint8_t  (*const narrow)[2 * COLUMNS] = (void *)g_draw_scratch;
+    for (int begun = left; begun < right; begun += COLUMNS) {
+        const int end = right - begun > COLUMNS ? begun + COLUMNS : right;
+        for (int i = begun; i < end; i++) {
+            COLOR_AT(i);
+            const int x = (rx + i) & 3;
+            const float down[4] = { up[0][x], up[1][x], up[2][x], up[3][x] };
+            effect_pack4(ch, down, color);
+            if (g_fb_bpp == 16) for (int y = 0; y < 4; y++) wide[y][i - begun] = color[y];
+            else                for (int y = 0; y < 4; y++) narrow[y][i - begun] = (uint8_t)color[y];
+        }
+        for (int y = ry + top; y < ry + bottom; y++) effect_blit_row(rx + begun, y, narrow[y & 3], end - begun);
+    }
+    #undef COLOR_AT
     coprocessor_set_error(ERR_OK);
 }
 
@@ -184,6 +195,8 @@ void prim_triangle_gradient(const uint8_t *payload, uint16_t len) {
     const int32_t d0 = sign * (y1 - y2), d1 = sign * (y2 - y0), d2 = sign * (y0 - y1);
     float step[3];
     for (int i = 0; i < 3; i++) step[i] = ((float)d0 * v0[i] + (float)d1 * v1[i] + (float)d2 * v2[i]) / (float)area;
+    float up[4][4];
+    effect_round_up(up);
     for (int py = ymin; py <= ymax; py++) {
         const int64_t n0 = sign * ((int64_t)(y1 - y2) * (xmin - x2) + (int64_t)(x2 - x1) * (py - y2));
         const int64_t n1 = sign * ((int64_t)(y2 - y0) * (xmin - x2) + (int64_t)(x0 - x2) * (py - y2));
@@ -201,7 +214,7 @@ void prim_triangle_gradient(const uint8_t *payload, uint16_t len) {
         float ch[3];
         const float w0 = (float)(n[0] + (int64_t)from * d0), w1 = (float)(n[1] + (int64_t)from * d1), w2 = (float)(n[2] + (int64_t)from * d2);
         for (int i = 0; i < 3; i++) ch[i] = (w0 * v0[i] + w1 * v1[i] + w2 * v2[i]) / (float)area;
-        effect_gradient_row(xmin + from, xmin + to, py, ch, step);
+        effect_gradient_row(xmin + from, xmin + to, py, ch, step, up);
     }
     coprocessor_set_error(ERR_OK);
 }

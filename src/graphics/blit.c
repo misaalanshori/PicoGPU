@@ -5,7 +5,8 @@
 
 #include "blit.h"
 #include "effects.h"
-#include "packed.h"
+#include "scissor.h"
+#include "target.h"
 #include "framebuffer.h"
 #include "../assets/vram.h"
 #include "../state/coprocessor_state.h"
@@ -13,8 +14,8 @@
 #include "feature_flags.h"
 
 #include <string.h>
-#include <math.h>
 
+#pragma GCC optimize("O3")
 
 // transform_flags bit layout (spec §7.2):
 //   bits [1:0] = rotation: 00=0°, 01=90° CW, 10=180°, 11=270° CW
@@ -137,12 +138,14 @@ void handle_blit_sprite(const uint8_t *payload, uint16_t len) {
         // RLE decode path
         rle_state_t rle;
         rle_init(&rle, src, src_len, bpp);
-        for (uint8_t row = 0; row < h; row++) {
-            for (uint8_t col = 0; col < w; col++) {
-                uint16_t pix = 0;
-                if (!rle_next_pixel(&rle, &pix)) goto blit_done;
-                effect_write_pixel(dst_x + col, dst_y + row, pix);
+        uint8_t *const line = (uint8_t *)g_draw_scratch;
+        for (int row = 0; row < h; row++) {
+            int n = 0;
+            for (uint16_t pix; n < w && rle_next_pixel(&rle, &pix); n++) {
+                if (bpp == 2) ((uint16_t *)(void *)line)[n] = pix; else line[n] = (uint8_t)pix;
             }
+            if (n) effect_blit_row(dst_x, dst_y + row, line, n);
+            if (n < w) break;  // the data ends here
         }
     } else {
         // Raw path
@@ -150,7 +153,6 @@ void handle_blit_sprite(const uint8_t *payload, uint16_t len) {
         if (src_len < expected) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
         for (uint8_t row = 0; row < h; row++, src += (uint32_t)w * bpp) effect_blit_row(dst_x, dst_y + row, src, w);
     }
-blit_done:
     coprocessor_set_error(ERR_OK);
 }
 
@@ -192,51 +194,34 @@ void handle_draw_vram_sprite(const uint8_t *payload, uint16_t len) {
         return;
     }
 
-    // Iterate over the unrotated sprite: flip the source, rotate the destination
-    for (uint16_t dy = 0; dy < src_h; dy++) {
-        for (uint16_t dx = 0; dx < src_w; dx++) {
-            // Position in the flipped, not yet rotated sprite
-            uint16_t sx_raw = dx;
-            uint16_t sy_raw = dy;
-
-            // Apply hflip / vflip to source coordinates
-            uint16_t sx = hflip ? (src_w - 1 - sx_raw) : sx_raw;
-            uint16_t sy = vflip ? (src_h - 1 - sy_raw) : sy_raw;
-
-            // Read source pixel from VRAM
-            uint32_t src_idx = (uint32_t)sy * src_w + sx;
-            uint16_t pix;
-            if (bytes_per_px == 2) {
-                pix = (uint16_t)sprite[src_idx*2] | ((uint16_t)sprite[src_idx*2+1] << 8);
-            } else {
-                pix = sprite[src_idx];
-            }
-
-            // Apply palette override if requested
-            if (use_pal) {
-                // Skip if chroma key matches (chroma key acts as transparency in palette mode)
-                bool is_key = g_state.chroma_key_enabled &&
-                    ((g_fb_bpp == 16 && pix == g_state.chroma_key_color) ||
-                     (g_fb_bpp == 8  && (pix & 0xFF) == (g_state.chroma_key_color & 0xFF)) ||
-                     (g_fb_bpp < 8   && ((pix ^ g_state.chroma_key_color) & packed_mask()) == 0u));
-                if (!is_key) pix = pal_col;
-            }
-
-            // Rotate clockwise around the sprite; at 90 and 270 degrees its
-            // width and height swap on the screen (no trigonometry needed).
-            int out_x, out_y;
-            switch (rot) {
-                case ROT_90:  out_x = src_h - 1 - dy; out_y = dx;             break;
-                case ROT_180: out_x = src_w - 1 - dx; out_y = src_h - 1 - dy; break;
-                case ROT_270: out_x = dy;             out_y = src_w - 1 - dx; break;
-                default:      out_x = dx;             out_y = dy;             break;
-            }
-            out_x += dst_x;
-            out_y += dst_y;
-            if (out_x >= 0 && out_x < g_fb_width && out_y >= 0 && out_y < g_fb_height) {
-                effect_write_pixel((int16_t)out_x, (int16_t)out_y, pix);
-            }
-        }
-    }
+    // Row by row on the target. From one pixel to the next the sprite is walked through
+    // in steps of one pixel or one row, forwards or backwards.
+    const bool sideways = rot == ROT_90 || rot == ROT_270;
+    const int  w = sideways ? src_h : src_w, h = sideways ? src_w : src_h;
+    box_t b;
     coprocessor_set_error(ERR_OK);
+    if (!clip_box(dst_x, dst_y, w, h, &b)) return;
+    // Clockwise: at 90 degrees x on the target runs up through the sprite, at 180 to the
+    // left and at 270 down. Mirroring turns the direction around once more.
+    const bool back_x = (rot == ROT_180 || rot == ROT_270) != hflip, back_y = (rot == ROT_90 || rot == ROT_180) != vflip;
+    const int  right = back_x ? -1 : 1, down = back_y ? -(int)src_w : src_w;  // in the sprite, in pixels
+    const int  first = (back_x ? src_w - 1 : 0) + (back_y ? (src_h - 1) * src_w : 0);
+    const int  across = sideways ? down : right, next = sideways ? right : down;
+    const int  n = b.x1 - b.x0;
+    int at = first + (b.y0 - dst_y) * next + (b.x0 - dst_x) * across;
+    _Static_assert(TARGET_MAX_WIDTH * 2u <= sizeof(g_draw_scratch), "a row");
+    for (int y = b.y0; y < b.y1; y++, at += next) {
+        if (bytes_per_px == 2) {
+            uint16_t *to = (uint16_t *)g_draw_scratch;
+            const uint8_t *from = sprite + at * 2;
+            for (int i = 0; i < n; i++, from += across * 2) to[i] = (uint16_t)(from[0] | from[1] << 8);
+            if (use_pal) for (int i = 0; i < n; i++) if (!effect_transparent(to[i])) to[i] = pal_col;
+        } else {
+            uint8_t *to = (uint8_t *)g_draw_scratch;
+            const uint8_t *from = sprite + at;
+            for (int i = 0; i < n; i++, from += across) to[i] = *from;
+            if (use_pal) for (int i = 0; i < n; i++) if (!effect_transparent(to[i])) to[i] = (uint8_t)pal_col;
+        }
+        effect_blit_row(b.x0, y, (const uint8_t *)g_draw_scratch, n);
+    }
 }

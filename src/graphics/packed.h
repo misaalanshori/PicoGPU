@@ -27,3 +27,10 @@ static inline uint8_t packed_byte(uint32_t c) {
     if (g_fb_bpp <= 2) c |= c << 2;
     return (uint8_t)(c | c << 4);
 }
+
+// n pixels from x on, one byte for each, whose lowest bits count
+void packed_load(const uint8_t *row, uint32_t x, uint8_t *to, uint32_t n);
+void packed_store(uint8_t *row, uint32_t x, const uint8_t *from, uint32_t n);
+
+// n pixels from one place to another. They must not overlap.
+void packed_copy(uint8_t *to_row, uint32_t to_x, const uint8_t *from_row, uint32_t from_x, uint32_t n);

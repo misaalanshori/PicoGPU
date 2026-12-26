@@ -15,6 +15,9 @@ void effect_write_pixel(int16_t x, int16_t y, uint16_t color);
 // The colour at a place on the target. It must exist.
 uint16_t effect_read_pixel(int16_t x, int16_t y);
 
+// Is this the chroma key, and in use?
+bool effect_transparent(uint16_t color);
+
 // What *color becomes when it is drawn over `existing`. false: it is transparent.
 bool effect_result(uint16_t *color, uint16_t existing);
 
@@ -23,25 +26,41 @@ bool effect_result(uint16_t *color, uint16_t existing);
 // Chroma key NOT applied for fill operations.
 void effect_fill_hspan(int16_t x0, int16_t x1, int16_t y, uint16_t color);
 
-// The same, but always overwrites (area uncovered by a scroll)
+// The same for a rectangle
+void effect_fill_rect(int x, int y, int w, int h, uint16_t color);
+
+// The pixels of 8x8 whose bit is set, the left one in bit 0. Same result as
+// effect_write_pixel() for each. false: not completely visible, nothing drawn.
+bool effect_letter(int x, int y, const uint8_t rows[8], uint16_t color);
+
+// A line of single pixels, like effect_write_pixel() for each, without the last one
+// if `last` is false. false: not completely visible, nothing drawn.
+bool effect_line(int x0, int y0, int x1, int y1, bool last, uint16_t color);
+
+// Every pixel of the target that has the color `from` gets the color `to`
+void effect_replace(uint16_t from, uint16_t to);
+
+// Like effect_fill_hspan(), but always overwrites (area uncovered by a scroll)
 void effect_overwrite_hspan(int16_t x0, int16_t x1, int16_t y, uint16_t color);
 
-// Pixels x0 to x1 inclusive of row y; the one at x gets color[x & mask]. Same
-// result as effect_write_pixel() for each, but much faster.
-void effect_write_row(int x0, int x1, int y, const uint16_t *color, unsigned mask);
+// Pixels x0 to x1 inclusive of row y; the one at x gets color[x & 3]. Same result as
+// effect_write_pixel() for each, but much faster.
+void effect_pattern_row(int x0, int x1, int y, const uint16_t color[4]);
 
-// n pixels of a sprite, packed as in the framebuffer, to row y from x on. Same
+// n pixels of a sprite, 2 bytes each at 16bpp and otherwise 1, to row y from x on. Same
 // result as effect_write_pixel() for each, but much faster.
 void effect_blit_row(int x, int y, const uint8_t *src, int n);
 
-// Channels of a packed colour in the active pixel format, and back. effect_pack
-// rounds; with a dither mode set the pixel's position decides whether up or down.
-void     effect_unpack(uint16_t color, float ch[3]);
-uint16_t effect_pack(const float ch[3], int x, int y);
+// Channels of a packed colour in the active pixel format, and back. The way back
+// rounds; with a dither mode set the pixel's position decides whether up or down:
+// round_up holds what effect_round_up() says about each of the four pixels.
+void effect_unpack(uint16_t color, float ch[3]);
+void effect_round_up(float up[4][4]);  // up[y & 3][x & 3]
+void effect_pack4(const float ch[3], const float round_up[4], uint16_t color[4]);
 
 // Pixels x0 to x1 of row y, whose channels start with ch[] and change by step[] from
 // one to the next. Uses g_draw_scratch.
-void effect_gradient_row(int x0, int x1, int y, const float ch[3], const float step[3]);
+void effect_gradient_row(int x0, int x1, int y, const float ch[3], const float step[3], const float up[4][4]);
 
 // Framebuffer globals — defined in profiles.c, declared here for graphics code.
 extern uint8_t  *g_fb_back;

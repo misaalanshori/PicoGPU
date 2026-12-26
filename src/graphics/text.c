@@ -66,21 +66,21 @@ void handle_render_text(const uint8_t *payload, uint16_t len)
 
         uint32_t glyph_idx = (uint32_t)(c - FONT_8X8_FIRST_CHAR);
 
-        // Render each row of the 8x8 glyph
+        if (scale == 1u && effect_letter(cursor_x, y, font_default_8x8[glyph_idx], color)) {
+            cursor_x += FONT_8X8_CHAR_WIDTH;
+            continue;
+        }
+        if (effect_transparent(color)) break;
+
+        // Large or partly visible: neighbouring pixels of a row together
         for (uint8_t row = 0u; row < FONT_8X8_CHAR_HEIGHT; row++) {
             uint8_t bits = font_default_8x8[glyph_idx][row];
 
             for (uint8_t col = 0u; col < FONT_8X8_CHAR_WIDTH; col++) {
-                if ((bits >> col) & 1u) {
-                    // With scale: draw a scale×scale block, the part on the screen
-                    const int x0 = cursor_x + col * scale, x1 = x0 + scale;
-                    const int y0 = y + row * scale,        y1 = y0 + scale;
-                    for (int py = y0 < 0 ? 0 : y0; py < y1 && py < g_fb_height; py++) {
-                        for (int px = x0 < 0 ? 0 : x0; px < x1 && px < g_fb_width; px++) {
-                            effect_write_pixel((int16_t)px, (int16_t)py, color);
-                        }
-                    }
-                }
+                if (!((bits >> col) & 1u)) continue;
+                const uint8_t first = col;
+                while (col + 1u < FONT_8X8_CHAR_WIDTH && ((bits >> (col + 1u)) & 1u)) col++;
+                effect_fill_rect(cursor_x + first * scale, y + row * scale, (col + 1 - first) * scale, scale, color);
             }
         }
 

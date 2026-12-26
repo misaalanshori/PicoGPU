@@ -2,6 +2,8 @@
 #include "effects.h"
 #include "framebuffer.h"
 #include "packed.h"
+#include "scissor.h"
+#include "target.h"
 #include "../assets/vram.h"
 #include "../state/coprocessor_state.h"
 #include "error_codes.h"
@@ -9,27 +11,24 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#pragma GCC optimize("O3")
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+typedef uint32_t __attribute__((may_alias, aligned(1))) uword_t;
 
 static inline int16_t  r16s(const uint8_t *p) { return (int16_t)((uint16_t)p[0]|((uint16_t)p[1]<<8)); }
 static inline uint16_t r16u(const uint8_t *p) { return (uint16_t)p[0]|((uint16_t)p[1]<<8); }
 static inline uint32_t r32u(const uint8_t *p) { return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24); }
 
-// Pixels of a packed row, to or from one byte for each
-static void move_packed(uint8_t *line, uint32_t x, uint32_t y, uint32_t w, bool store) {
-    uint8_t *row = g_fb_back + y * g_fb_stride;
-    if (store) for (uint32_t i = 0; i < w; i++) packed_put(row, x + i, line[i]);
-    else       for (uint32_t i = 0; i < w; i++) line[i] = (uint8_t)packed_get(row, x + i);
-}
-
 // Part of a row that may continue at the other end of the screen, to or from line
 static void move_row(uint8_t *line, int x, int y, int w, bool store) {
     if (g_fb_bpp < 8) {
-        const int first = w < g_fb_width - x ? w : g_fb_width - x;
-        move_packed(line, (uint32_t)x, (uint32_t)y, (uint32_t)first, store);
-        move_packed(line + first, 0, (uint32_t)y, (uint32_t)(w - first), store);
+        const uint32_t first = (uint32_t)(w < g_fb_width - x ? w : g_fb_width - x), rest = (uint32_t)w - first;
+        uint8_t *const row = g_fb_back + (uint32_t)y * g_fb_stride;
+        if (store) { packed_copy(row, (uint32_t)x, line, 0, first); packed_copy(row, 0, line, first, rest); }
+        else       { packed_copy(line, 0, row, (uint32_t)x, first); packed_copy(line, first, row, 0, rest); }
         return;
     }
     const uint32_t bpp = g_fb_bpp / 8u;
@@ -43,7 +42,7 @@ static void move_row(uint8_t *line, int x, int y, int w, bool store) {
 // destination may overlap in any way.
 static void copy_wrapped(int sx, int sy, int w, int h, int dx, int dy) {
     const int W = g_fb_width, H = g_fb_height;
-    const uint32_t bytes = g_fb_bpp < 8 ? g_fb_width : g_fb_stride;
+    const uint32_t bytes = g_fb_stride;
     uint8_t *const line = (uint8_t *)g_draw_scratch, *const kept = line + bytes;
     if (2 * bytes > sizeof(g_draw_scratch)) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
     if (w > W) w = W;
@@ -114,13 +113,14 @@ void handle_copy_region(const uint8_t *payload, uint16_t len) {
         if (dy < 0 || dy >= g_fb_height) continue;
 
         if (g_fb_bpp < 8) {
-            const uint32_t from = (uint32_t)(src_x + col_start) * g_fb_bpp, to = (uint32_t)(dst_x + col_start) * g_fb_bpp, bits = (uint32_t)(col_end - col_start) * g_fb_bpp;
-            if (((from | to | bits) & 7u) == 0u) {
-                memmove(g_fb_back + (uint32_t)dy * g_fb_stride + to / 8u, g_fb_back + (uint32_t)sy * g_fb_stride + from / 8u, bits / 8u);
+            const uint32_t from = (uint32_t)(src_x + col_start), to = (uint32_t)(dst_x + col_start), n = (uint32_t)(col_end - col_start);
+            const uint8_t *src = g_fb_back + (uint32_t)sy * g_fb_stride;
+            uint8_t *const dst = g_fb_back + (uint32_t)dy * g_fb_stride;
+            if (src == dst) {  // may overlap
+                packed_copy((uint8_t *)g_draw_scratch, from & 7u, src, from, n);
+                packed_copy(dst, to, (const uint8_t *)g_draw_scratch, from & 7u, n);
             } else {
-                uint8_t *const line = (uint8_t *)g_draw_scratch;
-                move_packed(line, (uint32_t)(src_x + col_start), (uint32_t)sy, (uint32_t)(col_end - col_start), false);
-                move_packed(line, (uint32_t)(dst_x + col_start), (uint32_t)dy, (uint32_t)(col_end - col_start), true);
+                packed_copy(dst, to, src, from, n);
             }
             continue;
         }
@@ -140,32 +140,7 @@ void handle_copy_region(const uint8_t *payload, uint16_t len) {
 void handle_replace_color(const uint8_t *payload, uint16_t len) {
     if (!g_fb_back) { coprocessor_set_error(ERR_NOT_ACTIVE); return; }
     if (len < 4)    { coprocessor_set_error(ERR_INVALID_PARAM); return; }
-    uint16_t old_c = r16u(payload + 0);
-    uint16_t new_c = r16u(payload + 2);
-    uint32_t total_pixels = (uint32_t)g_fb_width * g_fb_height;
-    if (g_fb_bpp == 16) {
-        uint16_t *fb = (uint16_t *)g_fb_back;
-        for (uint32_t i = 0; i < total_pixels; i++) {
-            if (fb[i] == old_c) fb[i] = new_c;
-        }
-    } else if (g_fb_bpp < 8) {
-        // What becomes of each byte
-        uint8_t *const table = (uint8_t *)g_draw_scratch;
-        for (uint32_t b = 0; b < 256; b++) {
-            uint32_t v = b;
-            for (uint32_t at = 0; at < 8; at += g_fb_bpp) {
-                if ((b >> at & packed_mask()) == (old_c & packed_mask())) v = (v & ~(packed_mask() << at)) | (new_c & packed_mask()) << at;
-            }
-            table[b] = (uint8_t)v;
-        }
-        for (uint32_t i = 0; i < g_fb_size; i++) g_fb_back[i] = table[g_fb_back[i]];
-    } else {
-        uint8_t oc = (uint8_t)(old_c & 0xFF);
-        uint8_t nc = (uint8_t)(new_c & 0xFF);
-        for (uint32_t i = 0; i < total_pixels; i++) {
-            if (g_fb_back[i] == oc) g_fb_back[i] = nc;
-        }
-    }
+    effect_replace(r16u(payload + 0), r16u(payload + 2));
     coprocessor_set_error(ERR_OK);
 }
 
@@ -270,31 +245,39 @@ void handle_draw_tilemap(const uint8_t *payload, uint16_t len) {
     if (scroll_x < 0) scroll_x += map_w;
     if (scroll_y < 0) scroll_y += map_h;
 
-    int16_t sub_x     = scroll_x % tile_w;  // pixel offset within first visible tile column
-    int16_t sub_y     = scroll_y % tile_h;  // pixel offset within first visible tile row
-    int32_t start_col = scroll_x / tile_w;
-    int32_t start_row = scroll_y / tile_h;
+    // Tiles with a higher number would lie outside of VRAM: they are left out
+    const uint32_t tiles = tile_off < g_vram_size ? (g_vram_size - tile_off) / tile_bytes : 0u;
+    const uint8_t *const tile_data = g_vram + tile_off;
 
-    // Iterate visible tile grid on screen
-    int16_t screen_y = -sub_y;
-    for (int16_t tr = 0; screen_y < (int16_t)g_fb_height; tr++) {
-        int32_t map_row = (start_row + tr) % map_rows;
-        int16_t screen_x = -sub_x;
-        for (int16_t tc = 0; screen_x < (int16_t)g_fb_width; tc++) {
-            int32_t map_col = (start_col + tc) % map_cols;
-            uint8_t tile_idx = g_vram[map_off + (uint32_t)map_row * map_cols + (uint32_t)map_col];
-            // Bounds-check tile data
-            uint32_t t_data_off = tile_off + (uint32_t)tile_idx * tile_bytes;
-            if (t_data_off < tile_off || t_data_off > g_vram_size || tile_bytes > g_vram_size - t_data_off) {
-                screen_x += tile_w; continue; // skip out-of-bounds tile
-            }
-            const uint8_t *tile_data = g_vram + t_data_off;
-            for (int ty = 0; ty < tile_h; ty++) {
-                effect_blit_row(screen_x, screen_y + ty, tile_data + (uint32_t)ty * tile_w * bpp, tile_w);
-            }
-            screen_x += tile_w;
-        }
-        screen_y += tile_h;
-    }
+    // Whole rows of the target, put together from one row of each tile
+    box_t b;
     coprocessor_set_error(ERR_OK);
+    if (!clip_box(0, 0, g_fb_width, g_fb_height, &b)) return;
+    uint8_t *const line = (uint8_t *)g_draw_scratch;
+    _Static_assert(TARGET_MAX_WIDTH * 2u <= sizeof(g_draw_scratch), "a row");
+    const uint32_t tile_row_bytes = tile_w * bpp;
+    const uint32_t left = (uint32_t)(scroll_x + b.x0) % (uint32_t)map_w;
+    for (int y = b.y0; y < b.y1; y++) {
+        const uint32_t my   = (uint32_t)(scroll_y + y) % (uint32_t)map_h, ty = my % tile_h;
+        const uint8_t *map  = g_vram + map_off + my / tile_h * map_cols;
+        uint32_t col = left / tile_w, skip = left % tile_w;  // of the first tile
+        int begun = b.x0;
+        uint8_t *to = line;
+        for (int x = b.x0; x < b.x1; col = col + 1u == map_cols ? 0u : col + 1u, skip = 0) {
+            uint32_t n = tile_w - skip;
+            if (n > (uint32_t)(b.x1 - x)) n = (uint32_t)(b.x1 - x);
+            const uint32_t tile = map[col];
+            x += (int)n;
+            if (tile >= tiles) {
+                if (to != line) effect_blit_row(begun, y, line, x - (int)n - begun);
+                begun = x;
+                to = line;
+                continue;
+            }
+            const uint8_t *from = tile_data + tile * tile_bytes + ty * tile_row_bytes + skip * bpp;
+            for (n *= bpp; n >= 4u; n -= 4u, to += 4, from += 4) *(uword_t *)to = *(const uword_t *)from;
+            while (n--) *to++ = *from++;
+        }
+        if (to != line) effect_blit_row(begun, y, line, b.x1 - begun);
+    }
 }

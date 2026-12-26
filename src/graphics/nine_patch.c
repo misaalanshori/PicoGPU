@@ -6,6 +6,7 @@
 #include "error_codes.h"
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
 
 // ---------------------------------------------------------------------------
 // DRAW_9PATCH (0x52)
@@ -73,16 +74,19 @@ void handle_draw_9patch(const uint8_t *payload, uint16_t len) {
             const int x0_ = (dcol0), y0_ = (drow0); \
             const int x1_ = x0_ + (drw) < g_fb_width ? (drw) : g_fb_width - x0_; \
             const int y1_ = y0_ + (drh) < g_fb_height ? (drh) : g_fb_height - y0_; \
+            const int from_ = x0_ < 0 ? -x0_ : 0; \
+            if (from_ >= x1_) break; \
             for (int dy_ = y0_ < 0 ? -y0_ : 0; dy_ < y1_; dy_++) { \
-                for (int dx_ = x0_ < 0 ? -x0_ : 0; dx_ < x1_; dx_++) { \
-                    uint16_t sx_ = (do_tile) ? (dx_ % (src_rw)) : dx_; \
-                    uint16_t sy_ = (do_tile) ? (dy_ % (src_rh)) : dy_; \
-                    uint32_t si_ = ((uint32_t)(src_row0 + sy_) * sp_w + (src_col0 + sx_)) * bpp; \
-                    uint16_t pix_; \
-                    if (bpp == 2) { pix_ = (uint16_t)spr[si_]|((uint16_t)spr[si_+1]<<8); } \
-                    else          { pix_ = spr[si_]; } \
-                    effect_write_pixel((int16_t)(x0_ + dx_), (int16_t)(y0_ + dy_), pix_); \
+                const uint8_t *row_ = spr + ((uint32_t)((src_row0) + ((do_tile) ? dy_ % (src_rh) : dy_)) * sp_w + (src_col0)) * bpp; \
+                if (!(do_tile)) { effect_blit_row(x0_ + from_, y0_ + dy_, row_ + (uint32_t)from_ * bpp, x1_ - from_); continue; } \
+                uint8_t *to_ = (uint8_t *)g_draw_scratch; \
+                uint32_t left_ = (uint32_t)(x1_ - from_), skip_ = (uint32_t)from_ % (src_rw); \
+                for (; left_; skip_ = 0) { \
+                    const uint32_t n_ = (src_rw) - skip_ < left_ ? (src_rw) - skip_ : left_; \
+                    memcpy(to_, row_ + skip_ * bpp, n_ * bpp); \
+                    to_ += n_ * bpp; left_ -= n_; \
                 } \
+                effect_blit_row(x0_ + from_, y0_ + dy_, (const uint8_t *)g_draw_scratch, x1_ - from_); \
             } \
         } while(0)
 

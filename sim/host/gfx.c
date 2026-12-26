@@ -32,6 +32,8 @@ void *fast_memmove(void *, const void *, size_t);
 #include "../../src/graphics/target.h"
 #include "../../src/graphics/packed.h"
 #include "../../src/graphics/palette.h"
+#include "../../src/graphics/text.h"
+#include "../../src/fonts/font_default_8x8.h"
 #include "../../host_sdk/gpu_driver.c"
 
 gpu_state_t g_state;
@@ -247,6 +249,14 @@ static void t_curves(void) {
     }
 }
 
+static uint16_t effect_pack(const float ch[3], int x, int y) {
+    float up[4][4];
+    uint16_t c[4];
+    effect_round_up(up);
+    effect_pack4(ch, up[y & 3], c);
+    return c[x & 3];
+}
+
 static void t_gradients(void) {
     for (int i = 0; i < RUNS(300); i++) {
         const int vertical = i & 1, dither = i / 2 % 3, w = rnd(4, SIZE(200)), h = rnd(4, SIZE(200)), x = rnd(0, W - w), y = rnd(0, H - h);
@@ -400,6 +410,51 @@ static void t_sprites(void) {
                 if (px(fb, k % W, k / W) != want) { CHECK(0, "%dx%d wrong at %d,%d", w, h, dx, dy); break; }
             }
         }
+    }
+}
+
+// Sprites and letters pixel by pixel, with every combination of settings
+static uint16_t sprite_px(const uint8_t *img, int w, int h, int flags, int x, int y) {  // x, y on the target
+    const int rot = flags & 3;
+    int dx = rot == 0 ? x : rot == 1 ? y : rot == 2 ? w - 1 - x : w - 1 - y, dy = rot == 0 ? y : rot == 1 ? h - 1 - x : rot == 2 ? h - 1 - y : x;
+    if (flags & GPU_TRANSFORM_HFLIP) dx = w - 1 - dx;
+    if (flags & GPU_TRANSFORM_VFLIP) dy = h - 1 - dy;
+    const uint8_t *s = img + (dy * w + dx) * (g_fb_bpp == 16 ? 2 : 1);
+    return g_fb_bpp == 16 ? (uint16_t)(s[0] | s[1] << 8) : s[0];
+}
+
+static void t_settings(void) {
+    static uint8_t vram[20000];
+    for (int i = 0; i < RUNS(1500); i++) {
+        noise();
+        for (unsigned k = 0; k < sizeof vram; k++) vram[k] = (uint8_t)rnd(0, 3);
+        vram_init(vram, sizeof vram);
+        g_state.chroma_key_enabled = rnd(0, 1); g_state.chroma_key_color = (uint16_t)(g_fb_bpp == 16 ? 0x0102 : 2); g_state.blend_mode = (uint8_t)(rnd(0, 1) ? 0 : rnd(1, 3));
+        // A clip rectangle may reach far beyond the screen
+        const int clip = rnd(0, 2), cx = rnd(-50, W), cy = rnd(-50, H), cw = clip == 2 ? 32767 : rnd(0, W), ch = clip == 2 ? 32767 : rnd(0, H), w = rnd(1, 60), h = rnd(1, 60), flags = rnd(0, 31), x = rnd(-60, W), y = rnd(-60, H), kind = rnd(0, 2), scale = rnd(1, 3), offset = rnd(0, 5000);
+        const uint16_t c = kind == 0 && rnd(0, 3) == 0 ? g_state.chroma_key_color : color();
+        if (clip) scissor_push((int16_t)cx, (int16_t)cy, (int16_t)cw, (int16_t)ch);
+        static const char *const names[] = { "transformed sprite", "text", "filled rect with settings" };
+        what = names[kind];
+        n = 0; b2(x); b2(y);
+        if (kind == 0) { b2(w); b2(h); b2(offset); b2(0); b1(flags); b2(c); handle_draw_vram_sprite(p, n); }
+        if (kind == 1) { b1(0); b2(c); b1(scale); b1('G'); b1('p'); b1(0); handle_render_text(p, n); }
+        if (kind == 2) { memmove(p + 1, p, 4); p[0] = PRIM_RECT_FILLED; n = 5; b2(w); b2(h); b2(c); draw(); }
+        const int tw = kind == 0 ? (flags & 1 ? h : w) : kind == 1 ? 16 * scale : w, th = kind == 0 ? (flags & 1 ? w : h) : kind == 1 ? 8 * scale : h;
+        for (int k = 0; k < W * H; k++) {
+            const int px_ = k % W, py = k / W, dx = px_ - x, dy = py - y;
+            const uint16_t was = px(copy, px_, py);
+            uint16_t now = c;
+            bool in = dx >= 0 && dy >= 0 && dx < tw && dy < th && (!clip || (px_ >= cx && py >= cy && px_ < cx + cw && py < cy + ch));
+            if (in && kind == 1) in = font_default_8x8[(dx / scale < 8 ? 'G' : 'p') - FONT_8X8_FIRST_CHAR][dy / scale] >> (dx / scale % 8) & 1;
+            if (in && kind == 0) { const uint16_t s = sprite_px(vram + offset, w, h, flags, dx, dy); if (!(flags & GPU_TRANSFORM_PALETTE) || (g_state.chroma_key_enabled && !((s ^ g_state.chroma_key_color) & all_bits()))) now = s; }
+            if (kind != 2 && g_state.chroma_key_enabled && !((now ^ g_state.chroma_key_color) & all_bits())) in = false;
+            now &= all_bits();
+            const uint16_t want = !in ? was : g_state.blend_mode == BLEND_XOR ? was ^ now : g_state.blend_mode == BLEND_OR ? was | now : g_state.blend_mode == BLEND_AND ? was & now : now;
+            if (px(fb, px_, py) != want) { CHECK(0, "%dx%d at %d,%d, flags %d, mode %d, key %d, clip %d: wrong at %d,%d", w, h, x, y, flags, g_state.blend_mode, g_state.chroma_key_enabled, clip, dx, dy); break; }
+        }
+        if (clip) scissor_pop();
+        g_state.chroma_key_enabled = false; g_state.blend_mode = BLEND_OVERWRITE;
     }
 }
 
@@ -694,7 +749,7 @@ int main(int argc, char **argv) {
         use(modes[i].bpp, modes[i].format);
         if (palette_has((uint8_t)modes[i].format)) palette_select((uint8_t)modes[i].format);
         t_palette();
-        t_shapes(); t_borders(); t_flood(); t_curves(); t_gradients(); t_regions(); t_sprites(); t_tiles(); t_images(); t_dither();
+        t_shapes(); t_borders(); t_flood(); t_curves(); t_gradients(); t_regions(); t_sprites(); t_tiles(); t_settings(); t_images(); t_dither();
     }
     printf(failures ? "%d failures\n" : "PASS\n", failures);
     return failures != 0;
