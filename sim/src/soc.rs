@@ -115,7 +115,8 @@ pub struct Xip {
     /// Divider in use: a new one takes effect with the next flash transfer.
     div: u64,
     next_seq: u32,
-    cooldown_until: u64,
+    selected_until: u64,
+    chain: bool,
     pub hits: [u64; 2],
     pub misses: [u64; 2],
     pub stall: [u64; 2],
@@ -267,7 +268,7 @@ impl Soc {
             sys_hz: 12_000_000,
             hstx_hz: 0,
             pll_lock_at: [NEVER; 2],
-            xip: Xip { tags: vec![[!0; 2]; 1024], rng: p.cache_seed | 1, busy: [0; 2], qmi_free: 0, div: p.boot_clkdiv as u64, next_seq: !0, cooldown_until: 0, hits: [0; 2], misses: [0; 2], stall: [0; 2] },
+            xip: Xip { tags: vec![[!0; 2]; 1024], rng: p.cache_seed | 1, busy: [0; 2], qmi_free: 0, div: p.boot_clkdiv as u64, next_seq: !0, selected_until: 0, chain: false, hits: [0; 2], misses: [0; 2], stall: [0; 2] },
             slots: vec![(NEVER, 0); NPORT * NSLOT],
             prio: [[false; 6]; 2],
             owed: [0; 2],
@@ -522,21 +523,24 @@ impl Soc {
         let page = match tm >> 28 & 3 { 0 => 0, 1 => 256, 2 => 1024, _ => 4096 };
         let cooldown = (tm >> 30 & 3) as u64 * 64;
         let half = (div + 1) / 2;
+        // `qmi_free` is the last falling clock edge of the transfer before, and
+        // `selected_until` when its chip select goes high unless more follows.
         let mut s = t.max(self.xip.qmi_free);
-        let held = s <= self.xip.cooldown_until;
-        if held && addr == self.xip.next_seq && (page == 0 || addr % page != 0) {
+        if s <= self.xip.selected_until && addr == self.xip.next_seq && self.xip.chain {
             s += data * div;
         } else {
-            // chip select still low from the last transfer: raise it first
-            if held { s += 1 + half + (tm >> 12 & 31) as u64 }
+            let high = if self.xip.chain { self.xip.selected_until.min(s + 1) } else { self.xip.selected_until };
             let head = (f >> 12 & 1) as u64 * 8 / width(0) + 24 / width(2) + (f >> 14 & 3) as u64 * 4 / width(4) + (f >> 16 & 7) as u64 * 4 / width(6);
-            s += half + (head + data) * div;
+            s = s.max(high + half + (tm >> 12 & 31) as u64) + (head + data) * div;
         }
         self.xip.qmi_free = s;
         self.xip.next_seq = addr + bytes;
-        self.xip.cooldown_until = if cooldown == 0 { 0 } else { s + cooldown + half };
-        // sampling delay, then the way back through the cache to the bus
-        s + (tm >> 8 & 7) as u64 / 2 + 4 + self.p.flash_extra as u64
+        self.xip.chain = cooldown != 0 && (page == 0 || (addr + bytes) % page != 0);
+        self.xip.selected_until = s + half + if self.xip.chain { cooldown } else { 0 };
+        // Data is captured on the rising edge of the last clock (datasheet
+        // 12.14.3), RXDELAY half cycles later. Then the way back through the
+        // cache to the bus, which is an estimate.
+        s - div / 2 + (tm >> 8 & 7) as u64 / 2 + 4 + self.p.flash_extra as u64
     }
 
     pub fn flush_xip(&mut self) {
