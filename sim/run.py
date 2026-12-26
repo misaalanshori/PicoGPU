@@ -62,6 +62,13 @@ def build_demo(demo, dll="demo.dll", link_packets=6, extra=()):
     return r
 
 
+def build_drawing():
+    """The firmware's drawing code for this PC, with the checks in host/gfx.c."""
+    src = [FW / "src/graphics" / f"{n}.c" for n in ("effects", "primitives", "primitives_fpu", "region", "scissor", "blit")] + [FW / "src/assets/vram.c"]
+    flags = ["-O2", "-w", "-DFEATURE_TARGET_RP2350=1", "-DFEATURE_FPU_PRIMITIVES=1", f"-I{FW / 'include'}", f"-I{FW / 'src'}", f"-I{FW / 'src/graphics'}"]
+    return run([tool("zig"), "cc", *flags, "-o", OUT / "gfx.exe", SIM / "host/gfx.c", *src])
+
+
 def build_scripts(demo):
     """Compile the test script; check that the demo's compiled script is current."""
     data, text = pawnc.compile_script(SIM / "scripts/vmtest.p")
@@ -134,6 +141,7 @@ def tests(a):
     # both cores busy and in each other's way
     yield "replay is exact: script latency", ["both", "vm", "--scenes", 3]
     yield "replay is exact: script stress", ["both", "vm", "--scenes", 10, "--seed", 2, "--ms", 3000]
+    yield "drawing", ["drawing"]
     yield "hdmi eye", ["eye"]
     yield "viewer session", ["session"]
     # The demo's boot link test must judge the wiring correctly; the simulator
@@ -146,6 +154,8 @@ def tests(a):
 
 def execute(args):
     """Run one case. "both": with and without replay, which must print the same."""
+    if args[0] == "drawing":
+        return run([OUT / "gfx.exe"])
     if args[0] != "both":
         return run([EXE, *args], SIM)
     (code, a), (slow, b) = (run([EXE, *args[1:], *x], SIM) for x in ([], ["--no-replay"]))
@@ -186,10 +196,10 @@ def main():
     a = ap.parse_args()
     OUT.mkdir(exist_ok=True)
     t0 = time.time()
-    with cf.ThreadPoolExecutor(5) as ex:
+    with cf.ThreadPoolExecutor(6) as ex:
         for name, f in {"firmware": ex.submit(build_firmware), "simulator": ex.submit(build_sim), "demo": ex.submit(build_demo, a.demo),
                         "demo (full link test)": ex.submit(build_demo, a.demo, "demo_full.dll", 40),
-                        "test scripts": ex.submit(build_scripts, a.demo)}.items():
+                        "test scripts": ex.submit(build_scripts, a.demo), "drawing test": ex.submit(build_drawing)}.items():
             code, text = f.result()
             if code:
                 sys.exit(f"building the {name} failed:\n{text[-3000:]}")
