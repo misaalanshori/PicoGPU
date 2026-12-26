@@ -9,6 +9,7 @@ mod hstx;
 mod monitor;
 mod pio;
 mod png;
+mod si;
 mod sim;
 mod soc;
 mod usb;
@@ -34,13 +35,15 @@ pub struct Opts {
     pub hz: (u32, u32),
     pub miso_ns: i64,
     pub toggle: bool,
+    /// Analog wires: None = ideal.
+    pub wires: Option<si::SpiCfg>,
 }
 
 fn parse() -> (String, Opts) {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut o = Opts {
         elf: "../.pio/build/rp2350_fast/firmware.elf".into(), dll: "out/demo.dll".into(), out: "out".into(), p: Params::default(),
-        tm: Timing::default(), serial: true, overhead: 100, seed: 1, ms: 1000.0, verbose: false, shots: false, list: vec![], hz: (0, 0), miso_ns: 0, toggle: false,
+        tm: Timing::default(), serial: true, overhead: 100, seed: 1, ms: 1000.0, verbose: false, shots: false, list: vec![], hz: (0, 0), miso_ns: 0, toggle: false, wires: None,
     };
     let mut i = 1;
     while i < a.len() {
@@ -61,6 +64,22 @@ fn parse() -> (String, Opts) {
             "--spi-mhz" => { o.hz.0 = (v().parse::<f64>().unwrap() * 1e6) as u32; i += 1 }
             "--read-mhz" => { o.hz.1 = (v().parse::<f64>().unwrap() * 1e6) as u32; i += 1 }
             "--miso-ns" => { o.miso_ns = v().parse().unwrap(); i += 1 }
+            "--wires-cm" => { o.wires = Some(si::SpiCfg::new(v().parse().unwrap())); i += 1 }
+            "--wire-opt" => {
+                // name=value[,name=value]: overrides for --wires-cm
+                let w = o.wires.as_mut().expect("--wire-opt needs --wires-cm first");
+                for kv in v().split(',') {
+                    let (k, x) = kv.split_once('=').unwrap();
+                    let x: f64 = x.parse().unwrap();
+                    match k {
+                        "z0" => w.z0 = x, "rhost" => w.rout_host = x, "trhost" => w.tr_host_ns = x, "rgpu" => w.rout_gpu = x, "trgpu" => w.tr_gpu_ns = x,
+                        "rs" => w.r_series = x, "c" => w.c_load = x, "couple" => w.couple = x, "ground" => w.ground = x, "vhi" => w.vt_hi = x,
+                        "vlo" => w.vt_lo = x, "vhost" => w.vt_host = x, "noise" => w.noise_mv = x, "spread" => w.spread = x,
+                        _ => panic!("unknown wire option {}", k),
+                    }
+                }
+                i += 1;
+            }
             "--toggle-serial" => o.toggle = true,
             "--osr-full" => o.p.osr_full_on_restart = true,
             "--no-e5" => o.p.erratum_e5 = false,
@@ -91,6 +110,12 @@ fn boot(o: &Opts) -> Host {
     h.overhead_pct = o.overhead;
     h.hz = o.hz;
     h.miso_sample_delay = o.miso_ns * 1_000_000;
+    if let Some(w) = &o.wires {
+        let mut s = si::SpiSi::new(w.clone(), o.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        s.set_host_drive(33.0); // ESP32-S3 reset default: 20 mA
+        h.si = Some(s);
+        h.sim.soc.log_out = true;
+    }
     h.attach();
     h.echo = o.verbose;
     h
@@ -453,6 +478,97 @@ fn cmd_faults(o: Opts) {
     if !errs.is_empty() { std::process::exit(1) }
 }
 
+/// Bit error test of the SPI link through analog wires: raw packets, counted
+/// one by one, with the SDK's retries out of the picture.
+fn cmd_link(o: Opts) {
+    let mut h = boot(&o);
+    let d = Demo::load(&o.dll);
+    let api = h.api();
+    d.sym::<extern "C" fn(*const host::HostApi)>("demo_bind")(&api);
+    d.sym::<extern "C" fn()>("sdk_hal_init")();
+    let k = Sdk::new(&d);
+    (k.config)(1, 0);
+    let mut r = Rng(o.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let (mut lost, mut n, mut reads_bad, mut reads) = (0, 0, 0, 0);
+    let end = h.t + (o.ms * FS_PER_MS as f64) as u64;
+    while h.t < end && h.hang.is_none() {
+        // A unique value in VRAM proves this exact packet arrived intact.
+        let len = 200 + r.n(400) as usize;
+        let b: Vec<u8> = (0..len).map(|_| r.n(256) as u8).collect();
+        (k.upload)(0, b.as_ptr(), len as u32);
+        n += 1;
+        reads += 1;
+        if k.q::<1>(0xE1) != Some([1]) { reads_bad += 1 }
+        let base = h.sim.var32("g_vram").unwrap_or(0);
+        let o0 = base.wrapping_sub(0x2000_0000) as usize;
+        if h.sim.soc.ram.get(o0..o0 + len) != Some(&b[..]) { lost += 1 }
+    }
+    let w = h.si.as_ref().map_or(si::SpiCfg::new(0.0), |s| s.c.clone());
+    let (top, dip) = si::ringing(&w);
+    let g = h.si.as_ref().map_or([0; 8], |s| s.glitches);
+    println!("{:5.0} cm  peak {:.2} V dip {:.2} V  glitches sck {} mosi {} cs {} reset {}  uploads lost {:4}/{:<4} queries failed {:3}/{}", w.len_cm, top, dip,
+        g[2], g[0], g[1], g[7], lost, n, reads_bad, reads);
+}
+
+/// Eye diagrams of the real HSTX bitstream through the resistor network,
+/// wiring and cable.
+fn cmd_eye(o: Opts) {
+    let o_seed = o.seed;
+    let mut h = boot(&o);
+    let d = Demo::load(&o.dll);
+    let api = h.api();
+    d.sym::<extern "C" fn(*const host::HostApi)>("demo_bind")(&api);
+    d.sym::<extern "C" fn()>("demo_setup")();
+    let config = d.sym::<extern "C" fn(u8, u8)>("sdk_config");
+    let lp = d.sym::<extern "C" fn()>("demo_loop");
+    for (id, name) in [(0x01u8, "480p"), (0x03, "720p")] {
+        config(id, 0);
+        for _ in 0..6 { lp() }
+        // start in active video so the capture holds picture and blanking
+        h.delay_us(6_000);
+        h.sim.soc.hstx.cap.clear();
+        h.sim.soc.hstx.cap_len = 2600;
+        h.delay_us(200);
+        h.sim.soc.hstx.cap_len = 0;
+        let sym = h.sim.soc.hstx.cap[..2600].to_vec();
+        let mut lanes: [Vec<bool>; 4] = Default::default();
+        for s in &sym {
+            for b in 0..10 {
+                lanes[0].push(b < 5);
+                for l in 0..3 { lanes[l + 1].push(s[l] >> b & 1 != 0) }
+            }
+        }
+        let base = si::TmdsCfg::new(1e10 / h.sim.soc.hstx.mon.pix_fs as f64);
+        let mut rows: Vec<(String, si::TmdsCfg)> = vec![];
+        let mut show = |label: &str, c: si::TmdsCfg| rows.push((label.to_string(), c));
+        show("nominal: 220R, 2+3 cm wiring, 1.5 m cable", base.clone());
+        for cm in [5.0, 10.0, 15.0, 20.0, 30.0] { show(&format!("{} cm loose wire before the HDMI plug", cm), si::TmdsCfg { l_wire_cm: cm, z_wire: 130.0, coupling: 0.3, ..base.clone() }) }
+        for cm in [5.0, 10.0, 20.0] { show(&format!("{} cm wire between Pico and resistor", cm), si::TmdsCfg { l_stub_cm: cm, z_wire: 130.0, coupling: 0.3, ..base.clone() }) }
+        for r in [150.0, 270.0, 330.0, 470.0] { show(&format!("{} ohm resistors", r), si::TmdsCfg { r_series: r, ..base.clone() }) }
+        for tr in [500.0, 1500.0, 2200.0, 3000.0] { show(&format!("pin edge {:.1} ns", tr / 1000.0), si::TmdsCfg { tr_ps: tr, ..base.clone() }) }
+        for m in [3.0, 5.0, 10.0] { show(&format!("{} m cable", m), si::TmdsCfg { cable_m: m, ..base.clone() }) }
+        for j in [50.0, 100.0, 150.0] { show(&format!("{} ps rms clock jitter", j), si::TmdsCfg { rj_ps: j, ..base.clone() }) }
+        for d in [0.03, 0.06, 0.1] { show(&format!("clock duty cycle off by {:.0}%", d * 100.0), si::TmdsCfg { dcd: d, ..base.clone() }) }
+        show("P/N wires 3 cm different in length", si::TmdsCfg { skew_ps: 135.0, ..base.clone() });
+        show("bad build: 15 cm loose, 3 m, 60 ps, 4% duty", si::TmdsCfg { l_wire_cm: 15.0, z_wire: 130.0, coupling: 0.3, cable_m: 3.0, rj_ps: 60.0, dcd: 0.04, tr_ps: 1300.0, ..base.clone() });
+        let res: Vec<_> = std::thread::scope(|t| {
+            let lanes = &lanes;
+            let hs: Vec<_> = rows.iter().map(|(_, c)| t.spawn(move || si::tmds_eyes(c, lanes, o_seed))).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for ((label, c), e) in rows.iter().zip(&res) {
+            let w = e.iter().map(|x| x.width_ui).fold(f64::MAX, f64::min);
+            let g = e.iter().map(|x| x.height_mv).fold(f64::MAX, f64::min);
+            let err: usize = e[1..].iter().map(|x| x.errors).sum();
+            // DVI receivers want >= 150 mV; a TFP401 also wants the common mode
+            // no more than 300 mV below its 3.3 V supply.
+            let cm = 1650.0 * c.r_term / (c.r_term + c.r_series + c.rout);
+            let verdict = if g < 150.0 || w < 0.2 { "FAILS" } else if g < 300.0 || w < 0.4 { "marginal" } else { "ok" };
+            println!("{} {:44} eye {:5.0} mV x {:.2} UI  common mode -{:3.0} mV  errors {:5}  {}", name, label, g, w, cm, err, verdict);
+        }
+    }
+}
+
 fn main() {
     let (c, o) = parse();
     match c.as_str() {
@@ -461,6 +577,8 @@ fn main() {
         "profiles" => cmd_profiles(o),
         "stress" => cmd_stress(o),
         "faults" => cmd_faults(o),
+        "link" => cmd_link(o),
+        "eye" => cmd_eye(o),
         _ => println!("usage: picogpu-sim boot|demo [options]"),
     }
 }

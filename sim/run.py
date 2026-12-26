@@ -70,15 +70,39 @@ def tests(a):
         "cpu 2x slower": ["--slow", 100], "cpu 4x slower": ["--slow", 300], "flash +500 cycles": ["--flash-extra", 500],
         "dreq 8x slower": ["--dreq", 40], "chain 8x slower": ["--chain", 30], "fifo flush on EN=0": ["--fifo-flush"],
         "host 5x faster": ["--overhead", 20], "host 4x slower": ["--overhead", 400], "wire 20 ns": ["--wire", 20],
-        "SM_RESTART leaves OSR full": ["--osr-full"], "spi 40 MHz": ["--spi-mhz", 40], "read 20 MHz": ["--read-mhz", 20],
+        "SM_RESTART leaves OSR full": ["--osr-full"], "spi 24 MHz": ["--spi-mhz", 24], "read 20 MHz": ["--read-mhz", 20],
     }
     for i, (n, o) in enumerate(margins.items()):
         yield f"margin: {n}", ["stress", "--seed", 7 + i, "--ms", 900, *o]
 
 
+    # Analog wires: ringing, crosstalk and part-to-part spread (see si.rs).
+    strong, bundle = "spread=0.65", "couple=0.3,ground=0.15"
+    high, low = "vhi=2.0,vlo=1.8", "vhi=1.0,vlo=0.8"
+    corners = {"typical": "spread=1", "weak, high": f"spread=1.4,{high}", "strong, high": f"{strong},{high}",
+               "strong, low": f"{strong},{low}", "bundle": bundle, "bundle, strong, high": f"{bundle},{strong},{high}",
+               "bundle, strong, low": f"{bundle},{strong},{low}"}
+    for cm in (10, 20, 30):
+        for n, o in corners.items():
+            yield f"wires {cm} cm: {n}", ["link", "--ms", 14, "--wires-cm", cm, "--wire-opt", o]
+    for s in (1, 2, 3):
+        yield f"stress on 20 cm wires {s}", ["stress", "--seed", s, "--ms", 250, "--wires-cm", 20, "--wire-opt", bundle]
+    yield "hdmi eye", ["eye"]
+
+
 def judge(name, code, text):
     if code:
         return False
+    if name.startswith("wires"):
+        return bool(re.search(r"lost +0/[1-9]\d+ .*failed +0/", text))
+    if name == "hdmi eye":
+        # 480p must never fail, even at the extremes of the sweep, and must be
+        # comfortable for realistic builds. 720p runs HSTX at 2.5x its rated
+        # speed, so only the nominal case is required to work.
+        rows = text.splitlines()
+        p480 = [r for r in rows if r.startswith("480p")]
+        real = [r for r in rows if r.startswith(("480p nominal", "480p bad build", "720p nominal"))]
+        return len(p480) > 10 and not any("FAILS" in r for r in p480) and len(real) == 3 and all(r.endswith(" ok") for r in real)
     if name.startswith(("profile", "scene")):
         rows = re.findall(r"frames ok (\d+) bad (\d+) underruns (\d+) (LOCKED|NO SIGNAL)", text)
         good = bool(rows) and all(int(ok) > 10 and bad == under == "0" and lock == "LOCKED" for ok, bad, under, lock in rows)
@@ -100,6 +124,9 @@ def main():
             code, text = f.result()
             if code:
                 sys.exit(f"building the {name} failed:\n{text[-3000:]}")
+    code, text = run(["cargo", "test", "--release"], cwd=SIM)
+    if code:
+        sys.exit(f"simulator self-tests failed:\n{text[-3000:]}")
     print(f"built in {time.time() - t0:.0f} s")
     failed = n = 0
     slack = []

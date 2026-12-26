@@ -20,6 +20,7 @@ struct HostApi {
     void (*spi)(void *, const uint8_t *tx, uint8_t *rx, uint32_t len, uint32_t hz, int per_byte);
     void (*log)(void *, const char *, uint32_t);
     void (*attach_te)(void *, void (*)(void));
+    void (*drive_cap)(void *, int, int);
 };
 extern HostApi g_host;
 

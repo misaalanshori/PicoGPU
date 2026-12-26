@@ -147,6 +147,9 @@ pub struct Soc {
     pub contention_pins: u32,
     pub busy_rises: Vec<u64>,
     pub te_log: Vec<(u64, bool)>,
+    /// Edges on pins the GPU drives towards the host (MISO, BUSY, TE), fs.
+    pub out_edges: Vec<(u64, u32, bool)>,
+    pub log_out: bool,
     // timer
     alarms: [u32; 4],
     armed: u32,
@@ -234,6 +237,8 @@ impl Soc {
             contention_pins: 0,
             busy_rises: vec![],
             te_log: vec![],
+            out_edges: vec![],
+            log_out: false,
             alarms: [0; 4],
             armed: 0,
             timer_intr: 0,
@@ -941,6 +946,10 @@ impl Soc {
             let ch = v ^ self.pins;
             self.pins = v;
             let vis = v & self.mask_in;
+            if self.log_out {
+                let f = self.fs(t);
+                for p in [PIN_MISO, PIN_BUSY, PIN_TE] { if ch >> p & 1 != 0 { self.out_edges.push((f, p, v >> p & 1 != 0)) } }
+            }
             self.pin_hist.push_back((t + 2, vis));
             self.poke(E_PIO, t + 2);
             if ch >> PIN_BUSY & 1 != 0 && v >> PIN_BUSY & 1 != 0 { let f = self.fs(t); self.busy_rises.push(f); if self.busy_rises.len() > 4096 { self.busy_rises.drain(..2048); } }
@@ -999,6 +1008,12 @@ impl Soc {
             if off < 0x180 { self.update_masks(t) }
         }
         self.gpio_irq();
+    }
+
+    /// (drive mA, fast slew) configured for a pad.
+    pub fn pad_drive(&self, g: usize) -> (u32, bool) {
+        let p = self.apb[ix(PADS) + 1 + g];
+        ([2, 4, 8, 12][(p >> 4 & 3) as usize], p & 1 != 0)
     }
 
     /// Pin values after the two-flop synchroniser.

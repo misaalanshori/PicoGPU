@@ -2,6 +2,7 @@
 //! real sources, compiled natively into a DLL; its Arduino / HAL calls land
 //! here and turn into pin waveforms against the emulated RP2350.
 
+use crate::si::{Edge, SpiSi};
 use crate::sim::Sim;
 use crate::soc::*;
 use std::ffi::c_void;
@@ -18,6 +19,7 @@ pub struct HostApi {
     spi: extern "C" fn(*mut c_void, *const u8, *mut u8, u32, u32, i32),
     log: extern "C" fn(*mut c_void, *const u8, u32),
     attach_te: extern "C" fn(*mut c_void, Option<extern "C" fn()>),
+    drive_cap: extern "C" fn(*mut c_void, i32, i32),
 }
 
 pub struct Host {
@@ -44,9 +46,12 @@ pub struct Host {
     /// Bit positions to corrupt (noise injection): flips MOSI on that bit index.
     pub glitch: Option<Box<dyn FnMut(u64) -> bool>>,
     pub bitno: u64,
+    mosi: bool,
     pub undriven_reads: u64,
     /// Override the SPI clock the demo asks for (write, read), Hz.
     pub hz: (u32, u32),
+    /// Analog model of the jumper wires; None = ideal wires.
+    pub si: Option<SpiSi>,
 }
 
 // ESP32 GPIO numbers used by the demo -> RP2350 GPIOs
@@ -59,7 +64,7 @@ impl Host {
         Host {
             t: sim.now_fs, sim, overhead_pct: 100, rng: 0x9e37_79b9_7f4a_7c15, jitter: true, te_isr: None, te_seen: 0, te_missed_short: 0,
             te_isr_calls: 0, log: vec![], linebuf: String::new(), echo: false, t0: 0, spi_bytes: 0, hang: None, deadline: u64::MAX,
-            miso_sample_delay: 0, glitch: None, bitno: 0, undriven_reads: 0, hz: (0, 0),
+            miso_sample_delay: 0, glitch: None, bitno: 0, mosi: false, undriven_reads: 0, hz: (0, 0), si: None,
         }
     }
 
@@ -105,7 +110,29 @@ impl Host {
         }
     }
 
+    /// Push driver edges through the wires and hand the GPU what its inputs see.
+    fn drive_analog(&mut self, edges: &[Edge], settle_ns: f64) {
+        let si = self.si.as_mut().unwrap();
+        let t0 = edges[0].0 - 0.2;
+        si.note(edges);
+        let t1 = edges.last().unwrap().0 + settle_ns;
+        let out = si.receive(&[0, 1, 2, 4, 7], t0, t1);
+        for e in edges { si.glitches[e.1] -= 1 }
+        for e in &out { si.glitches[e.1] += 1 }
+        si.extra_edges += (out.len() as u64).saturating_sub(edges.len() as u64);
+        for (t, w, up) in out { self.sim.soc.push_host((t * NS as f64) as u64, HostEv::Pin(w as u32, up)) }
+    }
+
     fn pin(&mut self, p: u32, v: bool) {
+        if self.si.is_some() {
+            self.collect_gpu_edges();
+            // writing the level a pin already has is not an edge
+            if self.si.as_ref().unwrap().level(p as usize) == v { return }
+            let e = (self.t as f64 / NS as f64, p as usize, v);
+            self.drive_analog(&[e], 60.0);
+            self.t += 60 * NS; // GPIO writes are at least this far apart
+            return;
+        }
         let at = self.t + self.sim.soc.p.wire_delay;
         self.sim.soc.push_host(at, HostEv::Pin(p, v));
     }
@@ -137,6 +164,11 @@ impl Host {
             self.sim.soc.miso_bits.clear();
             self.sim.soc.miso_driven.clear();
             let mut t = self.t;
+            if self.si.is_some() {
+                self.spi_analog(&tx, &mut rx, i, n, half);
+                i += n;
+                continue;
+            }
             for b in 0..n {
                 let v = tx.map_or(0, |x| x[i + b]);
                 for k in (0..8).rev() {
@@ -170,6 +202,49 @@ impl Host {
         self.spi_bytes += len as u64;
         self.spend(400);
         self.catch_up();
+    }
+
+    /// The GPU's own edges (MISO, BUSY, TE) travel the same bundle of wires.
+    fn collect_gpu_edges(&mut self) {
+        let (ma, fast) = self.sim.soc.pad_drive(3);
+        self.si.as_mut().unwrap().set_gpu_drive(ma, fast);
+        let own: Vec<Edge> = self.sim.soc.out_edges.drain(..).map(|(f, p, up)| (f as f64 / NS as f64, p as usize, up)).collect();
+        self.si.as_mut().unwrap().note(&own);
+    }
+
+    /// One FIFO chunk with analog wires: MOSI and SCK as waveforms, MISO sampled
+    /// from the waveform produced by the GPU's actual output edges.
+    fn spi_analog(&mut self, tx: &Option<&[u8]>, rx: &mut Option<&mut [u8]>, i: usize, n: usize, half: u64) {
+        let ns = |fs: u64| fs as f64 / NS as f64;
+        let mut e: Vec<Edge> = vec![];
+        let mut last = self.mosi;
+        let mut t = self.t;
+        let mut rises = vec![];
+        for b in 0..n {
+            let v = tx.map_or(0, |x| x[i + b]);
+            for k in (0..8).rev() {
+                let bit = v >> k & 1 != 0;
+                if bit != last { e.push((ns(t), 0, bit)); last = bit }
+                e.push((ns(t + half), 2, true));
+                e.push((ns(t + 2 * half), 2, false));
+                rises.push(t + half);
+                t += 2 * half;
+            }
+        }
+        self.mosi = last;
+        self.collect_gpu_edges();
+        self.drive_analog(&e, 70.0);
+        self.t = t + 70 * NS;
+        self.sim.run_until(self.t);
+        self.collect_gpu_edges();
+        if let Some(r) = rx.as_deref_mut() {
+            let si = self.si.as_mut().unwrap();
+            for (q, rise) in rises.iter().enumerate() {
+                let bit = si.sample_miso(ns((*rise as i64 + self.miso_sample_delay) as u64));
+                let b = &mut r[i + q / 8];
+                *b = *b << 1 | bit as u8;
+            }
+        }
     }
 
     pub fn delay_us(&mut self, us: u64) {
@@ -207,7 +282,12 @@ impl Host {
         extern "C" fn at(c: *mut c_void, f: Option<extern "C" fn()>) {
             unsafe { let h = &mut *(c as *mut Host); h.catch_up(); h.te_seen = h.sim.soc.te_log.len(); h.te_isr = f }
         }
-        HostApi { ctx: self as *mut Host as *mut c_void, digital_write: dw, digital_read: dr, delay_us: du, micros: mi, spi: sp, log: lg, attach_te: at }
+        extern "C" fn dc(c: *mut c_void, _pin: i32, cap: i32) {
+            // Datasheet: 40 mA at 0.66 V drop for the strongest setting, i.e.
+            // 16.5 ohm; the weaker ones are 20, 10 and 5 mA.
+            unsafe { if let Some(s) = &mut (*(c as *mut Host)).si { s.set_host_drive([132.0, 66.0, 33.0, 16.5][cap as usize & 3]) } }
+        }
+        HostApi { drive_cap: dc, ctx: self as *mut Host as *mut c_void, digital_write: dw, digital_read: dr, delay_us: du, micros: mi, spi: sp, log: lg, attach_te: at }
     }
 }
 

@@ -53,8 +53,33 @@ so CPU costs are estimates on the slow side, and DMA and flash latencies are
 derived from documentation. That is what the margin tests are for: a design is
 only considered safe when it passes with those numbers several times worse.
 
-It cannot tell you about anything electrical: TMDS signal quality over your
-wiring, PLL jitter, stability at 384 MHz, or how a particular monitor behaves.
+## Signal integrity
+
+`src/si.rs` adds an electrical model on top of the digital one. Wires are solved
+as transmission lines, so reflections and ringing come out of the physics; the
+solver is unit-tested against cases with exact answers.
+
+- **SPI** (`link`, or `--wires-cm N` with any test): driver strength, edge speed,
+  ringing, crosstalk between neighbours, shared-ground bounce, noise and Schmitt
+  thresholds decide what the GPU's pins see, and the real firmware has to cope.
+- **HDMI** (`eye`): the real HSTX bitstream goes through pin driver, resistor,
+  wiring, cable and 50 ohm sink. The eye must exceed the 150 mV a DVI receiver
+  needs (TI TFP401 datasheet).
+
+```powershell
+./target/release/picogpu-sim eye
+./target/release/picogpu-sim link --wires-cm 20 --wire-opt couple=0.3,spread=0.65
+```
+
+Known inputs: ESP32-S3 drive currents (datasheet), DVI receiver limits, resistor
+values, bit patterns and timing. **Assumed:** RP2350 output resistance and edge
+time, its input thresholds, clock jitter, wire impedance and coupling. No public
+numbers were found for those, so tests sweep them instead of trusting one value.
+
+It therefore shows which designs are robust and what breaks first. It cannot
+measure your board: whether 720p works depends on the pin edge time (it fails
+above about 1.3 ns) and clock jitter (fails near 100 ps rms), and both vary from
+chip to chip. Stability at 384 MHz and monitor quirks are not modelled at all.
 
 ## Files
 

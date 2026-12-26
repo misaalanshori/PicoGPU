@@ -36,6 +36,10 @@ pub struct Hstx {
     pub words: u64,
     pub min_level: usize,
     pub mon: Monitor,
+    /// Record the 10-bit symbols of all three lanes until this many are held.
+    pub cap_len: usize,
+    pub cap: Vec<[u16; 3]>,
+    enc: [crate::si::TmdsEnc; 3],
 }
 
 impl Hstx {
@@ -44,7 +48,7 @@ impl Hstx {
             fifo: VecDeque::new(), pushed: VecDeque::new(), min_slack: u64::MAX, seen: VecDeque::new(), wof: false, en: false, csr: 0x1005_0600, bit: [0; 8],
             expand_shift: 0x0100_0100, expand_tmds: 0, st: St::Cmd, t_fs: NEVER, waiting: true, pix_fs: 0, hz: 0,
             ever: false, underruns: 0, underrun_log: vec![], bad_cmds: 0, overflows: 0, words: 0, min_level: 8,
-            mon: Monitor::new(),
+            mon: Monitor::new(), cap_len: 0, cap: vec![], enc: Default::default(),
         }
     }
 
@@ -174,6 +178,24 @@ impl Hstx {
         v
     }
 
+    fn cap_raw(&mut self, w: u32, n: u32) {
+        if self.cap.len() >= self.cap_len { return }
+        for e in self.enc.iter_mut() { e.control() }
+        for _ in 0..n { self.cap.push([w as u16 & 0x3ff, (w >> 10) as u16 & 0x3ff, (w >> 20) as u16 & 0x3ff]) }
+    }
+
+    fn cap_pixel(&mut self, w: u32) {
+        if self.cap.len() >= self.cap_len { return }
+        let e = self.expand_tmds;
+        let mut s = [0u16; 3];
+        for l in 0..3 {
+            let f = e >> (l * 8);
+            let b = w.rotate_right(f & 31) as u8 & !(((1u16 << (7 - (f >> 5 & 7))) - 1) as u8);
+            s[l] = self.enc[l].encode(b);
+        }
+        self.cap.push(s);
+    }
+
     fn colour(&self, w: u32) -> u32 {
         let lane = |rot: u32, nb: u32| -> u32 {
             let b = w.rotate_right(rot) & 0xff;
@@ -218,7 +240,7 @@ impl Hstx {
                     }
                 }
                 St::RepeatWord(tm, n) => {
-                    if tm { let c = self.colour(w); self.mon.pixels(self.t_fs, n, c) } else { self.mon.raw(self.t_fs, n, w) }
+                    if tm { let c = self.colour(w); self.mon.pixels(self.t_fs, n, c) } else { self.mon.raw(self.t_fs, n, w); self.cap_raw(w, n) }
                     self.t_fs += n as u64 * self.pix_fs;
                     self.st = St::Cmd;
                 }
@@ -234,6 +256,7 @@ impl Hstx {
                     let k = match self.expand_shift >> 24 & 31 { 0 => 32, k => k }.min(n);
                     let sh = self.expand_shift >> 16 & 31;
                     let mut v = w;
+                    if self.cap.len() < self.cap_len { let mut x = w; for _ in 0..k { self.cap_pixel(x); x = x.rotate_right(sh) } }
                     if !self.mon.capturing { self.mon.pixels(self.t_fs, k, 0) } else { for j in 0..k {
                         let c = self.colour(v);
                         self.mon.pixels(self.t_fs + j as u64 * self.pix_fs, 1, c);
