@@ -8,7 +8,7 @@ The host sends commands. The GPU draws. Your main MCU never touches a pixel.
 
 ## What It Is
 
-PicoGPU turns a Raspberry Pi Pico 2 into a standalone display controller. Connect it to a monitor via DVI/HDMI, connect your host MCU via SPI, and drive it using the [host SDK](PicoGPU/host_sdk/).
+PicoGPU turns a Raspberry Pi Pico 2 into a standalone display controller. Connect it to a monitor via DVI/HDMI, connect your host MCU via SPI, and drive it using the [host SDK](host_sdk/).
 
 ```
 Your MCU  ──── SPI ────►  PicoGPU (RP2350)  ──── DVI/HDMI ────►  Monitor
@@ -64,31 +64,23 @@ If 720p is unstable but 640×480 works, the cause is almost certainly electrical
 
 ---
 
-## Building and Flashing
+## Building, Testing and Flashing
 
-### Prerequisites
+**[RUNNING.md](RUNNING.md)** has the complete instructions: which folders have to lie
+next to each other, how to run everything on a PC without hardware, how to flash both
+boards, what you should see, and what to do when it does not work.
 
-- [PlatformIO](https://platformio.org/) with the `maxgerhardt/platform-raspberrypi` platform
-- The `pico_hdmi` library submodule (included in this repo as a sibling directory)
+In short, once the folders are set up:
 
-### Build
-
-```bash
-cd PicoGPU
-pio run -e rp2350_fast
+```powershell
+python sim/run.py          # test the firmware on the PC
+pio run -e rp2350_fast     # build it
 ```
+
+Then hold BOOTSEL on the Pico 2 while plugging it in, and copy
+`.pio/build/rp2350_fast/firmware.uf2` to the drive named `RP2350`.
 
 The default `rp2350_fast` environment builds with all Phase 0–4 features enabled at 384 MHz / 1.30 V.
-
-### Flash
-
-Hold the BOOTSEL button on the Pico 2, connect USB, release BOOTSEL, then:
-
-```bash
-pio run -e rp2350_fast --target upload
-```
-
-Or copy `.pio/build/rp2350_fast/firmware.uf2` to the RPI-RP2 mass storage drive.
 
 ---
 
@@ -183,7 +175,7 @@ All host→GPU communication uses a fixed packet format:
 - The host must wait for BUSY LOW before each packet. BUSY rises in hardware when CS falls and drops when the GPU has room for another full packet.
 - Query responses are read in a second CS window once BUSY drops, framed as `[0xA5][len][payload][CRC-16]` (`0x5A` = rejected).
 
-The SDK in `PicoGPU/host_sdk/` handles all of this automatically.
+The SDK in `host_sdk/` handles all of this automatically.
 
 ---
 
@@ -318,7 +310,8 @@ How it works (`src/vm/`):
 
 ```
 picoGPU/
-├── PicoGPU/                        ← Firmware (PlatformIO project)
+├── PicoGPU/                        ← Firmware (PlatformIO project, this repository)
+│   ├── RUNNING.md                  ← How to run everything
 │   ├── platformio.ini
 │   ├── include/
 │   │   ├── feature_flags.h         ← All compile-time feature switches
@@ -345,19 +338,20 @@ picoGPU/
 │       ├── README.md               ← Quick-start
 │       └── DOCS.md                 ← Full integration reference
 │
-├── pico_hdmi/                      ← DVI/HDMI output library (fork)
-├── RP2040-RP2350-GPU-Coprocessor-Specification.md
-└── Technical-Implementation-Plan.md
+├── PicoGPU_Demo/                   ← Demo for the ESP32-S3 (separate repository)
+├── pico_hdmi/                      ← DVI/HDMI output library (fork, separate repository)
+├── platform-raspberrypi/           ← Provides a build script (separate repository)
+└── pawn/                           ← Script compiler sources (separate repository)
 ```
 
 ---
 
 ## Host SDK
 
-See [`PicoGPU/host_sdk/`](PicoGPU/host_sdk/) for the plain-C host driver.
+See [`host_sdk/`](host_sdk/) for the plain-C host driver.
 
-- **[README.md](PicoGPU/host_sdk/README.md)** — quick-start snippet
-- **[DOCS.md](PicoGPU/host_sdk/DOCS.md)** — complete integration reference: every API, every wire format, every behavior and caveat
+- **[README.md](host_sdk/README.md)** — quick-start snippet
+- **[DOCS.md](host_sdk/DOCS.md)** — complete integration reference: every API, every wire format, every behavior and caveat
 
 The SDK is MCU-agnostic. Implement six HAL functions (`gpu_hal_spi_write`, `gpu_hal_spi_read`, `gpu_hal_cs_assert`, `gpu_hal_cs_deassert`, `gpu_hal_busy`, `gpu_hal_delay_us`) for your platform and you're done.
 

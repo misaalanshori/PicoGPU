@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Build everything and run the PicoGPU timing tests. No hardware needed.
 
-    python sim/run.py            # about a minute
+    python sim/run.py            # about three minutes
     python sim/run.py --seeds 60 # longer random stress
     python sim/run.py --shots    # also save monitor captures to sim/out/shots
 
-Needs: PlatformIO, Rust (cargo) and Zig, plus two folders next to PicoGPU:
-the PicoGPU_Demo repo (override with --demo) and the Pawn sources, for compiling
-test scripts (git clone https://codeberg.org/compuphase/pawn).
+RUNNING.md lists the programs and folders this needs. --demo gives another place
+for the PicoGPU_Demo repository.
 """
 import argparse, concurrent.futures as cf, os, pathlib, re, shutil, subprocess, sys, time
 

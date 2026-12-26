@@ -4,8 +4,8 @@
     python sim/view.py                  # ideal wires
     python sim/view.py --wires-cm 20    # 20 cm jumper wires, with voltages
 
-Everything after view.py goes to the viewer. Needs what run.py needs, plus
-Rust 1.98 or newer. The first build takes a few minutes.
+Everything after view.py goes to the viewer. Needs what run.py needs; rustup
+fetches Rust 1.100 by itself. The first build takes a few minutes.
 """
 import pathlib, subprocess, sys
 

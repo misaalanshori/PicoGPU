@@ -4,14 +4,14 @@ Runs the **real `firmware.elf`** on an emulated RP2350, wired to the **real ESP3
 demo and host SDK**, and measures what a monitor would see. No hardware needed.
 
 ```powershell
-python sim/run.py             # build everything and run all tests (about two minutes)
+python sim/run.py             # build everything and run all tests (about three minutes)
 python sim/run.py --shots     # also save monitor captures to sim/out/shots
 python sim/run.py --seeds 100 # more random stress
 python sim/calibrate.py       # compare with firmware that ran on the board
 ```
 
-Needs PlatformIO, Rust and Zig on Windows, and next to `PicoGPU`: `PicoGPU_Demo`
-and the Pawn sources (`git clone https://codeberg.org/compuphase/pawn`).
+It runs on Windows. [RUNNING.md](../RUNNING.md#1-set-up-the-folders-once) lists the
+programs and folders it needs.
 
 ## Watching it live
 
