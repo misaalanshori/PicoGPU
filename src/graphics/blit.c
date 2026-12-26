@@ -190,18 +190,18 @@ void handle_draw_vram_sprite(const uint8_t *payload, uint16_t len) {
     bool     use_pal = (flags & TRANSFORM_PALETTE)  != 0;
 
     uint32_t bytes_per_px = (g_fb_bpp == 16) ? 2 : 1;
-    uint32_t sprite_size  = (uint32_t)src_w * src_h * bytes_per_px;
+    uint64_t sprite_size  = (uint64_t)src_w * src_h * bytes_per_px;
 
-    if (offset + sprite_size > g_vram_size) {
+    if (offset > g_vram_size || sprite_size > g_vram_size - offset) {
         coprocessor_set_error(ERR_INVALID_PARAM); return;
     }
 
     const uint8_t *sprite = g_vram + offset;
 
-    // Iterate over destination pixels, computing source pixel index for each transform
+    // Iterate over the unrotated sprite: flip the source, rotate the destination
     for (uint16_t dy = 0; dy < src_h; dy++) {
         for (uint16_t dx = 0; dx < src_w; dx++) {
-            // Source pixel coordinates before rotation
+            // Position in the flipped, not yet rotated sprite
             uint16_t sx_raw = dx;
             uint16_t sy_raw = dy;
 
@@ -209,18 +209,8 @@ void handle_draw_vram_sprite(const uint8_t *payload, uint16_t len) {
             uint16_t sx = hflip ? (src_w - 1 - sx_raw) : sx_raw;
             uint16_t sy = vflip ? (src_h - 1 - sy_raw) : sy_raw;
 
-            // Apply rotation (pure index arithmetic — no trig)
-            uint16_t final_sx, final_sy;
-            switch (rot) {
-                case ROT_0:   final_sx = sx;           final_sy = sy;           break;
-                case ROT_90:  final_sx = sy;            final_sy = src_w-1-sx;  break;
-                case ROT_180: final_sx = src_w-1-sx;   final_sy = src_h-1-sy;  break;
-                case ROT_270: final_sx = src_h-1-sy;   final_sy = sx;           break;
-                default:      final_sx = sx;           final_sy = sy;           break;
-            }
-
             // Read source pixel from VRAM
-            uint32_t src_idx = (uint32_t)final_sy * src_w + final_sx;
+            uint32_t src_idx = (uint32_t)sy * src_w + sx;
             uint16_t pix;
             if (bytes_per_px == 2) {
                 pix = (uint16_t)sprite[src_idx*2] | ((uint16_t)sprite[src_idx*2+1] << 8);
@@ -237,18 +227,20 @@ void handle_draw_vram_sprite(const uint8_t *payload, uint16_t len) {
                 if (!is_key) pix = pal_col;
             }
 
-            // Compute destination position
-            int16_t out_x, out_y;
-            if (rot == ROT_90 || rot == ROT_270) {
-                // After 90/270 rotation, sprite width and height swap
-                out_x = dst_x + (int16_t)dy;
-                out_y = dst_y + (int16_t)dx;
-            } else {
-                out_x = dst_x + (int16_t)dx;
-                out_y = dst_y + (int16_t)dy;
+            // Rotate clockwise around the sprite; at 90 and 270 degrees its
+            // width and height swap on the screen (no trigonometry needed).
+            int out_x, out_y;
+            switch (rot) {
+                case ROT_90:  out_x = src_h - 1 - dy; out_y = dx;             break;
+                case ROT_180: out_x = src_w - 1 - dx; out_y = src_h - 1 - dy; break;
+                case ROT_270: out_x = dy;             out_y = src_w - 1 - dx; break;
+                default:      out_x = dx;             out_y = dy;             break;
             }
-
-            effect_write_pixel(out_x, out_y, pix);
+            out_x += dst_x;
+            out_y += dst_y;
+            if (out_x >= 0 && out_x < g_fb_width && out_y >= 0 && out_y < g_fb_height) {
+                effect_write_pixel((int16_t)out_x, (int16_t)out_y, pix);
+            }
         }
     }
     coprocessor_set_error(ERR_OK);
