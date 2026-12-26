@@ -15,7 +15,9 @@ Your MCU  ──── SPI ────►  PicoGPU (RP2350)  ──── DVI/H
               ◄──── MISO ─────                ◄──── BUSY/TE ─────
 ```
 
-**Current implementation status:** Phases 0–3 complete. Every output profile and demo scene passes the [timing simulator](sim/README.md), which runs the real firmware on a PC. Pawn VM scripting (Phase 4) is defined and stubbed.
+**Current implementation status:** Phases 0–4 complete. Every output profile and demo scene passes the [timing simulator](sim/README.md), which runs the real firmware on a PC.
+
+With [scripts](#scripts), the host does not even have to send the drawing commands: the GPU runs a small program of yours at every display refresh.
 
 ---
 
@@ -76,7 +78,7 @@ cd PicoGPU
 pio run -e rp2350_fast
 ```
 
-The default `rp2350_fast` environment builds with all Phase 0–3 features enabled at 384 MHz / 1.30 V.
+The default `rp2350_fast` environment builds with all Phase 0–4 features enabled at 384 MHz / 1.30 V.
 
 ### Flash
 
@@ -112,7 +114,12 @@ All features are enabled or disabled at compile time via `-D` flags in `platform
 | `FEATURE_CAPTURE_REGION` | `1` | Framebuffer→VRAM region capture |
 | `FEATURE_ARBITRARY_ROTATION` | `0` | Non-orthogonal sprite rotation (FPU, planned) |
 | `FEATURE_VECTOR_FONTS` | `0` | stb_truetype scalable fonts (planned) |
-| `FEATURE_PAWN_VM` | `0` | Pawn scripting VM (Phase 4, planned) |
+| `FEATURE_PAWN_VM` | `1` | Scripts in Pawn |
+| `FEATURE_PAWN_FLOAT` | `1` | Floating point for scripts |
+| `FEATURE_VM_COOPERATIVE` | `1` | Scripts can take turns with SPI commands |
+| `FEATURE_VM_PARALLEL_CORE1` | `1` | Scripts can run on the second core |
+| `FEATURE_VM_SANDBOX` | `1` | Confine scripts to their own memory with the MPU |
+| `VM_TIME_LIMIT_MS` | `250` | Longest run of a script in blocking mode |
 
 > Video timing does not depend on the CPU clock. The higher speed only makes drawing faster.
 
@@ -270,11 +277,40 @@ Power-on / RESET / SOFT_RESET
 | Core | Role |
 |---|---|
 | **Core 0** | Command processing: drains SPI ring buffer, parses packets, routes opcodes, executes draw commands, manages MISO responses |
-| **Core 1** | Two interrupts per frame: flips buffers and raises TE when vertical blanking starts, lowers TE when it ends. Otherwise asleep |
+| **Core 1** | Two interrupts per frame: flips buffers and raises TE when vertical blanking starts, lowers TE when it ends. Runs scripts in parallel mode, otherwise asleep |
 
 `SWAP_BUFFERS` and `END_FRAME` set `g_state.swap_pending`; Core 1 flips the pointers at the next VBLANK. Until then, commands that draw wait, so the frame about to be shown is never overwritten.
 
 Backpressure is in hardware: a PIO state machine raises BUSY the moment CS falls, and the firmware releases it once another full-size packet fits in the ring.
+
+---
+
+## Scripts
+
+A script is compiled on the PC, uploaded once, and then drawn by the GPU on its own:
+
+```c
+#include <picogpu>
+
+public on_vblank()
+{
+    FillScreen(0)
+    FillCircle(160 + VblankCount() % 100, 120, 20, Rgb(255, 0, 0))
+    SwapBuffers()
+}
+```
+
+```bash
+python tools/pawnc.py ball.p -H ball.h     # needs the Pawn sources, see the tool's help
+```
+
+[DOCS.md, section 26](host_sdk/DOCS.md#26-scripts--pawn-vm) explains loading, scheduling, passing data and handling errors.
+
+How it works (`src/vm/`):
+
+- The [Pawn](https://www.compuphase.com/pawn/) interpreter, unmodified, runs on a stack of its own next to the main loop. A timer ends each time slice whatever the script is doing, so an endless loop delays SPI commands by microseconds and never blocks RESET.
+- The interpreter runs unprivileged. While it does, the memory protection unit lets it see flash and the script's own memory only. A stray access stops the script, not the GPU.
+- Drawing functions build the same payloads as the host's packets and go through the same dispatcher.
 
 ---
 
@@ -297,7 +333,10 @@ picoGPU/
 │   │   ├── protocol/               ← Packet parser, opcode dispatcher
 │   │   ├── state/                  ← GPU state struct
 │   │   ├── transport/              ← SPI PIO slave, DMA ring, flow control
+│   │   ├── vm/                     ← Scripts: loading, scheduling, protection, functions
 │   │   └── hal/rp2350/             ← Display HAL, DMA scanout engine
+│   ├── lib/pawn_amx/               ← Pawn interpreter (CompuPhase, Apache 2.0)
+│   ├── tools/                      ← Script compiler and include file
 │   ├── sim/                        ← PC simulator: runs firmware.elf, checks timing
 │   └── host_sdk/                   ← Host-side driver (plain C)
 │       ├── gpu_driver.h / .c       ← Public API + implementation
@@ -338,4 +377,4 @@ The SDK is MCU-agnostic. Implement six HAL functions (`gpu_hal_spi_write`, `gpu_
 | 1 | ✅ Complete | All 20 drawing primitives, FILL_SCREEN, BLIT_SPRITE, UPLOAD_VRAM, DRAW_VRAM_SPRITE, text, VRAM, profiles |
 | 2 | ✅ Complete | Scissor stack, pixel formats, dither, blend, BEGIN/END_FRAME, frame stats, event buffer |
 | 3 | ✅ Complete | FPU primitives, named VRAM, display lists, region ops (copy/scroll/tilemap/9-patch/capture) |
-| 4 | 🔲 Planned | Pawn VM scripting (LOAD_PROCEDURE, EXEC_PROCEDURE, SCHEDULE_PROCEDURE) |
+| 4 | ✅ Complete | Pawn scripts: load, exec, schedule on VBLANK / BEGIN_FRAME / END_FRAME; blocking, cooperative and parallel modes |
