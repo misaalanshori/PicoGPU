@@ -641,6 +641,10 @@ void handle_draw_primitive(const uint8_t *payload, uint16_t len) {
     if (!g_fb_back) { coprocessor_set_error(ERR_NOT_ACTIVE); return; }
     if (len < 1) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
 
+    // Handlers only report failures; without this a successful draw would leave
+    // the previous command's error in GET_STATUS.
+    coprocessor_set_error(ERR_OK);
+
     uint8_t sub_op = payload[0];
     switch (sub_op) {
         case PRIM_SET_PIXEL:            prim_set_pixel(payload, len);            break;
