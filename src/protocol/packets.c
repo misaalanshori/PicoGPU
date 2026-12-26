@@ -53,6 +53,15 @@ static void send_response(uint8_t marker, const uint8_t *data, uint32_t len) {
 // ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
+static uint32_t s_damaged;  // since power-on
+
+static void damaged(void) {
+    s_damaged++;
+    coprocessor_set_error(ERR_CRC_MISMATCH);
+}
+
+uint32_t packets_damaged(void) { return s_damaged; }
+
 bool packets_process(void) {
     spi_txn_t t;
     if (!spi_slave_next(&t)) return false;
@@ -70,22 +79,22 @@ bool packets_process(void) {
         uint8_t hdr[4] = { 0 };
         memcpy(hdr, spi_slave_data(&t, pos, left < 4u ? left : 4u), left < 4u ? left : 4u);
         if (hdr[0] != SPI_SYNC_BYTE) {
-            if (hdr[0] != 0u) coprocessor_set_error(ERR_CRC_MISMATCH);
+            if (hdr[0] != 0u) damaged();
             break;
         }
         const uint8_t  op  = hdr[1];
         const uint32_t len = (uint32_t)hdr[2] | (uint32_t)hdr[3] << 8u;
         wants_reply = op >= 0xE0u || op == OP_VRAM_ALLOC_NAMED || op == OP_VRAM_LOOKUP;
-        if (left < 6u) { coprocessor_set_error(ERR_CRC_MISMATCH); break; }
+        if (left < 6u) { damaged(); break; }
         if (len > SPI_MAX_PAYLOAD) { coprocessor_set_error(ERR_PAYLOAD_TOO_LARGE); break; }
-        if (left < len + 6u) { coprocessor_set_error(ERR_CRC_MISMATCH); break; }
+        if (left < len + 6u) { damaged(); break; }
 
         uint8_t tail[2];
         memcpy(tail, spi_slave_data(&t, pos + 4u + len, 2u), 2u);
         const uint8_t *payload = spi_slave_data(&t, pos + 4u, len);
         const uint16_t crc = crc16_block(crc16_block(0xFFFFu, &hdr[1], 3u), payload, len);
         if (crc != ((uint16_t)tail[0] | (uint16_t)tail[1] << 8u)) {
-            coprocessor_set_error(ERR_CRC_MISMATCH);
+            damaged();
             break;
         }
         dispatch_host_command(op, payload, (uint16_t)len);

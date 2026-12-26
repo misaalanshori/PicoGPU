@@ -162,6 +162,12 @@ static void handle_get_sram_free(void) {
     dispatch_set_response(buf, 4);
 }
 
+static void handle_get_link_errors(void) {
+    uint8_t buf[4];
+    put_u32le(buf, packets_damaged());
+    dispatch_set_response(buf, 4);
+}
+
 static void handle_get_version(void) {
     uint8_t buf[4] = {
         GPU_VERSION_MAJOR,
@@ -505,6 +511,7 @@ void dispatch_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
         case OP_GET_FRAME_STATS:    handle_get_frame_stats();                   return;
         case OP_GET_EVENTS:         handle_get_events();                        return;
         case OP_GET_FONT_METADATA:  handle_get_font_metadata(payload, len);     return;
+        case OP_GET_LINK_ERRORS:    handle_get_link_errors();                   return;
         default: break;
     }
 

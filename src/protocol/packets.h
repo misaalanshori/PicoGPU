@@ -26,3 +26,6 @@ void packets_init(void);
 // Process one received transaction: validate its packet(s), dispatch them and
 // queue the reply if one is due. Returns false when nothing was waiting.
 bool packets_process(void);
+
+// Transactions since power-on that were damaged and at least partly ignored.
+uint32_t packets_damaged(void);

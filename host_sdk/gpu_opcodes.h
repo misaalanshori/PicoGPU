@@ -69,6 +69,7 @@
 #define GPU_OP_GET_FRAME_STATS      0xE8u
 #define GPU_OP_GET_EVENTS           0xE9u
 #define GPU_OP_GET_FONT_METADATA    0xEAu
+#define GPU_OP_GET_LINK_ERRORS      0xEBu
 
 // =============================================================================
 // DRAW_PRIMITIVE sub-opcodes (spec §6.1)

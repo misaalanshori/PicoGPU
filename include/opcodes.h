@@ -64,7 +64,7 @@
 #define OP_SET_CHROMA_KEY       0xA0
 #define OP_ENABLE_TRANSPARENCY  0xA1
 
-// --- Query Opcodes 0xE0-0xEA ---
+// --- Query Opcodes 0xE0-0xEB ---
 #define OP_GET_STATUS           0xE0
 #define OP_GET_PROFILE          0xE1
 #define OP_GET_VRAM_FREE        0xE2
@@ -76,6 +76,7 @@
 #define OP_GET_FRAME_STATS      0xE8
 #define OP_GET_EVENTS           0xE9
 #define OP_GET_FONT_METADATA    0xEA
+#define OP_GET_LINK_ERRORS      0xEB
 
 // =============================================================================
 // DRAW_PRIMITIVE Sub-Opcodes (spec §6.1)

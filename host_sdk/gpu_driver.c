@@ -665,6 +665,12 @@ uint32_t gpu_get_capabilities(void) {
     return (uint32_t)r[0] | ((uint32_t)r[1]<<8) | ((uint32_t)r[2]<<16) | ((uint32_t)r[3]<<24);
 }
 
+uint32_t gpu_get_link_errors(void) {
+    uint8_t r[4];
+    if (!gpu_query(GPU_OP_GET_LINK_ERRORS, NULL, 0, r, 4)) return 0;
+    return (uint32_t)r[0] | ((uint32_t)r[1]<<8) | ((uint32_t)r[2]<<16) | ((uint32_t)r[3]<<24);
+}
+
 // GET_FRAME_STATS — fixed 8-byte response
 bool gpu_get_frame_stats(uint16_t *render_ms, uint8_t *ring_peak_pct,
                          uint8_t *missed_frames, uint32_t *frame_count) {

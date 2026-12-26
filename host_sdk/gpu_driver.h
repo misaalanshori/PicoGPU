@@ -211,6 +211,11 @@ uint32_t gpu_get_sram_free(void);
 void     gpu_get_version(uint8_t *major, uint8_t *minor, uint16_t *patch);
 uint32_t gpu_get_capabilities(void);
 
+// GET_LINK_ERRORS (0xEB): transfers that arrived damaged since the GPU was
+// switched on. The commands in them were not executed. gpu_get_status() does not
+// tell reliably: the next good command replaces the error.
+uint32_t gpu_get_link_errors(void);
+
 // GET_FRAME_STATS response (8 bytes, spec §5.5)
 bool gpu_get_frame_stats(uint16_t *render_ms, uint8_t *ring_peak_pct,
                          uint8_t *missed_frames, uint32_t *frame_count);
