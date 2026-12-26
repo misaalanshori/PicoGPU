@@ -685,6 +685,44 @@ fn cmd_isa(o: Opts) {
     for i in 0..n { println!("{:08x}", s.soc.ram_peek32(elf.by_name["isa_result"] + i * 4)) }
 }
 
+/// Drive a session the way the viewer does: every command, checked by its effect.
+fn cmd_session(o: Opts) {
+    use rp2350::session::*;
+    let s = Session::start(Config { elf: o.elf.clone(), dll: o.dll.clone(), wires_cm: None, serial: true, seed: o.seed, paused: false });
+    let wait = |what: &str, done: &dyn Fn(&Snapshot) -> bool| {
+        let t = std::time::Instant::now();
+        while !done(&s.snapshot()) {
+            if t.elapsed().as_secs() > 60 { println!("FAIL: {}", what); std::process::exit(1) }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        println!("  {:6.1} s  {}", t.elapsed().as_secs_f64(), what);
+    };
+    wait("picture", &|v| v.video.locked && v.image.as_ref().map_or(false, |i| i.valid));
+    s.send(Cmd::Pause);
+    wait("pause", &|v| v.paused);
+    let t0 = s.snapshot().fs;
+    s.send(Cmd::Step(16_667 * FS_PER_US));
+    wait("step by one frame", &|v| v.paused && v.fs == t0 + 16_667 * FS_PER_US);
+    s.send(Cmd::Hold(true));
+    s.send(Cmd::Scene(6));
+    s.send(Cmd::Run);
+    wait("scene 6", &|v| v.scene == 6 && v.hold && v.transfers.len() > 50);
+    let v = s.snapshot();
+    let bad = v.transfers.iter().filter(|t| t.stray_bits != 0 || t.junk != 0 && t.reply.is_none() && !t.commands.is_empty() || t.commands.iter().any(|c| !c.crc_ok)).count();
+    if bad > 0 { println!("FAIL: {} of {} transfers decoded with errors", bad, v.transfers.len()); std::process::exit(1) }
+    s.send(Cmd::Eye);
+    let t = std::time::Instant::now();
+    while s.eye().is_none() { if t.elapsed().as_secs() > 60 { println!("FAIL: no eye diagram"); std::process::exit(1) } std::thread::sleep(std::time::Duration::from_millis(20)) }
+    println!("          eye {:.0} mV x {:.2} bit", s.eye().unwrap().eyes[1].height_mv, s.eye().unwrap().eyes[1].width_ui);
+    let now = s.snapshot().fs;
+    s.send(Cmd::Wires(Some(20.0)));
+    wait("restart with 20 cm wires", &|v| v.wires_cm == Some(20.0) && v.fs < now && v.video.locked && v.wire.is_some());
+    s.send(Cmd::ResetPin);
+    wait("RESET", &|v| v.events.iter().filter(|e| e.1.contains("LOCKED")).count() >= 2);
+    let v = s.snapshot();
+    println!("{}", if v.fault.is_none() && v.reboots == 0 && v.video.underruns == 0 { "PASS" } else { "FAIL: firmware trouble" });
+}
+
 fn main() {
     let (c, o) = parse();
     match c.as_str() {
@@ -699,6 +737,7 @@ fn main() {
         "vm" => vmtest::cmd_vm(o),
         "script" => vmtest::cmd_script(o),
         "isa" => cmd_isa(o),
+        "session" => cmd_session(o),
         "shapes" => vmtest::cmd_shapes(o),
         _ => println!("usage: picogpu-sim boot|demo|profiles|stress|faults|link|eye|linktest|vm [options]"),
     }

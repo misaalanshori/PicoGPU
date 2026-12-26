@@ -540,6 +540,9 @@ impl SpiSi {
         self.wave(wire, t) + self.rng.gauss() * self.c.noise_mv / 1000.0 > self.c.vt_host
     }
 
+    /// Driver edges of the last moments, enough to draw what the wires do.
+    pub fn recent(&self) -> Vec<Edge> { self.hist.iter().map(|h| h.0).collect() }
+
     /// Voltage at the receiving end of a wire, without noise.
     pub fn wave(&self, wire: usize, t: f64) -> f64 {
         let hi = self.hist.partition_point(|x| x.0 .0 <= t);

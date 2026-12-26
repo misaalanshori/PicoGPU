@@ -128,6 +128,7 @@ def tests(a):
     for s in (1, 2, 3):
         yield f"stress on 20 cm wires {s}", ["stress", "--seed", s, "--ms", 250, "--wires-cm", 20, "--wire-opt", bundle]
     yield "hdmi eye", ["eye"]
+    yield "viewer session", ["session"]
     # The demo's boot link test must judge the wiring correctly; the simulator
     # compares its verdict with what really arrives in the GPU's memory.
     yield "link test GOOD: full length", ["linktest", "--dll", "out/demo_full.dll"]

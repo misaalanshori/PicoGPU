@@ -10,6 +10,8 @@ pub mod hstx;
 pub mod monitor;
 pub mod pio;
 pub mod png;
+pub mod probe;
+pub mod session;
 pub mod si;
 pub mod sim;
 pub mod soc;
