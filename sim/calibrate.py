@@ -29,12 +29,16 @@ DEMOS = [
 ]
 # The original coprocessor firmware, as in the two photos of the board.
 GPU, GPU_LIB, GPU_DEMO = "3e8eac4", "ec8fd40", "f84c406"
+# None: the board did both. Which one depends on the exact moment of the host's
+# commands, here as well (try --overhead 140 for scene 16).
 SCENES = [
-    (16, True, "photo: a steady picture, profile 0x02"),
+    (16, None, "a picture in a photo, none in a recording; profile 0x02"),
     (2, False, "mostly no signal (HANDOFF.md), profile 0x01"),
     (5, False, "no signal (HANDOFF.md), profile 0x01"),
     (9, False, "no signal (HANDOFF.md), profile 0x01"),
 ]
+# Speed of the drawing commands, measured on the board (board/benchmark.txt)
+SPEED, SPEED_DEMO = "eea5a6b", "3bcc365"
 
 
 def checkout(repo, commit, to):
@@ -60,6 +64,28 @@ def firmware(commit, lib, env, a):
         if code:
             sys.exit(f"building {commit} failed:\n{text[-3000:]}")
     return elf
+
+
+def speeds(text):
+    return {m[1]: int(m[2]) for m in re.finditer(r"\[BENCH\] (0x\w+ .+?) +(-?\d+) us", text)}
+
+
+def compare_speed(a):
+    """Largest and mean difference to the board, over all commands that take a while."""
+    elf = firmware(SPEED, GPU_LIB, "rp2350_fast", a)
+    code, text = r.build_demo(checkout(a.demo, SPEED_DEMO, CAL / SPEED_DEMO), "cal/bench.dll", extra=["-DDEMO_BENCHMARK"])
+    if code:
+        sys.exit(text[-3000:])
+    code, text = r.run([r.EXE, "demo", "--elf", elf, "--dll", CAL / "bench.dll", "--scenes", 0, "--ms", 10, "-v"], r.SIM)
+    board, sim = speeds((r.SIM / "board/benchmark.txt").read_text()), speeds(text)
+    if code or board.keys() != sim.keys():
+        sys.exit(f"the benchmark did not finish:\n{text[-2000:]}")
+    off = sorted((abs(sim[k] / t - 1), sim[k] / t - 1, k) for k, t in board.items() if t > 50)
+    for _, d, k in off[-5:]:
+        print(f"      {k}: board {board[k]} us, here {sim[k]} us ({d:+.0%})")
+    worst, mean = off[-1][0], sum(o[0] for o in off) / len(off)
+    print(f"{'ok   ' if worst < 0.15 else 'WRONG'} speed of {len(off)} drawing commands: {mean:.1%} off on average, {worst:.0%} at most")
+    return worst >= 0.15
 
 
 def main():
@@ -88,11 +114,13 @@ def main():
     with cf.ThreadPoolExecutor(12) as ex:
         for (name, want, seen, args), (code, text) in zip(jobs, ex.map(lambda j: r.run([r.EXE, *j[3]], r.SIM), jobs)):
             got = bool(re.search(r"^PICTURE$", text, re.M)) if args[0] == "run" else " LOCKED" in text.split("sim ")[0]
-            wrong += got != want or code != 0
-            print(f"{'ok   ' if got == want and not code else 'WRONG'} {name}, seed {args[-1]}: {'picture' if got else 'no picture'}; board: {seen}")
+            good = (want is None or got == want) and not code
+            wrong += not good
+            print(f"{'ok   ' if good else 'WRONG'} {name}, seed {args[-1]}: {'picture' if got else 'no picture'}; board: {seen}")
             if code:
                 print(text[-600:])
-    print("matches the board" if not wrong else f"{wrong} of {len(jobs)} runs differ from the board")
+    wrong += compare_speed(a)
+    print("matches the board" if not wrong else f"{wrong} of {len(jobs)} checks differ from the board")
     sys.exit(bool(wrong))
 
 

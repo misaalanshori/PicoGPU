@@ -1,0 +1,61 @@
+# Times measured on the real boards: PicoGPU eea5a6b, PicoGPU_Demo 3bcc365,
+# Pico 2 at 384 MHz, ESP32-S3 at 240 MHz, printed by 'pio run -e benchmark'.
+[HOST] nothing                61 ns
+[HOST] read a pin            283 ns
+[HOST] write a pin           316 ns
+[HOST] delay 2 us           2892 ns
+[HOST] write 1 byte         2035 ns
+[HOST] write 13 bytes       7040 ns
+[HOST] write 64 bytes      28232 ns
+[HOST] write 128 bytes     56134 ns
+[HOST] read 1 byte          2674 ns
+[HOST] read 5 bytes        12528 ns
+[HOST] write 1, read 1     26129 ns
+[BENCH] 0x01 nothing                 0 us (-4 to 1)
+[BENCH] 0x01 one pixel              11 us (10 to 33)
+[BENCH] 0x01 fill screen            86 us (85 to 100)
+[BENCH] 0x01 filled rect           201 us (200 to 217)
+[BENCH] 0x01 same with XOR        4295 us (4295 to 4303)
+[BENCH] 0x01 filled circle         170 us (170 to 188)
+[BENCH] 0x01 diagonal line         130 us (129 to 146)
+[BENCH] 0x01 text, 30 letters      251 us (251 to 279)
+[BENCH] 0x01 gradient down        2060 us (2059 to 2099)
+[BENCH] 0x01 gradient across      2191 us (2190 to 2198)
+[BENCH] 0x01 gradient triangle    6536 us (6535 to 6565)
+[BENCH] 0x01 bezier, 24 steps      151 us (150 to 175)
+[BENCH] 0x01 sprite 64x64         1466 us (1466 to 1487)
+[BENCH] 0x01 scroll                375 us (374 to 409)
+[BENCH] 0x01 scroll with wrap      653 us (652 to 669)
+[BENCH] 0x01 replace color        2008 us (2006 to 2020)
+[BENCH] 0x02 nothing                 0 us (-4 to 1)
+[BENCH] 0x02 one pixel              10 us (10 to 34)
+[BENCH] 0x02 fill screen           330 us (329 to 343)
+[BENCH] 0x02 filled rect           554 us (553 to 561)
+[BENCH] 0x02 same with XOR       16972 us (16971 to 16984)
+[BENCH] 0x02 filled circle         171 us (170 to 187)
+[BENCH] 0x02 diagonal line         248 us (247 to 267)
+[BENCH] 0x02 text, 30 letters      251 us (251 to 266)
+[BENCH] 0x02 gradient down        7308 us (7306 to 7326)
+[BENCH] 0x02 gradient across      7570 us (7568 to 7579)
+[BENCH] 0x02 gradient triangle    6535 us (6533 to 6552)
+[BENCH] 0x02 bezier, 24 steps      278 us (277 to 293)
+[BENCH] 0x02 sprite 64x64         1466 us (1465 to 1478)
+[BENCH] 0x02 scroll               1191 us (1191 to 1214)
+[BENCH] 0x02 scroll with wrap     2293 us (2292 to 2308)
+[BENCH] 0x02 replace color        8011 us (8008 to 8021)
+[BENCH] 0x12 nothing                 0 us (-6 to 1)
+[BENCH] 0x12 one pixel              10 us (10 to 31)
+[BENCH] 0x12 fill screen           606 us (604 to 619)
+[BENCH] 0x12 filled rect           826 us (826 to 836)
+[BENCH] 0x12 same with XOR        3227 us (3226 to 3234)
+[BENCH] 0x12 filled circle         391 us (390 to 411)
+[BENCH] 0x12 diagonal line         131 us (130 to 149)
+[BENCH] 0x12 text, 30 letters      254 us (254 to 266)
+[BENCH] 0x12 gradient down        1669 us (1669 to 1687)
+[BENCH] 0x12 gradient across      1868 us (1868 to 1877)
+[BENCH] 0x12 gradient triangle    6364 us (6363 to 6383)
+[BENCH] 0x12 bezier, 24 steps      144 us (143 to 167)
+[BENCH] 0x12 sprite 64x64         1487 us (1487 to 1498)
+[BENCH] 0x12 scroll                457 us (454 to 477)
+[BENCH] 0x12 scroll with wrap      873 us (872 to 887)
+[BENCH] 0x12 replace color        1357 us (1356 to 1370)

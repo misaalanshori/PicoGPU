@@ -101,7 +101,7 @@ that ran on the hardware and checks that the outcome is the same here:
 | Firmware | Board | Simulator |
 |---|---|---|
 | hagl demos: 320x180 and 640x360 at 720p, 640x480 | picture | picture |
-| Original PicoGPU, TE scene on profile `0x02` | picture (photo) | picture |
+| Original PicoGPU, TE scene on profile `0x02` | picture in a photo, none in a recording | either, depending on the host's timing |
 | Original PicoGPU, scenes on profile `0x01` | mostly "No Signal" | no picture |
 | Original PicoGPU, queries | `0x00000000`, 1 of 10 error tests | the same |
 | PicoGPU 1.2.0 with DMA scan-out, all six profiles | picture | picture |
@@ -115,6 +115,11 @@ here, and one row of stores was slower on the chip, perhaps after a cache miss.
 Unaligned loads were a cycle too slow here and have been corrected. Aborting two
 chained DMA channels one after the other starts the first one again on the chip,
 as erratum RP2350-E5 says and as it is modelled.
+
+**Compared in the running system.** `board/benchmark.txt` holds the time of 45
+drawing commands on three profiles, measured on the boards; `calibrate.py` runs
+the same benchmark here. All but one agree to within 3%. The ESP32's time for pin
+and SPI calls is taken from the same measurements.
 
 These do not match, or cannot be checked:
 
@@ -131,7 +136,7 @@ These do not match, or cannot be checked:
   by the datasheet's own rules, its scaling loop needs 28 us for every 22 us line
   at 720p. A recording of the board with firmware of that time shows no signal
   there either.
-- Preparing a packet takes the ESP32 about 10 us longer than here.
+- Replacing a colour on 16bpp profiles takes 11% longer here than on the chip.
 
 **Checked against numbers or an independent reference:**
 
