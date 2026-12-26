@@ -17,6 +17,14 @@
   #include "pico/stdio.h"
   // Prefix every message so serial output is unambiguous.
   #define GPU_LOG(fmt, ...)  printf("[GPU] " fmt "\n", ##__VA_ARGS__)
+
+  // Per-command tracing. Formats a line for every packet (tens of us each), so
+  // it is opt-in: build with -DGPU_LOG_COMMANDS=1.
+  #if defined(GPU_LOG_COMMANDS) && GPU_LOG_COMMANDS
+    #define GPU_LOG_VERBOSE(fmt, ...)  GPU_LOG(fmt, ##__VA_ARGS__)
+  #else
+    #define GPU_LOG_VERBOSE(fmt, ...)  ((void)0)
+  #endif
   // Flush helper — useful before a potential crash point.
   // When PICO_STDIO_USB_STDOUT_TIMEOUT_US=0 (non-blocking writes), stdio_flush()
   // still stalls Core 0 waiting for the USB host to drain the buffer — so we
@@ -28,6 +36,7 @@
   #endif
 #else
   #define GPU_LOG(fmt, ...)  ((void)0)
+  #define GPU_LOG_VERBOSE(fmt, ...)  ((void)0)
   #define GPU_LOG_FLUSH()    ((void)0)
 #endif
 
