@@ -78,6 +78,12 @@ static inline void try_release(void) {
     SPI_PIO->txf[SM_FLOW] = 0;  // any word: unblocks the FLOW state machine
 }
 
+// Execute one instruction on a state machine now, whatever it is doing.
+static inline void sm_force(uint sm, uint ins) {
+    SPI_PIO->sm[sm].instr = ins;
+    __nop(); __nop(); __nop(); __nop();
+}
+
 static inline void tx_teardown(void) {
     // Not chained to anything, so erratum RP2350-E5 does not apply.
     hw_clear_bits(&dma_hw->ch[s_dma_tx].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
@@ -109,8 +115,8 @@ static void __not_in_flash_func(on_cs_rise)(void) {
 
     // Discard a partial byte left by a glitch or an aborted transfer, so the
     // next transaction always starts byte-aligned.
-    hw_set_bits(&SPI_PIO->ctrl, 1u << (PIO_CTRL_SM_RESTART_LSB + SM_RX));
-    SPI_PIO->sm[SM_RX].instr = pio_encode_jmp(s_rx_pc);
+    sm_force(SM_RX, pio_encode_mov(pio_isr, pio_null));  // also zeroes the bit count
+    sm_force(SM_RX, pio_encode_jmp(s_rx_pc));
 
     if (s_response_armed) tx_teardown();
 
@@ -151,7 +157,11 @@ void spi_slave_respond(const uint8_t *data, uint32_t len) {
 
     // CS is high and BUSY is held, so nothing is clocking. TX puts the first
     // bit on MISO a few cycles after CS falls, long before the first SCK edge.
-    SPI_PIO->sm[SM_TX].instr = pio_encode_jmp(s_tx_pc);
+    // Load then fully shift out a dummy word, so autopull is certain to fetch
+    // our first byte instead of continuing with leftovers.
+    sm_force(SM_TX, pio_encode_mov(pio_osr, pio_null));
+    sm_force(SM_TX, pio_encode_out(pio_null, 32));
+    sm_force(SM_TX, pio_encode_jmp(s_tx_pc));
     dma_channel_config c = dma_channel_get_default_config(s_dma_tx);
     channel_config_set_transfer_data_size(&c, DMA_SIZE_8);
     channel_config_set_read_increment(&c, true);
@@ -176,9 +186,8 @@ void spi_slave_finish(const spi_txn_t *t) {
 void __not_in_flash_func(spi_slave_force_busy)(void) {
     s_reset_hold = true;
     // Drive BUSY HIGH and park FLOW at `pull block`, as if CS had just risen.
-    SPI_PIO->sm[SM_FLOW].instr = pio_encode_set(pio_pins, 1) | pio_encode_sideset(1, 0);
-    busy_wait_at_least_cycles(4);
-    SPI_PIO->sm[SM_FLOW].instr = pio_encode_jmp(FLOW_WAIT_RELEASE) | pio_encode_sideset(1, 0);
+    sm_force(SM_FLOW, pio_encode_set(pio_pins, 1) | pio_encode_sideset(1, 0));
+    sm_force(SM_FLOW, pio_encode_jmp(FLOW_WAIT_RELEASE) | pio_encode_sideset(1, 0));
 }
 
 void spi_slave_reset(void) {
