@@ -240,7 +240,7 @@ The logs are optional and can be opened at any time.
 GPU log: a summary when you open the port, then what happens from there on:
 
 ```
-[GPU] PicoGPU 1.7.0, running for 12 s
+[GPU] PicoGPU 1.7.1, running for 12 s
 [GPU] profile 0x02: 640x480, 8 bits per pixel; 131072 bytes of VRAM
 [GPU] 0 damaged packets so far
 ```
@@ -251,7 +251,7 @@ ESP32 log:
 [DEMO] RESET complete, GPU ready: YES
 [DEMO] [LINK] Fastest error-free: write 80.0 MHz, read 26.7 MHz
 [DEMO] [LINK] Using: write 20.0 MHz, read 8.0 MHz
-[DEMO] Firmware version: 1.7.0
+[DEMO] Firmware version: 1.7.1
 [DEMO] Capabilities: 0x00FDF867
 ```
 

@@ -148,7 +148,7 @@
 // =============================================================================
 #define GPU_VERSION_MAJOR 1
 #define GPU_VERSION_MINOR 7
-#define GPU_VERSION_PATCH 0
+#define GPU_VERSION_PATCH 1
 
 // =============================================================================
 // Arena Sizing
