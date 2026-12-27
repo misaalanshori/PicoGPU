@@ -640,6 +640,27 @@ static void draw_columns(const void *job, int first, int end, void *memory) {
 // ---------------------------------------------------------------------------
 // Letters
 // ---------------------------------------------------------------------------
+// Pixels from sx to end - 1 of a row with two in each byte. Most of them are clear or, if
+// the text is opaque, simply have its color.
+#define LETTER_ROW(name, type, was, mixed, full)                                                     \
+static void name(type *d, const uint8_t *row, int sx, int end, uint32_t s, const uint32_t w4[16]) {  \
+    const type solid = (type)(full);                                                                 \
+    while (sx < end) {                                                                               \
+        const uint32_t two = row[sx >> 1];                                                           \
+        if (!(sx & 1) && sx + 2 <= end) {                                                            \
+            if (two == 0u) { sx += 2; d += 2; continue; }                                            \
+            if (two == 0xFFu && w4[15] == 32u) { d[0] = d[1] = solid; sx += 2; d += 2; continue; }   \
+        }                                                                                            \
+        const uint32_t w = w4[two >> (sx & 1 ? 0 : 4) & 15u];                                        \
+        if (w == 32u)     *d = solid;                                                                \
+        else if (w != 0u) { const uint32_t v = mix(s, was, w); *d = (type)(mixed); }                 \
+        sx++;                                                                                        \
+        d++;                                                                                         \
+    }                                                                                                \
+}
+LETTER_ROW(letter_row16, uint16_t, spread(*d), pack(v), pack(s))
+LETTER_ROW(letter_row8, uint8_t, k_spread332[*d], spread_to332(v), spread_to332(s))
+
 void handle_draw_glyphs(const uint8_t *p, uint16_t len) {
     if (len < 4 || !g_vram || (p[3] != IMAGE_FORMAT_A8 && p[3] != IMAGE_FORMAT_A4)) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
     const uint32_t color = color565(rd16(p)), s = spread(color), opa = p[2];
@@ -664,12 +685,8 @@ void handle_draw_glyphs(const uint8_t *p, uint16_t len) {
                 continue;
             }
             uint8_t *line = g_fb_back + (uint32_t)dy * g_fb_stride;
-            for (int dx = b.x0, sx = b.x0 - x; dx < b.x1; dx++, sx++) {
-                const uint32_t t = w4[row[sx >> 1] >> (sx & 1 ? 0 : 4) & 15u];
-                if (t == 0) continue;
-                if (g_fb_bpp == 16) { uint16_t *d = (uint16_t *)line + dx; *d = pack(mix(s, spread(*d), t)); }
-                else                line[dx] = (uint8_t)to332(pack(mix(s, spread(from332(line[dx])), t)));
-            }
+            if (g_fb_bpp == 16) letter_row16((uint16_t *)(void *)line + b.x0, row, b.x0 - x, b.x1 - x, s, w4);
+            else                letter_row8(line + b.x0, row, b.x0 - x, b.x1 - x, s, w4);
         }
     }
 }
