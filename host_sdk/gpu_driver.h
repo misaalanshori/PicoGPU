@@ -68,6 +68,13 @@ typedef enum {
 } gpu_link_result_t;
 gpu_link_result_t gpu_link_probe(const uint8_t *pattern, uint16_t len);
 
+// Tell the GPU how fast you are going to clock commands: 5 to 80 MHz. It ignores SCK for
+// a while after each edge, because the wires ring, and at the default of 40 MHz it would
+// miss clocks that come faster. For long wires say less: the slower the clock, the
+// longer it can ignore them. Call it at a clock that works, and change yours afterwards.
+// The GPU remembers it until its power is switched off. false: it cannot do that.
+bool gpu_set_link_clock(uint32_t max_hz);
+
 // =============================================================================
 // Batches — many commands in one SPI transfer
 // =============================================================================

@@ -737,6 +737,14 @@ uint32_t gpu_get_capabilities(void) {
     return (uint32_t)r[0] | ((uint32_t)r[1]<<8) | ((uint32_t)r[2]<<16) | ((uint32_t)r[3]<<24);
 }
 
+bool gpu_set_link_clock(uint32_t max_hz) {
+    if (!(gpu_get_capabilities() & GPU_CAP_LINK_CLOCK)) return false;
+    const uint8_t p[4] = { (uint8_t)max_hz, (uint8_t)(max_hz >> 8), (uint8_t)(max_hz >> 16), (uint8_t)(max_hz >> 24) };
+    gpu_batch_flush();
+    gpu_send_command(GPU_OP_SET_LINK_CLOCK, p, sizeof(p));
+    return gpu_get_status() == GPU_ERR_OK;
+}
+
 uint32_t gpu_get_link_errors(void) {
     uint8_t r[4];
     if (!gpu_query(GPU_OP_GET_LINK_ERRORS, NULL, 0, r, 4)) return 0;

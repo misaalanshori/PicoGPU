@@ -14,6 +14,7 @@
 #define GPU_OP_SET_PIXEL_FORMAT     0x14u
 #define GPU_OP_SET_DITHER_MODE      0x15u
 #define GPU_OP_SET_PALETTE          0x18u
+#define GPU_OP_SET_LINK_CLOCK       0x19u
 #define GPU_OP_ENABLE_FRAME_STATS   0x16u
 #define GPU_OP_SET_VM_MODE          0x17u
 
@@ -196,6 +197,7 @@
 #define GPU_CAP_VM_COOPERATIVE      (1u << 19)
 #define GPU_CAP_SURFACES            (1u << 20)  // render targets, blended images
 #define GPU_CAP_AUDIO               (1u << 21)  // sound over HDMI
+#define GPU_CAP_LINK_CLOCK          (1u << 22)  // gpu_set_link_clock()
 
 // =============================================================================
 // Transform flags for DRAW_VRAM_SPRITE (spec §7.2)

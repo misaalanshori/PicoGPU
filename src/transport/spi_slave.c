@@ -13,6 +13,7 @@
 #include "hardware/pio.h"
 #include "hardware/pio_instructions.h"
 #include "hardware/sync.h"
+#include "hardware/watchdog.h"
 #include "pico/stdlib.h"
 
 // ---------------------------------------------------------------------------
@@ -30,7 +31,8 @@ static uint s_rx_pc, s_tx_pc, s_flow_pc;
 // again: one clock pulse would count as two. After acting on an SCK edge the
 // state machines therefore ignore SCK until just before the opposite edge is
 // due at the highest supported clock. The delay is computed from clk_sys at
-// init: 8 ns for 40 MHz. A lower SPI_MAX_HZ protects long wires better.
+// init: 8 ns for 40 MHz. A lower SPI_MAX_HZ protects long wires better. The host can
+// choose another one (SET_LINK_CLOCK).
 #ifndef SPI_MAX_HZ
   #define SPI_MAX_HZ 40000000u
 #endif
@@ -74,7 +76,7 @@ static inline uint32_t ring_write(void) {
 // data, and the two that reconfigure the chip.
 static inline bool needs_hold(uint8_t op) {
     return op >= 0xE0u || op == OP_VRAM_ALLOC_NAMED || op == OP_VRAM_LOOKUP ||
-           op == OP_SYSTEM_CONFIG || op == OP_SOFT_RESET;
+           op == OP_SYSTEM_CONFIG || op == OP_SOFT_RESET || op == OP_SET_LINK_CLOCK;
 }
 
 // Interrupts off (or in the CS interrupt): drop BUSY once another maximum-size
@@ -231,6 +233,45 @@ static void input_pin(uint pin, bool pull_up) {
     if (pull_up) gpio_pull_up(pin); else gpio_disable_pulls(pin);
 }
 
+// Cycles from seeing one SCK edge to looking for the next
+static uint32_t blank_for(uint32_t hz) {
+    uint32_t blank = clock_get_hz(clk_sys) / (2u * hz);
+    blank = blank > 1u ? blank - 1u : 1u;
+    return blank > 16u ? 16u : blank;
+}
+
+// RX: once CS is low: wait for SCK high, sample MOSI, wait for SCK low. The CS
+// interrupt restarts it at the first instruction, so SCK activity while deselected (a
+// host booting, a floating wire) is never sampled.
+#define RX_LENGTH 4u
+static void rx_program(uint16_t rx[RX_LENGTH], uint32_t hz) {
+    // MOSI is sampled halfway through the high phase's blanking, when crosstalk
+    // from the SCK edge has settled; the host changes it on the falling edge.
+    const uint32_t blank = blank_for(hz), to_sample = (blank + 1u) / 2u;
+    const uint32_t to_fall = blank > to_sample ? blank - to_sample : 1u;
+    rx[0] = (uint16_t)pio_encode_wait_gpio(false, PIN_CS);
+    rx[1] = (uint16_t)(pio_encode_wait_gpio(true, PIN_SCK) | pio_encode_delay(to_sample - 1u));
+    rx[2] = (uint16_t)(pio_encode_in(pio_pins, 1) | pio_encode_delay(to_fall - 1u));
+    rx[3] = (uint16_t)(pio_encode_wait_gpio(false, PIN_SCK) | pio_encode_delay(blank - 1u));
+}
+
+// The setting outlives a restart by the watchdog, of which the host knows nothing
+#define CLOCK_MAGIC 0x53434B00u  // and the MHz in the lowest byte
+static uint32_t remembered_clock(void) {
+    const uint32_t v = watchdog_hw->scratch[3], mhz = v & 0xFFu;
+    return (v & ~0xFFu) == CLOCK_MAGIC && mhz >= 5u && mhz * 1000000u <= SPI_FASTEST_HZ ? mhz * 1000000u : SPI_MAX_HZ;
+}
+
+bool spi_slave_set_clock(uint32_t hz) {
+    if (hz < 5000000u || hz > SPI_FASTEST_HZ) return false;
+    // CS is high and stays so, because BUSY is held: the program waits at its start
+    uint16_t rx[RX_LENGTH];
+    rx_program(rx, hz);
+    for (uint32_t i = 1; i < RX_LENGTH; i++) SPI_PIO->instr_mem[s_rx_pc + i] = rx[i];
+    watchdog_hw->scratch[3] = CLOCK_MAGIC | (hz + 999999u) / 1000000u;
+    return true;
+}
+
 void spi_slave_init(void) {
     // Host-driven pins. CS and RESET idle HIGH if the host is absent.
     input_pin(PIN_MOSI, false);
@@ -239,25 +280,9 @@ void spi_slave_init(void) {
     input_pin(PIN_RESET, true);
     input_pin(PIN_DC, false);  // reserved: CS already frames packets
 
-    // Cycles from seeing one SCK edge to looking for the next.
-    uint32_t blank = clock_get_hz(clk_sys) / (2u * SPI_MAX_HZ);
-    blank = blank > 1u ? blank - 1u : 1u;
-    if (blank > 16u) blank = 16u;
-    // MOSI is sampled halfway through the high phase's blanking, when crosstalk
-    // from the SCK edge has settled; the host changes it on the falling edge.
-    const uint32_t to_sample = (blank + 1u) / 2u;
-    const uint32_t to_fall   = blank > to_sample ? blank - to_sample : 1u;
-
-    // --- RX: once CS is low: wait for SCK high, sample MOSI, wait for SCK low
-    // The CS interrupt restarts it at the first instruction, so SCK activity
-    // while deselected (a host booting, a floating wire) is never sampled.
-    const uint16_t rx[] = {
-        (uint16_t)pio_encode_wait_gpio(false, PIN_CS),
-        (uint16_t)(pio_encode_wait_gpio(true, PIN_SCK) | pio_encode_delay(to_sample - 1u)),
-        (uint16_t)(pio_encode_in(pio_pins, 1) | pio_encode_delay(to_fall - 1u)),
-        (uint16_t)(pio_encode_wait_gpio(false, PIN_SCK) | pio_encode_delay(blank - 1u)),
-    };
-    s_rx_pc = load_program(rx, 4);
+    uint16_t rx[RX_LENGTH];
+    rx_program(rx, remembered_clock());
+    s_rx_pc = load_program(rx, RX_LENGTH);
     pio_sm_config c = pio_get_default_sm_config();
     sm_config_set_in_pins(&c, PIN_MOSI);
     sm_config_set_in_shift(&c, false, true, 8);  // MSB first, autopush bytes
@@ -266,6 +291,8 @@ void spi_slave_init(void) {
     pio_sm_init(SPI_PIO, SM_RX, s_rx_pc, &c);
 
     // --- TX: once CS is low: present a bit, hold it across one SCK pulse ----
+    // Hosts read more slowly than they write
+    const uint32_t blank = blank_for(SPI_MAX_HZ);
     const uint16_t tx[] = {
         (uint16_t)pio_encode_wait_gpio(false, PIN_CS),
         // out follows the falling edge directly, so MISO gets the full low phase

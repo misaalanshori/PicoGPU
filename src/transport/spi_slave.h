@@ -47,6 +47,12 @@ void spi_slave_respond(const uint8_t *data, uint32_t len);
 // Release a transaction returned by spi_slave_next().
 void spi_slave_finish(const spi_txn_t *t);
 
+// The host will clock commands at up to hz: 5 to 80 MHz. The slower that is, the longer
+// ringing on SCK is ignored after each edge. Only while a transaction is held. Stays
+// as it is until the power is switched off, also after a RESET.
+#define SPI_FASTEST_HZ 80000000u
+bool spi_slave_set_clock(uint32_t hz);
+
 // Drop everything received so far and hold BUSY. Pair with spi_slave_ready().
 void spi_slave_reset(void);
 

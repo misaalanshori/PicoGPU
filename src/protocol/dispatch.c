@@ -5,6 +5,7 @@
 
 #include "dispatch.h"
 #include "packets.h"
+#include "../transport/spi_slave.h"
 #include "../state/coprocessor_state.h"
 #include "../state/event_buffer.h"
 #include "../memory/profiles.h"
@@ -124,6 +125,7 @@ static uint32_t build_capabilities(void) {
 #endif
     caps |= (1u << 20);  // GPU_CAP_SURFACES
     caps |= (1u << 21);  // GPU_CAP_AUDIO
+    caps |= (1u << 22);  // GPU_CAP_LINK_CLOCK
     return caps;
 }
 
@@ -553,6 +555,15 @@ static void execute(uint8_t opcode, const uint8_t *payload, uint16_t len) {
     // -------------------------------------------------------------------------
     if (opcode == OP_SOFT_RESET) {
         handle_soft_reset();
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // SET_LINK_CLOCK accepted in any state. Payload: hz(4B LE)
+    // -------------------------------------------------------------------------
+    if (opcode == OP_SET_LINK_CLOCK) {
+        const bool ok = len >= 4 && spi_slave_set_clock((uint32_t)payload[0] | (uint32_t)payload[1] << 8 | (uint32_t)payload[2] << 16 | (uint32_t)payload[3] << 24);
+        coprocessor_set_error(ok ? ERR_OK : ERR_INVALID_PARAM);
         return;
     }
 

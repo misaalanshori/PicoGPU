@@ -94,7 +94,7 @@ D/C is wired but ignored. CS already gives the GPU hard packet boundaries: each 
 - MSB first.
 - CS must be HIGH between packets, and around each response read.
 - Commands are tested at 20 MHz. Read responses more slowly (the demo uses 8 MHz): MISO data has to travel from the GPU to the host within half a clock, while MOSI data has a full half clock of setup time.
-- **Clock limit: 40 MHz.** After each SCK edge the GPU ignores SCK for about 8 ns, so that ringing on the wires is not counted as extra clocks. Wires longer than 20 cm or strong host drivers may need more: build the firmware with a lower `SPI_MAX_HZ` (24 MHz gives 18 ns).
+- **Clock limit: 40 MHz, or 80 MHz if the GPU knows.** After each SCK edge the GPU ignores SCK for a while, so that ringing on the wires is not counted as extra clocks: about 8 ns at the start. `gpu_set_link_clock()` (section 8.2) tells it to expect faster clocks, or slower ones: then it can ignore them for longer, 18 ns at 24 MHz, which helps with wires longer than 20 cm or strong host drivers.
 - **Wiring:** keep the wires under 20 cm, run at least one ground wire next to SCK, and keep CS away from SCK and MOSI where you can. Use a moderate drive strength on the host (10 mA on an ESP32); strong drivers make the wires ring. 33–47Ω in series with SCK, MOSI and CS, at the host end, does the same job in hardware.
 - DVI outputs require 220–270Ω series resistors on all 8 signal lines.
 
@@ -487,6 +487,12 @@ gpu_link_result_t gpu_link_probe(const uint8_t *pattern, uint16_t len);
 
 Sends up to 4096 bytes once, without retrying, and reports whether the GPU received them intact (`GPU_LINK_OK`), damaged (`GPU_LINK_DAMAGED`) or whether no valid reply came back (`GPU_LINK_NO_REPLY`). It works in any GPU state and changes nothing on the GPU. The normal query functions retry silently, so use this one to judge the wiring: send a few hundred packets at each SPI clock and count failures. `PicoGPU_Demo/src/link_test.cpp` does exactly that at boot.
 
+```c
+bool gpu_set_link_clock(uint32_t max_hz);   // firmware 1.5.0 or newer, GPU_CAP_LINK_CLOCK
+```
+
+Tells the GPU the fastest SPI clock you are going to use for commands, 5 to 80 MHz. Without it every packet above 40 MHz arrives damaged. Call it at a clock that works, for example 2 MHz, change yours afterwards, and measure the link before you rely on it. The GPU keeps the setting after a RESET, `gpu_soft_reset()` and its own restart (section 5.5), but not without power. Responses are not affected: read them at 26 MHz or slower.
+
 ### 8.3 BUSY During INITIALIZING
 
 When the host sends `SYSTEM_CONFIG`, BUSY goes HIGH for the full duration of the INITIALIZING sequence (PLL retuning + arena reset + DVI restart). This can take tens of milliseconds. The SDK's `gpu_system_config()` waits up to 5 seconds.
@@ -630,7 +636,7 @@ gpu_rect_filled(0, 0, 200, 100, 2);                     // orange
 - Sprites (`BLIT_SPRITE`, `DRAW_VRAM_SPRITE`, tiles) have one byte per pixel on all profiles with 8 bits or fewer. Only the framebuffer is packed.
 - Gradients and blend modes calculate with the numbers. They make sense if the palette is a ramp.
 
-Core 1 looks up the colors a few rows ahead of the picture. That takes 10 to 65 % of its time, depending on the profile, which scripts in parallel mode (`SET_VM_MODE` 2) then do not get.
+Core 1 looks up the colors a few rows ahead of the picture. That takes 10 to 65 % of its time, depending on the profile, which scripts in parallel mode (`SET_VM_MODE` 2) and drawing then do not get: Core 1 draws half of every larger command when it has time.
 
 
 ### 10.2 Dither Mode — `gpu_set_dither_mode(mode)`
@@ -2026,6 +2032,7 @@ if (caps & GPU_CAP_AUDIO)           { /* Sound over HDMI */ }
 | 19 | `GPU_CAP_VM_COOPERATIVE` | VM_MODE_COOPERATIVE_CORE0 available |
 | 20 | `GPU_CAP_SURFACES` | Off-screen drawing, images with transparency (sections 11.18, 12.7, 13.3, 14.4) |
 | 21 | `GPU_CAP_AUDIO` | Sound over HDMI (section 32) |
+| 22 | `GPU_CAP_LINK_CLOCK` | `gpu_set_link_clock()` (section 8.2) |
 
 ---
 
@@ -2364,6 +2371,7 @@ All multi-byte integers are little-endian. All coordinates are signed 16-bit. Op
 | `0x16` | ENABLE_FRAME_STATS | 1 | `[enable(1)]` |
 | `0x17` | SET_VM_MODE | 1 | `[mode(1)]` |
 | `0x18` | SET_PALETTE | 3–513 | `[first(1)][RGB565(2)]…` |
+| `0x19` | SET_LINK_CLOCK | 4 | `[hz(4)]`, in any state |
 | `0x20` | PUSH_CLIP_RECT | 8 | `[x(2)][y(2)][w(2)][h(2)]` |
 | `0x21` | POP_CLIP_RECT | 0 | *(empty)* |
 | `0x22` | SET_BLEND_MODE | 1 | `[mode(1)]` |

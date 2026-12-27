@@ -377,7 +377,7 @@ impl Sdk {
 }
 
 /// What GET_CAPABILITIES must answer.
-const CAPS: u32 = 0x3df867;
+const CAPS: u32 = 0x7df867;
 
 struct Rng(u64);
 impl Rng {
@@ -886,6 +886,14 @@ fn cmd_link(o: Opts) {
     d.sym::<extern "C" fn(*const host::HostApi)>("demo_bind")(&api);
     d.sym::<extern "C" fn()>("sdk_hal_init")();
     let k = Sdk::new(&d);
+    let hz = h.hz;
+    if hz.0 != 0 && !o.toggle {
+        // SET_LINK_CLOCK, at a clock that always works. --toggle-serial: do not say it
+        h.hz.0 = 2_000_000;
+        k.cmd(0x19, &hz.0.to_le_bytes());
+        k.q::<1>(0xE0);
+        h.hz = hz;
+    }
     (k.config)(1, 0);
     let mut r = Rng(o.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let (mut lost, mut n, mut reads_bad, mut reads) = (0, 0, 0, 0);

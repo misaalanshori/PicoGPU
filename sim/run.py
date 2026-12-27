@@ -151,6 +151,10 @@ def tests(a):
         for n, o in corners.items():
             yield f"wires {cm} cm: {n}", ["link", "--ms", 14, "--wires-cm", cm, "--wire-opt", o]
             yield f"wires {cm} cm at 40 MHz: {n}", ["link", "--ms", 14, "--spi-mhz", 40, "--wires-cm", cm, "--wire-opt", o]
+    # Twice as fast, if the GPU knows
+    yield "wires, ideal, at 80 MHz", ["link", "--ms", 14, "--spi-mhz", 80]
+    yield "wires 10 cm at 80 MHz", ["link", "--ms", 14, "--spi-mhz", 80, "--wires-cm", 10, "--wire-opt", "spread=1"]
+    yield "80 MHz without saying so", ["link", "--ms", 14, "--spi-mhz", 80, "--toggle-serial"]
     for s in (1, 2, 3):
         yield f"stress on 20 cm wires {s}", ["stress", "--seed", s, "--ms", 250, "--wires-cm", 20, "--wire-opt", bundle]
     # Shortcuts in the simulator must not change a single cycle.
@@ -189,6 +193,8 @@ def judge(name, code, text):
         return False
     if name.startswith("link test"):
         return f"reported {name.split()[2].rstrip(':')}" in text
+    if name == "80 MHz without saying so":
+        return bool(re.search(r"lost +[1-9]", text))
     if name.startswith("wires"):
         return bool(re.search(r"lost +0/[1-9]\d+ .*failed +0/", text))
     if name == "hdmi eye":

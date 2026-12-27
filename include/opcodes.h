@@ -14,6 +14,7 @@
 #define OP_ENABLE_FRAME_STATS   0x16
 #define OP_SET_VM_MODE          0x17
 #define OP_SET_PALETTE          0x18
+#define OP_SET_LINK_CLOCK       0x19  // in any state
 
 // --- Drawing State 0x20-0x23 ---
 #define OP_PUSH_CLIP_RECT       0x20
