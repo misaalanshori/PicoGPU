@@ -93,6 +93,8 @@ All features are enabled or disabled at compile time via `-D` flags in `platform
 | `CPU_SPEED_FAST` | `0` | `1` = 432 MHz @ 1.40 V (overclock). `0` = 384 MHz @ 1.30 V |
 | `SPI_MAX_HZ` | `40000000` | Fastest SPI clock until the host says something else with `gpu_set_link_clock()`, up to 80 MHz. Lower values protect better against ringing on long wires |
 | `GPU_LOG_COMMANDS` | `0` | Log every received command over USB serial (slow) |
+| `GPU_LOG_TIMES` | `0` | Once a second over USB serial: how busy the GPU is, and which commands take how long |
+| `GPU_LOG_WAIT_S` | `0` | Seconds to wait after power-on for a serial monitor, to see the log of the start |
 | `FEATURE_TARGET_RP2350` | `1` | RP2350 build — enables HSTX, hardware FPU paths |
 | `FEATURE_RGB565` | `1` | 16bpp profiles available |
 | `FEATURE_FPU_PRIMITIVES` | `1` | Bézier curves, gradient fills, Gouraud triangle |
@@ -259,19 +261,20 @@ Measured on a Pico 2 at 384 MHz with the benchmark of [PicoGPU_Demo](https://git
 
 | | 320×240, 256 colors | 320×180, 65,536 colors | 640×480, 16 colors |
 |---|---:|---:|---:|
-| Fill the screen | 51 | 71 | 99 |
-| Gradient over the whole screen | 227 | 219 | 491 |
-| Scroll the whole screen | 304 | 341 | 1,124 |
-| Tile map over the whole screen, 16×16 tiles | 625 | 696 | 3,714 |
-| 30 letters, built-in font | 61 | 69 | 74 |
-| 30 letters with smooth edges | 427 | 394 | 804 |
-| Sprite, 64×64 | 39 | 40 | 54 |
-| Same, turned by 90° | 70 | 84 | 90 |
-| RGB565 picture, 64×64 | 97 | 51 | 255 |
-| Same, half transparent | 184 | 108 | 791 |
-| Same, scaled to 150×150 with smoothing | 1,837 | 1,511 | 2,709 |
-| Half transparent rectangle, 200×150 | 319 | 363 | 241 |
-| 84 small commands of a user interface | 2,064 | 1,804 | 3,303 |
+| Fill the screen | 49 | 68 | 95 |
+| Gradient over the whole screen | 216 | 212 | 445 |
+| Scroll the whole screen | 262 | 320 | 1,057 |
+| Tile map over the whole screen, 16×16 tiles | 611 | 655 | 3,659 |
+| 64×48 picture enlarged to the whole screen, smooth | 4,119 | 2,785 | 26,056 |
+| Circle outline, radius 80, 6 pixels wide | 188 | 190 | 211 |
+| 30 letters, built-in font | 62 | 69 | 74 |
+| 30 letters with smooth edges | 416 | 383 | 689 |
+| Sprite, 64×64 | 34 | 33 | 48 |
+| Same, turned by 90° | 63 | 84 | 81 |
+| RGB565 picture, 64×64 | 82 | 50 | 250 |
+| Same, half transparent | 170 | 107 | 446 |
+| Half transparent rectangle, 200×150 | 267 | 354 | 173 |
+| 84 small commands of a user interface | 1,831 | 1,686 | 1,994 |
 
 The time on the wire, here at 20 MHz, is included: 100 bytes take 40 µs.
 
