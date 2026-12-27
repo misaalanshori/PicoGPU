@@ -271,71 +271,83 @@ static void put_row(int x, int y, int n, const uint16_t *c, uint32_t solid, cons
     #undef FOUR
 }
 
+// One color with the same alpha everywhere has few possible results. On a screen with
+// at most 256 colors they are looked up, a byte at a time. Dithering repeats every four
+// rows, and every four pixels: with less than 8 bits per pixel these are at most two
+// bytes. So the tables are table[row & 3][byte & 3 or & 1], or just one.
+typedef struct { box_t b; bool dither; } mix_job_t;
+
 static void table_rows(const void *job, int from, int to, void *memory) {
     (void)memory;
-    const box_t *const b = job;
-    const uint8_t *const table = (const uint8_t *)g_draw_scratch;
-    if (g_fb_bpp == 8) {
-        for (int y = from; y < to; y++) {
-            uint8_t *d = g_fb_back + (uint32_t)y * g_fb_stride + b->x0;
-            for (int n = b->x1 - b->x0; n > 0; n--, d++) *d = table[*d];
-        }
-        return;
-    }
-    const bool dither = g_state.dither_mode != DITHER_NONE;
+    const mix_job_t *const m = job;
+    const uint32_t across = !m->dither ? 1u : g_fb_bpp == 8 ? 4u : 2u;
+    const uint32_t begin = (uint32_t)m->b.x0 * g_fb_bpp, end = (uint32_t)m->b.x1 * g_fb_bpp;  // bits
+    const uint32_t last = end >> 3, left = 0xFFu >> (begin & 7u), right = 0xFF00u >> (end & 7u) & 0xFFu;
     for (int y = from; y < to; y++) {
-        const uint8_t *const t = table + (dither ? (uint32_t)(y & 3) * 512u : 0u);
+        const uint8_t *const t = (const uint8_t *)g_draw_scratch + (m->dither ? (uint32_t)(y & 3) * across * 256u : 0u);
         uint8_t *const row = g_fb_back + (uint32_t)y * g_fb_stride;
-        const uint32_t begin = (uint32_t)b->x0 * g_fb_bpp, end = (uint32_t)b->x1 * g_fb_bpp;  // bits
         uint32_t at = begin >> 3;
-        const uint32_t last = end >> 3, left = 0xFFu >> (begin & 7u), right = 0xFF00u >> (end & 7u) & 0xFFu;
-        #define PUT(m) row[at] = (uint8_t)((row[at] & ~(m)) | (t[(at & 1u) * 256u + row[at]] & (m)))
+        #define T(byte) t[((byte) & (across - 1u)) * 256u + row[byte]]
+        #define PUT(m) row[at] = (uint8_t)((row[at] & ~(m)) | (T(at) & (m)))
         if (at == last) { PUT(left & right); continue; }
         if (begin & 7u) { PUT(left); at++; }
-        if ((at & 1u) && at < last) { PUT(0xFFu); at++; }
-        for (; at + 2u <= last; at += 2) { row[at] = t[row[at]]; row[at + 1u] = t[256u + row[at + 1u]]; }
-        if (at < last) { PUT(0xFFu); at++; }
+        if (!m->dither) {
+            uint8_t *p = row + at, *const stop = row + last;
+            for (; p < stop && ((uintptr_t)p & 3u); p++) *p = t[*p];
+            for (; p + 4 <= stop; p += 4) {
+                const uint32_t v = *(const word_t *)(const void *)p;
+                *(word_t *)(void *)p = t[v & 255u] | (uint32_t)t[v >> 8 & 255u] << 8 | (uint32_t)t[v >> 16 & 255u] << 16 | (uint32_t)t[v >> 24] << 24;
+            }
+            for (; p < stop; p++) *p = t[*p];
+        } else {
+            for (; at < last && (at & 3u); at++) row[at] = T(at);
+            const uint8_t *const t1 = t + (1u & (across - 1u)) * 256u, *const t2 = t + (2u & (across - 1u)) * 256u, *const t3 = t + (3u & (across - 1u)) * 256u;
+            for (; at + 4u <= last; at += 4) { uint8_t *const p = row + at; p[0] = t[p[0]]; p[1] = t1[p[1]]; p[2] = t2[p[2]]; p[3] = t3[p[3]]; }
+            for (; at < last; at++) row[at] = T(at);
+        }
+        at = last;
         if (right) PUT(right);
         #undef PUT
+        #undef T
     }
 }
 
-// One color with the same alpha everywhere has few possible results. For large
-// areas of a screen with at most 256 colors they are looked up.
-//   8 bits per pixel: number = table[row & 3][column & 3][what was there]
-//   fewer: byte = table[row & 3][byte & 1][what was there]
+// false: not worth making the tables
 static bool mix_by_table(const box_t *b, uint32_t solid, uint32_t w) {
     const int pixels = (b->x1 - b->x0) * (b->y1 - b->y0);
     const uint32_t s = spread(solid);
     uint8_t *const table = (uint8_t *)g_draw_scratch;
+    mix_job_t job = { *b, false };
     if (g_fb_bpp == 8 && !numbered()) {
         if (pixels < 300) return false;
         for (uint32_t k = 0; k < 256; k++) table[k] = spread_to332(mix(s, k_spread332[k], w));
-        both_cores(table_rows, b, b->y0, b->y1, (uint32_t)pixels / 2u, 0);
+        both_cores(table_rows, &job, b->y0, b->y1, (uint32_t)pixels / 2u, 0);
         return true;
     }
-    if (g_fb_bpp > 4 || pixels < 4000) return false;
-    const bool dither = g_state.dither_mode != DITHER_NONE;
-    const uint32_t kinds = dither ? 4 : 1, mask = packed_mask();
-    for (uint32_t y = 0; y < kinds; y++) {
-        uint8_t result[4][16];  // for one pixel
+    job.dither = g_state.dither_mode != DITHER_NONE;
+    if (g_fb_bpp > 8 || pixels < (g_fb_bpp == 8 ? 300 : 150) * (job.dither ? 12 : 1)) return false;
+    const uint32_t mask = g_fb_bpp == 8 ? 255u : packed_mask(), across = !job.dither ? 1u : g_fb_bpp == 8 ? 4u : 2u, per = 8u / g_fb_bpp;
+    for (uint32_t y = 0; y < (job.dither ? 4u : 1u); y++) {
+        uint8_t result[4][16];  // for one pixel, if there are several in a byte
         for (uint32_t k = 0; k <= mask; k++) {
             const uint32_t mixed = pack(mix(s, spread(g_palette[k]), w));
-            for (uint32_t x = 0; x < 4; x++) {
-                const uint32_t t = !dither ? 8u : g_state.dither_mode == DITHER_BAYER2 ? (k_bayer[y][x] & 12u) + 2u : k_bayer[y][x];
-                result[x][k] = (uint8_t)palette_number(mixed, t);
+            for (uint32_t x = 0; x < (job.dither ? 4u : 1u); x++) {
+                const uint32_t t = !job.dither ? 8u : g_state.dither_mode == DITHER_BAYER2 ? (k_bayer[y][x] & 12u) + 2u : k_bayer[y][x];
+                const uint8_t number = (uint8_t)palette_number(mixed, t);
+                if (per == 1u) table[(y * across + x) * 256u + k] = number;
+                else           result[x][k] = number;
             }
         }
-        const uint32_t per = 8u / g_fb_bpp;
-        for (uint32_t odd = 0; odd < 2; odd++) {
+        if (per == 1u) continue;
+        for (uint32_t odd = 0; odd < across; odd++) {
             for (uint32_t k = 0; k < 256; k++) {
                 uint32_t v = 0;
-                for (uint32_t i = 0; i < per; i++) v = v << g_fb_bpp | result[(odd * per + i) & 3u][k >> (8u - g_fb_bpp * (i + 1u)) & mask];
-                table[(y * 2u + odd) * 256u + k] = (uint8_t)v;
+                for (uint32_t i = 0; i < per; i++) v = v << g_fb_bpp | result[job.dither ? (odd * per + i) & 3u : 0u][k >> (8u - g_fb_bpp * (i + 1u)) & mask];
+                table[(y * across + odd) * 256u + k] = (uint8_t)v;
             }
         }
     }
-    both_cores(table_rows, b, b->y0, b->y1, (uint32_t)pixels / 2u, 0);
+    both_cores(table_rows, &job, b->y0, b->y1, (uint32_t)pixels / 2u, 0);
     return true;
 }
 
