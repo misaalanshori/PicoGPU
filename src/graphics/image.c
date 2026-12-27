@@ -148,42 +148,53 @@ static void copy_to332(uint8_t *d, const uint16_t *c, int n, int x, int y) {
 // The same for a screen whose pixels are numbers of a palette
 static uint16_t s_solid_number;  // the number of the solid colour, exactly
 
+// palette_number() for one kind of palette, so that not every pixel has to ask
+static inline __attribute__((always_inline)) uint32_t number_as(unsigned kind, uint32_t color, uint32_t t) {
+    const palette_map_t *const m = &g_palette_map;
+    const uint32_t r = m->r[color >> 11], g = m->g[color >> 5 & 63u], b = m->b[color & 31u];
+    if (kind == MAP_RGB121) return (r + t) >> 4 << 3 | (g + t) >> 4 << 1 | (b + t) >> 4;
+    if (kind == MAP_MONO)   return (((r + g + b + 8u) >> 4) + t) >> 4;
+    return m->nearest[(r + t) >> 4 << 6 | (g + t) >> 4 << 3 | (b + t) >> 4];
+}
+
+// n pixels to mix with those at `to`, one byte each, or to replace them
+static inline __attribute__((always_inline)) void mix_numbers(unsigned kind, uint8_t *to, int n, const uint16_t *c, uint32_t solid, const uint8_t *a, uint32_t opa, const uint8_t round_up[4], int x) {
+    if (c && !a && opa == 255u) {
+        for (int i = 0; i < n; i++) to[i] = (uint8_t)number_as(kind, c[i], round_up[(x + i) & 3]);
+        return;
+    }
+    const uint32_t s = spread(solid), same = weight(opa);
+    for (int i = 0; i < n; i++) {
+        const uint32_t w = !a ? same : weight(opa == 255u ? a[i] : a[i] * opa >> 8);
+        if (w == 0) continue;
+        if (!c && w == 32u) { to[i] = (uint8_t)s_solid_number; continue; }
+        const uint32_t color = pack(mix(c ? spread(c[i]) : s, spread(g_palette[to[i]]), w));
+        to[i] = (uint8_t)number_as(kind, color, round_up[(x + i) & 3]);
+    }
+}
+
 static void put_numbers(int x, int y, int n, const uint16_t *c, uint32_t solid, const uint8_t *a, uint32_t opa) {
+    if (a) {  // most masks are clear at both ends
+        while (n > 0 && a[n - 1] == 0) n--;
+        while (n > 0 && a[0] == 0) { n--; x++; a++; if (c) c++; }
+    }
     uint8_t *const row = g_fb_back + (uint32_t)y * g_fb_stride;
     uint8_t round_up[4];
     for (int i = 0; i < 4; i++) {
         round_up[i] = g_state.dither_mode == DITHER_NONE ? 8 : g_state.dither_mode == DITHER_BAYER2 ? (uint8_t)((k_bayer[y & 3][i] & 12) + 2) : k_bayer[y & 3][i];
     }
-    if (c && !a && opa == 255u) {
-        // Without looking at the kind of palette for each pixel
-        const palette_map_t *const m = &g_palette_map;
-        uint8_t part[64];
-        for (int from = 0; from < n; from += (int)sizeof(part)) {
-            const int count = n - from < (int)sizeof(part) ? n - from : (int)sizeof(part);
-            uint8_t *const to = g_fb_bpp == 8 ? row + x + from : part;
-            #define EACH(number) for (int i = 0; i < count; i++) { \
-                    const uint32_t color = c[from + i], t = round_up[(x + from + i) & 3]; \
-                    const uint32_t r = m->r[color >> 11], g = m->g[color >> 5 & 63u], b = m->b[color & 31u]; \
-                    to[i] = (uint8_t)(number); \
-                }
-            if (m->kind == MAP_RGB121)    EACH((r + t) >> 4 << 3 | (g + t) >> 4 << 1 | (b + t) >> 4)
-            else if (m->kind == MAP_MONO) EACH((((r + g + b + 8u) >> 4) + t) >> 4)
-            else                          EACH(m->nearest[(r + t) >> 4 << 6 | (g + t) >> 4 << 3 | (b + t) >> 4])
-            #undef EACH
-            if (g_fb_bpp < 8) packed_store(row, (uint32_t)(x + from), part, (uint32_t)count);
+    const bool covered = c && !a && opa == 255u;
+    uint32_t part[16];
+    for (int count; n > 0; n -= count, x += count, a = a ? a + count : a, c = c ? c + count : c) {
+        count = g_fb_bpp == 8 || n < (int)sizeof(part) ? n : (int)sizeof(part);
+        uint8_t *const to = g_fb_bpp == 8 ? row + x : (uint8_t *)part;
+        if (g_fb_bpp < 8 && !covered) packed_load(row, (uint32_t)x, to, (uint32_t)count);
+        switch (g_palette_map.kind) {
+            case MAP_RGB121: mix_numbers(MAP_RGB121, to, count, c, solid, a, opa, round_up, x); break;
+            case MAP_MONO:   mix_numbers(MAP_MONO, to, count, c, solid, a, opa, round_up, x);   break;
+            default:         mix_numbers(MAP_INDEX, to, count, c, solid, a, opa, round_up, x);  break;
         }
-        return;
-    }
-    for (int i = 0; i < n; i++) {
-        const uint32_t at = (uint32_t)(x + i), w = weight(!a ? opa : opa == 255u ? a[i] : a[i] * opa >> 8);
-        if (w == 0) continue;
-        uint32_t number = s_solid_number;
-        if (c || w < 32u) {
-            uint32_t color = c ? c[i] : solid;
-            if (w < 32u) color = pack(mix(spread(color), spread(g_palette[g_fb_bpp == 8 ? row[at] : packed_get(row, at)]), w));
-            number = palette_number(color, round_up[at & 3u]);
-        }
-        if (g_fb_bpp == 8) row[at] = (uint8_t)number; else packed_put(row, at, number);
+        if (g_fb_bpp < 8) packed_store(row, (uint32_t)x, to, (uint32_t)count);
     }
 }
 
@@ -711,6 +722,23 @@ static void name(type *d, const uint8_t *row, int sx, int end, uint32_t s, const
         d++;                                                                                         \
     }                                                                                                \
 }
+// The same with a palette
+static void letter_row_numbers(uint8_t *line, int x, int y, const uint8_t *row, int sx, int end, uint32_t s, const uint32_t w4[16]) {
+    const uint8_t *const bayer = k_bayer[y & 3];
+    for (; sx < end; sx++, x++) {
+        const uint32_t two = row[sx >> 1];
+        if (two == 0u && !(sx & 1)) { sx++; x++; continue; }
+        const uint32_t w = w4[two >> (sx & 1 ? 0 : 4) & 15u];
+        if (w == 0u) continue;
+        uint32_t number = s_solid_number;
+        if (w < 32u) {
+            const uint32_t t = g_state.dither_mode == DITHER_NONE ? 8u : g_state.dither_mode == DITHER_BAYER2 ? (bayer[x & 3] & 12u) + 2u : bayer[x & 3];
+            number = palette_number(pack(mix(s, spread(g_palette[g_fb_bpp == 8 ? line[x] : packed_get(line, (uint32_t)x)]), w)), t);
+        }
+        if (g_fb_bpp == 8) line[x] = (uint8_t)number; else packed_put(line, (uint32_t)x, number);
+    }
+}
+
 LETTER_ROW(letter_row16, uint16_t, spread(*d), pack(v), pack(s))
 LETTER_ROW(letter_row8, uint8_t, k_spread332[*d], spread_to332(v), spread_to332(s))
 
@@ -731,15 +759,10 @@ void handle_draw_glyphs(const uint8_t *p, uint16_t len) {
         for (int dy = b.y0; dy < b.y1; dy++) {
             const uint8_t *row = g_vram + offset + (uint32_t)(dy - y) * stride;
             if (!a4) { put_row(b.x0, dy, b.x1 - b.x0, NULL, color, row + (b.x0 - x), opa); continue; }
-            if (numbered()) {
-                uint8_t alpha[255];
-                for (int dx = b.x0, sx = b.x0 - x; dx < b.x1; dx++, sx++) alpha[dx - b.x0] = (uint8_t)((row[sx >> 1] >> (sx & 1 ? 0 : 4) & 15u) * 17u);
-                put_numbers(b.x0, dy, b.x1 - b.x0, NULL, color, alpha, opa);
-                continue;
-            }
             uint8_t *line = g_fb_back + (uint32_t)dy * g_fb_stride;
-            if (g_fb_bpp == 16) letter_row16((uint16_t *)(void *)line + b.x0, row, b.x0 - x, b.x1 - x, s, w4);
-            else                letter_row8(line + b.x0, row, b.x0 - x, b.x1 - x, s, w4);
+            if (numbered())          letter_row_numbers(line, b.x0, dy, row, b.x0 - x, b.x1 - x, s, w4);
+            else if (g_fb_bpp == 16) letter_row16((uint16_t *)(void *)line + b.x0, row, b.x0 - x, b.x1 - x, s, w4);
+            else                     letter_row8(line + b.x0, row, b.x0 - x, b.x1 - x, s, w4);
         }
     }
 }

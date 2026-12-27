@@ -51,6 +51,7 @@ static clip_rect_t rect_intersect(const clip_rect_t *a, const clip_rect_t *b) {
 
 void scissor_init(void) {
     s_depth = 0;
+    clip_update();
 }
 
 bool scissor_push(int16_t x, int16_t y, int16_t w, int16_t h) {
@@ -69,6 +70,7 @@ bool scissor_push(int16_t x, int16_t y, int16_t w, int16_t h) {
         s_stack[s_depth] = rect_intersect(&s_stack[s_depth - 1], &incoming);
     }
     s_depth++;
+    clip_update();
     return true;
 }
 
@@ -78,6 +80,7 @@ bool scissor_pop(void) {
         return false;
     }
     s_depth--;
+    clip_update();
     return true;
 }
 
@@ -89,30 +92,26 @@ bool scissor_test(int16_t x, int16_t y) {
            (y >= c->y) && (y < c->y + c->h);
 }
 
-FAST_CODE bool scissor_clip_hspan(int16_t *x0, int16_t *x1, int16_t y) {
-    if (s_depth == 0) return true;  // no clip; caller uses x0/x1 unchanged
-    const clip_rect_t *c = &s_stack[s_depth - 1];
+box_t g_clip;
 
-    if (c->w == 0 || c->h == 0) return false;
-    if (y < c->y || y >= c->y + c->h) return false;
-
-    const int cx1 = c->x + c->w - 1;
-    if (*x0 < c->x)  *x0 = c->x;
-    if (*x1 > cx1)   *x1 = (int16_t)cx1;
-    return (*x0 <= *x1);
+void clip_update(void) {
+    box_t b = { 0, 0, g_fb_width, g_fb_height };
+    if (s_depth > 0) {
+        const clip_rect_t *c = &s_stack[s_depth - 1];
+        if (b.x0 < c->x) b.x0 = c->x;
+        if (b.y0 < c->y) b.y0 = c->y;
+        if (b.x1 > c->x + c->w) b.x1 = c->x + c->w;
+        if (b.y1 > c->y + c->h) b.y1 = c->y + c->h;
+    }
+    g_clip = b.x0 < b.x1 && b.y0 < b.y1 ? b : (box_t){ 0, 0, 0, 0 };
 }
 
 FAST_CODE bool clip_box(int x, int y, int w, int h, box_t *b) {
-    *b = (box_t){ x > 0 ? x : 0, y > 0 ? y : 0, x + w, y + h };
-    if (b->x1 > g_fb_width)  b->x1 = g_fb_width;
-    if (b->y1 > g_fb_height) b->y1 = g_fb_height;
-    if (s_depth > 0) {
-        const clip_rect_t *c = &s_stack[s_depth - 1];
-        if (b->x0 < c->x) b->x0 = c->x;
-        if (b->y0 < c->y) b->y0 = c->y;
-        if (b->x1 > c->x + c->w) b->x1 = c->x + c->w;
-        if (b->y1 > c->y + c->h) b->y1 = c->y + c->h;
-    }
+    const box_t c = g_clip;
+    b->x0 = x > c.x0 ? x : c.x0;
+    b->y0 = y > c.y0 ? y : c.y0;
+    b->x1 = x + w < c.x1 ? x + w : c.x1;
+    b->y1 = y + h < c.y1 ? y + h : c.y1;
     return b->x0 < b->x1 && b->y0 < b->y1;
 }
 
@@ -131,4 +130,5 @@ void scissor_swap(scissor_state_t *other) {
     other->depth = s_depth;
     memcpy(s_stack, t.stack, sizeof(s_stack));
     s_depth = t.depth;
+    clip_update();
 }

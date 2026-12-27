@@ -140,11 +140,8 @@ bool effect_result(uint16_t *color, uint16_t existing) {
 // effect_write_pixel — single central pixel-write path for all rendering
 // =============================================================================
 void effect_write_pixel(int16_t x, int16_t y, uint16_t color) {
-    // 1. Bounds check
-    if ((uint16_t)x >= g_fb_width || (uint16_t)y >= g_fb_height) return;
-
-    // 2. Scissor test (Phase 2)
-    if (!scissor_test(x, y)) return;
+    // 1. and 2. Inside of the target and the clip rectangle?
+    if (x < g_clip.x0 || x >= g_clip.x1 || y < g_clip.y0 || y >= g_clip.y1) return;
 
     // 3. Chroma key (spec §6.5)
     if (g_state.chroma_key_enabled && same_color(color, g_state.chroma_key_color)) return;
@@ -165,11 +162,12 @@ void effect_write_pixel(int16_t x, int16_t y, uint16_t color) {
 // =============================================================================
 // Horizontal spans
 // =============================================================================
-FAST_CODE static bool clip_span(int16_t *x0, int16_t *x1, int16_t y) {
-    if (y < 0 || (uint16_t)y >= g_fb_height) return false;
-    if (*x0 < 0) *x0 = 0;
-    if (*x1 >= (int16_t)g_fb_width) *x1 = (int16_t)g_fb_width - 1;
-    return *x0 <= *x1 && scissor_clip_hspan(x0, x1, y);
+FAST_INLINE bool clip_span(int *x0, int *x1, int y) {
+    const box_t *const c = &g_clip;
+    if (y < c->y0 || y >= c->y1) return false;
+    if (*x0 < c->x0) *x0 = c->x0;
+    if (*x1 >= c->x1) *x1 = c->x1 - 1;
+    return *x0 <= *x1;
 }
 
 // All blend modes with a known color are pixel = (pixel & keep) ^ flip, and so are
@@ -267,7 +265,9 @@ FAST_CODE static void overwrite_span(uint8_t *row, uint32_t x0, uint32_t count, 
         if (right) PUT(right);
         #undef PUT
     } else if (g_fb_bpp == 8) {
-        memset(row + x0, (uint8_t)(color & 0xFF), count);
+        uint8_t *p = row + x0;
+        if (count > 8u) { memset(p, (uint8_t)(color & 0xFF), count); return; }
+        while (count--) *p++ = (uint8_t)color;
     } else { // 16bpp
         uint16_t *px = (uint16_t *)(void *)row + x0;
         if (((uintptr_t)px & 2u) && count) { *px++ = color; count--; }
@@ -281,15 +281,18 @@ FAST_CODE static void overwrite_span(uint8_t *row, uint32_t x0, uint32_t count, 
     }
 }
 
-FAST_CODE void effect_overwrite_hspan(int16_t x0, int16_t x1, int16_t y, uint16_t color) {
+FAST_CODE void effect_overwrite_hspan(int16_t from, int16_t to, int16_t y, uint16_t color) {
+    int x0 = from, x1 = to;
     if (clip_span(&x0, &x1, y)) overwrite_span(g_fb_back + (uint32_t)y * g_fb_stride, (uint32_t)x0, (uint32_t)(x1 - x0 + 1), color);
 }
 
-FAST_CODE void effect_fill_hspan(int16_t x0, int16_t x1, int16_t y, uint16_t color) {
-    if (g_state.blend_mode == BLEND_OVERWRITE) { effect_overwrite_hspan(x0, x1, y, color); return; }
+FAST_CODE void effect_fill_hspan(int16_t from, int16_t to, int16_t y, uint16_t color) {
+    int x0 = from, x1 = to;
     if (!clip_span(&x0, &x1, y)) return;
+    uint8_t *const row = g_fb_back + (uint32_t)y * g_fb_stride;
+    if (g_state.blend_mode == BLEND_OVERWRITE) { overwrite_span(row, (uint32_t)x0, (uint32_t)(x1 - x0 + 1), color); return; }
     const pattern_t p = solid(color, g_state.blend_mode);
-    pattern_span(g_fb_back + (uint32_t)y * g_fb_stride, (uint32_t)x0, (uint32_t)x1, &p);
+    pattern_span(row, (uint32_t)x0, (uint32_t)x1, &p);
 }
 
 typedef struct { box_t b; uint16_t color; pattern_t p; } fill_t;
@@ -386,9 +389,8 @@ FAST bool effect_line(int x0, int y0, int x1, int y1, bool last, uint16_t color)
 }
 
 void effect_pattern_row(int x0, int x1, int y, const uint16_t color[4]) {
-    if (y < 0 || y >= g_fb_height || x1 < 0 || x0 >= g_fb_width) return;
-    int16_t from = (int16_t)(x0 < 0 ? 0 : x0), to = (int16_t)(x1 < g_fb_width ? x1 : g_fb_width - 1);
-    if (!clip_span(&from, &to, (int16_t)y)) return;
+    int from = x0, to = x1;
+    if (!clip_span(&from, &to, y)) return;
     pattern_t p;
     if (color[0] == color[1] && color[0] == color[2] && color[0] == color[3]) {
         if (g_state.chroma_key_enabled && same_color(color[0], g_state.chroma_key_color)) return;
@@ -495,9 +497,8 @@ FAST static void put_row(uint8_t *d, const uint8_t *s, uint32_t n, unsigned size
 }
 
 FAST_CODE void effect_blit_row(int x, int y, const uint8_t *src, int n) {
-    if (y < 0 || y >= g_fb_height || x + n <= 0 || x >= g_fb_width) return;
-    int16_t from = (int16_t)(x < 0 ? 0 : x), to = (int16_t)(x + n < g_fb_width ? x + n - 1 : g_fb_width - 1);
-    if (!clip_span(&from, &to, (int16_t)y)) return;
+    int from = x, to = x + n - 1;
+    if (!clip_span(&from, &to, y)) return;
     const uint32_t bpp = g_fb_bpp == 16 ? 2u : 1u;
     uint8_t *row = g_fb_back + (uint32_t)y * g_fb_stride;
     src += (uint32_t)(from - x) * bpp;

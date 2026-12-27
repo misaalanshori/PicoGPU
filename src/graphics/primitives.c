@@ -144,20 +144,30 @@ static void border_run(int x0, int x1, int y, const sector_t *sector, uint16_t c
 }
 
 // thin: the outer shape's pixels with a neighbour outside of it, no INNER needed
-static void draw_border(bool thin, const sector_t *sector, uint16_t c) {
-    for (int y = s_band + imax(s_rows[OUTER].top, 0); y < s_band_end && y <= s_band + s_rows[OUTER].bottom; y++) {
+typedef struct { bool thin; const sector_t *sector; uint16_t color; } border_t;
+
+static void border_rows(const void *job, int first, int end, void *memory) {
+    (void)memory;
+    const border_t *b = job;
+    for (int y = first; y < end; y++) {
         const run_t out = run_of(OUTER, y);
+        if (out.from > out.to) continue;
         run_t in = run_of(INNER, y);
-        if (thin) {
+        if (b->thin) {
             const run_t up = run_of(OUTER, y - 1), down = run_of(OUTER, y + 1);
             in.from = imax(out.from + 1, imax(up.from, down.from));
             in.to   = imin(out.to - 1, imin(up.to, down.to));
         }
-        if (out.from > out.to) continue;
-        if (in.from > in.to) { border_run(out.from, out.to, y, sector, c); continue; }
-        border_run(out.from, in.from - 1, y, sector, c);
-        border_run(in.to + 1, out.to, y, sector, c);
+        if (in.from > in.to) { border_run(out.from, out.to, y, b->sector, b->color); continue; }
+        border_run(out.from, in.from - 1, y, b->sector, b->color);
+        border_run(in.to + 1, out.to, y, b->sector, b->color);
     }
+}
+
+static void draw_border(bool thin, const sector_t *sector, uint16_t c) {
+    const border_t b = { thin, sector, c };
+    const int from = s_band + imax(s_rows[OUTER].top, 0), to = imin(s_band_end, s_band + s_rows[OUTER].bottom + 1);
+    if (from < to) both_cores(border_rows, &b, from, to, (uint32_t)(to - from) * 100u, 0);
 }
 
 static bool line_visible(int x0, int y0, int x1, int y1) {

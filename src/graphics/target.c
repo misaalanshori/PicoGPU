@@ -24,6 +24,7 @@ void target_init(void) {
     s_screen_bpp  = g_fb_bpp;
     s_target      = (target_t){ 0 };
     g_target_is_screen = true;
+    clip_update();
 }
 
 static void use(const target_t *t) {
@@ -35,6 +36,7 @@ static void use(const target_t *t) {
     g_fb_bpp    = t->bpp ? t->bpp : s_screen_bpp;
     g_fb_stride = ((uint32_t)g_fb_width * g_fb_bpp + 7u) / 8u;
     g_fb_size   = g_fb_stride * g_fb_height;
+    clip_update();
 }
 
 void target_swap(target_t *other) {
