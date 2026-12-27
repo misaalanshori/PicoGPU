@@ -913,7 +913,7 @@ pub fn cmd_shapes(o: Opts) {
             // what lies behind the video memory: the VM heap, unused here
             // and in front of it: the other picture, and the lists of the video output
             let var = |h: &Host, n: &str| h.sim.var32(n).unwrap() - 0x2000_0000;
-            let (back, front) = (h.sim.var32("g_fb_back"), h.sim.var32("g_fb_front"));
+            let (back, front) = (h.sim.var32("g_screen_back"), h.sim.var32("g_fb_front"));
             let sum = |h: &Host| {
                 let mut areas = vec![(var(h, "s_blocks"), 600u32)];
                 if scripts { areas.push((var(h, "s_heap"), h.sim.var32("s_heap_size").unwrap().min(50_000))) }

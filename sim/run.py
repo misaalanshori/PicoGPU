@@ -97,12 +97,17 @@ def tests(a):
     yield "parade stands still", ["demo", "--scenes", 1, "--ms", 5600]
     for p in (1, 2, 3, 4, 17, 18):
         yield f"profile {p:#04x}", ["profiles", "--scenes", p, "--ms", 400, *shots]
-    for m in range(28):
+    for m in range(32):
         yield f"mode {m}", ["modes", "--scenes", m, *shots]
     for s in range(18):
         yield f"scene {s}", ["demo", "--scenes", s, "--ms", 3500 if s == 17 else 700, *shots]
     for f in range(8):
         yield f"fault {f}", ["faults", "--scenes", f]
+    # Events, video memory and the profiles that collect commands (sim/src/gaptest.rs)
+    for f in range(6):
+        yield f"gaps {f}", ["gaps", "--scenes", f]
+    for s in range(2, 2 + a.seeds // 4):
+        yield f"order of collected commands {s}", ["gaps", "--scenes", 3, "--seed", s]
     for s in range(1, a.seeds + 1):
         serial = (["--no-serial"], ["--toggle-serial"], [])[s % 3]
         yield f"stress {s}", ["stress", "--seed", s, "--ms", 1200, *serial]
@@ -130,7 +135,7 @@ def tests(a):
     for i, (n, o) in enumerate(list(margins.items())[:6]):
         yield f"script margin: {n}", ["vm", "--scenes", 10, "--seed", 40 + i, "--ms", 2000, *o]
     # Extreme arguments to every drawing command, once per profile.
-    for s in range(28):
+    for s in range(32):
         yield f"extreme shapes {s}", ["shapes", "--toggle-serial", "--seed", s, "--ms", 4000 if s < 6 else 1500]
     # Sound: the packets are decoded and compared with what was sent. At 720p the
     # signal needs one word per pixel for a while, which leaves no room for DMA

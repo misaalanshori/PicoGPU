@@ -1,6 +1,7 @@
 //! picogpu-sim: run the real firmware ELF and the real demo against each other
 //! and check video timing, SPI integrity and behaviour.
 
+mod gaptest;
 mod vmtest;
 
 use rp2350::cpu::Timing;
@@ -388,7 +389,7 @@ impl Sdk {
 }
 
 /// What GET_CAPABILITIES must answer.
-const CAPS: u32 = 0x7df867;
+const CAPS: u32 = 0xfdf867;
 
 struct Rng(u64);
 impl Rng {
@@ -423,11 +424,13 @@ fn picture_matches(h: &mut Host, w: u32, hgt: u32, bpp: u32, mono: bool) -> Resu
 const PROFILES: [(u8, u32, u32, u32); 6] = [(0x01, 320, 240, 8), (0x02, 640, 480, 8), (0x03, 320, 180, 8), (0x04, 640, 360, 8), (0x11, 320, 240, 16), (0x12, 320, 180, 16)];
 
 /// Every resolution with every kind of pixel it has: ID, size, scale, bits, signal.
-const MODES: [(u8, u32, u32, u32, u32, &str); 28] = [
+const MODES: [(u8, u32, u32, u32, u32, &str); 32] = [
     (0x01, 320, 240, 2, 8, "640x480p60"), (0x02, 640, 480, 1, 8, "640x480p60"), (0x03, 320, 180, 4, 8, "1280x720p60"), (0x04, 640, 360, 2, 8, "1280x720p60"),
     (0x05, 640, 360, 2, 8, "1280x720p60"), (0x06, 848, 480, 1, 8, "848x480p60"), (0x07, 400, 300, 2, 8, "800x600p60"), (0x08, 512, 384, 2, 8, "1024x768p60"),
+    (0x09, 640, 480, 1, 8, "640x480p60"), (0x0a, 640, 360, 2, 8, "1280x720p60"), (0x0b, 848, 480, 1, 8, "848x480p60"),
     (0x11, 320, 240, 2, 16, "640x480p60"), (0x12, 320, 180, 4, 16, "1280x720p60"), (0x13, 640, 360, 2, 16, "1280x720p60"), (0x14, 400, 300, 2, 16, "800x600p60"),
     (0x15, 512, 384, 2, 16, "1024x768p60"), (0x16, 424, 240, 2, 16, "848x480p60"), (0x17, 480, 270, 4, 16, "1920x1080p30"),
+    (0x18, 512, 384, 2, 16, "1024x768p60"),
     (0x21, 640, 480, 1, 4, "640x480p60"), (0x22, 800, 600, 1, 4, "800x600p60"), (0x23, 1024, 768, 1, 4, "1024x768p60"), (0x24, 1280, 720, 1, 4, "1280x720p60"),
     (0x51, 1280, 720, 1, 2, "1280x720p60"), (0x52, 1280, 720, 1, 2, "1280x720p60"), (0x53, 1024, 768, 1, 2, "1024x768p60"), (0x54, 1600, 900, 1, 2, "1600x900p60"),
     (0x55, 1680, 1050, 1, 2, "1680x1050p60"), (0x61, 1920, 1080, 1, 1, "1920x1080p60"), (0x62, 1920, 1080, 1, 1, "1920x1080p30"), (0x63, 1280, 720, 1, 1, "1280x720p60"),
@@ -478,6 +481,8 @@ fn cmd_modes(o: Opts) {
         if k.q::<1>(0xE0) != Some([0]) || k.q::<1>(0xE1) != Some([id]) { println!("FAIL mode {:#04x}: SYSTEM_CONFIG fails", id); failed = true; continue }
         let vram = u32::from_le_bytes(k.q::<4>(0xE2).unwrap_or_default());
         let formats: &[u8] = match bpp { 16 => &[0x10], 8 => &[0x00, 0x01, 0x02, 0x00], 4 => &[0x20, 0x21, 0x22], 2 => &[0x51, 0x52], _ => &[0x61, 0x62, 0x61] };
+        // Commands only wait there; more of them than the GPU can draw would pile up
+        let collects = matches!(id, 0x09..=0x0b | 0x18);
         let mut slack = u64::MAX;
         for (round, &f) in formats.iter().enumerate() {
             if round > 0 { k.cmd(0x14, &[f]) }
@@ -508,7 +513,7 @@ fn cmd_modes(o: Opts) {
                 h.sim.soc.hstx.mon.capture_req = true;
                 for _ in 0..200 {
                     // Copied onto itself the picture stays the same
-                    if busy { let mut p = vec![]; for v in [0, 0, w, hgt, 0, 0] { p.extend((v as u16).to_le_bytes()) } p.push(0); k.cmd(0x33, &p); k.q::<1>(0xE0); } else { h.delay_us(1000) }
+                    if busy { let mut p = vec![]; for v in [0, 0, w, hgt, 0, 0] { p.extend((v as u16).to_le_bytes()) } p.push(0); k.cmd(0x33, &p); k.q::<1>(0xE0); if collects { h.delay_us(4000) } } else { h.delay_us(1000) }
                     if h.sim.soc.hstx.mon.image.is_some() { break }
                 }
                 let Some(im) = h.sim.soc.hstx.mon.image.take() else { errs.push(format!("{}: no picture", what)); continue };
@@ -1104,6 +1109,7 @@ fn main() {
         "stress" => cmd_stress(o),
         "audio" => cmd_audio(o),
         "faults" => cmd_faults(o),
+        "gaps" => gaptest::cmd_gaps(o),
         "link" => cmd_link(o),
         "eye" => cmd_eye(o),
         "linktest" => cmd_linktest(o),
@@ -1112,6 +1118,6 @@ fn main() {
         "isa" => cmd_isa(o),
         "session" => cmd_session(o),
         "shapes" => vmtest::cmd_shapes(o),
-        _ => println!("usage: picogpu-sim boot|run|replay|demo|profiles|modes|stress|audio|faults|link|eye|linktest|vm [options]"),
+        _ => println!("usage: picogpu-sim boot|run|replay|demo|profiles|modes|stress|audio|faults|gaps|link|eye|linktest|vm [options]"),
     }
 }
