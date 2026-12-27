@@ -11,6 +11,7 @@
 #include "effects.h"
 #include "packed.h"
 #include "scissor.h"
+#include "../state/both_cores.h"
 #include "../../include/opcodes.h"
 #include <string.h>
 
@@ -164,7 +165,7 @@ void effect_write_pixel(int16_t x, int16_t y, uint16_t color) {
 // =============================================================================
 // Horizontal spans
 // =============================================================================
-static bool clip_span(int16_t *x0, int16_t *x1, int16_t y) {
+FAST_CODE static bool clip_span(int16_t *x0, int16_t *x1, int16_t y) {
     if (y < 0 || (uint16_t)y >= g_fb_height) return false;
     if (*x0 < 0) *x0 = 0;
     if (*x1 >= (int16_t)g_fb_width) *x1 = (int16_t)g_fb_width - 1;
@@ -183,7 +184,7 @@ FAST_INLINE pattern_t solid(uint32_t color, unsigned mode) {
     return (pattern_t){ { keep, keep }, { flip, flip } };
 }
 
-FAST static void make_pattern(pattern_t *p, const uint16_t color[4], bool use_key) {
+static void make_pattern(pattern_t *p, const uint16_t color[4], bool use_key) {
     const uint32_t bits = g_fb_bpp, all = bits == 16 ? 0xFFFFu : (1u << bits) - 1u;
     uint32_t keep[2] = { 0, 0 }, flip[2] = { 0, 0 };
     for (uint32_t i = 0; i < 4; i++) {
@@ -215,7 +216,7 @@ FAST_INLINE void turn(uint32_t w[2], const uint32_t from[2], uint32_t by) {
 }
 
 // Pixels x0 to x1 of a row
-FAST static void pattern_span(uint8_t *row, uint32_t x0, uint32_t x1, const pattern_t *p) {
+FAST FAST_CODE static void pattern_span(uint8_t *row, uint32_t x0, uint32_t x1, const pattern_t *p) {
     const uint32_t from = x0 * g_fb_bpp, to = (x1 + 1u) * g_fb_bpp;  // bits
     uint32_t       at = from >> 3;                                   // bytes
     const uint32_t last = to >> 3;
@@ -251,12 +252,10 @@ FAST static void pattern_span(uint8_t *row, uint32_t x0, uint32_t x1, const patt
     #undef PUT
 }
 
-void effect_overwrite_hspan(int16_t x0, int16_t x1, int16_t y, uint16_t color) {
-    if (!clip_span(&x0, &x1, y)) return;
-    uint8_t *row = g_fb_back + (uint32_t)y * g_fb_stride;
-    uint32_t count = (uint32_t)(x1 - x0 + 1);
+// count pixels from x0 on, all of them visible
+FAST_CODE static void overwrite_span(uint8_t *row, uint32_t x0, uint32_t count, uint16_t color) {
     if (g_fb_bpp < 8) {
-        const uint32_t from = (uint32_t)x0 * g_fb_bpp, to = ((uint32_t)x1 + 1u) * g_fb_bpp;  // bits
+        const uint32_t from = x0 * g_fb_bpp, to = (x0 + count) * g_fb_bpp;  // bits
         const uint32_t left = 0xFFu >> (from & 7u), right = 0xFF00u >> (to & 7u) & 0xFFu;    // what belongs to the span
         const uint8_t  c = packed_byte(color);
         uint8_t *p = row + (from >> 3), *const last = row + (to >> 3);
@@ -282,30 +281,41 @@ void effect_overwrite_hspan(int16_t x0, int16_t x1, int16_t y, uint16_t color) {
     }
 }
 
-void effect_fill_hspan(int16_t x0, int16_t x1, int16_t y, uint16_t color) {
+FAST_CODE void effect_overwrite_hspan(int16_t x0, int16_t x1, int16_t y, uint16_t color) {
+    if (clip_span(&x0, &x1, y)) overwrite_span(g_fb_back + (uint32_t)y * g_fb_stride, (uint32_t)x0, (uint32_t)(x1 - x0 + 1), color);
+}
+
+FAST_CODE void effect_fill_hspan(int16_t x0, int16_t x1, int16_t y, uint16_t color) {
     if (g_state.blend_mode == BLEND_OVERWRITE) { effect_overwrite_hspan(x0, x1, y, color); return; }
     if (!clip_span(&x0, &x1, y)) return;
     const pattern_t p = solid(color, g_state.blend_mode);
     pattern_span(g_fb_back + (uint32_t)y * g_fb_stride, (uint32_t)x0, (uint32_t)x1, &p);
 }
 
-void effect_fill_rect(int x, int y, int w, int h, uint16_t color) {
-    box_t b;
-    if (!clip_box(x, y, w, h, &b)) return;
+typedef struct { box_t b; uint16_t color; pattern_t p; } fill_t;
+
+static void fill_rows(const void *job, int from, int to, void *memory) {
+    (void)memory;
+    const fill_t *f = job;
+    const uint32_t width = (uint32_t)(f->b.x1 - f->b.x0);
     if (g_state.blend_mode != BLEND_OVERWRITE) {
-        const pattern_t p = solid(color, g_state.blend_mode);
-        for (int row = b.y0; row < b.y1; row++) pattern_span(g_fb_back + (uint32_t)row * g_fb_stride, (uint32_t)b.x0, (uint32_t)b.x1 - 1u, &p);
-        return;
+        for (int y = from; y < to; y++) pattern_span(g_fb_back + (uint32_t)y * g_fb_stride, (uint32_t)f->b.x0, (uint32_t)f->b.x1 - 1u, &f->p);
+    } else if (g_fb_bpp == 8 && width == g_fb_stride) {
+        // Rows without a gap between them are one long row
+        memset(g_fb_back + (uint32_t)from * g_fb_stride, f->color & 0xFF, (uint32_t)(to - from) * g_fb_stride);
+    } else {
+        for (int y = from; y < to; y++) overwrite_span(g_fb_back + (uint32_t)y * g_fb_stride, (uint32_t)f->b.x0, width, f->color);
     }
-    // Rows without a gap between them are one long row
-    if (g_fb_bpp == 8 && (uint32_t)(b.x1 - b.x0) == g_fb_stride) {
-        memset(g_fb_back + (uint32_t)b.y0 * g_fb_stride, color & 0xFF, (uint32_t)(b.y1 - b.y0) * g_fb_stride);
-        return;
-    }
-    for (int row = b.y0; row < b.y1; row++) effect_overwrite_hspan((int16_t)b.x0, (int16_t)(b.x1 - 1), (int16_t)row, color);
 }
 
-FAST bool effect_letter(int x, int y, const uint8_t rows[8], uint16_t color) {
+void effect_fill_rect(int x, int y, int w, int h, uint16_t color) {
+    fill_t f = { .color = color, .p = solid(color, g_state.blend_mode) };
+    if (!clip_box(x, y, w, h, &f.b)) return;
+    // Eight bytes take as long as one pixel of an image
+    both_cores(fill_rows, &f, f.b.y0, f.b.y1, (uint32_t)(f.b.x1 - f.b.x0) * (uint32_t)(f.b.y1 - f.b.y0) * g_fb_bpp / 64u, 0);
+}
+
+FAST FAST_CODE bool effect_letter(int x, int y, const uint8_t rows[8], uint16_t color) {
     static const uint32_t bytes[16] = {
         0x00000000, 0x000000FF, 0x0000FF00, 0x0000FFFF, 0x00FF0000, 0x00FF00FF, 0x00FFFF00, 0x00FFFFFF,
         0xFF000000, 0xFF0000FF, 0xFF00FF00, 0xFF00FFFF, 0xFFFF0000, 0xFFFF00FF, 0xFFFFFF00, 0xFFFFFFFF,
@@ -389,7 +399,7 @@ void effect_pattern_row(int x0, int x1, int y, const uint16_t color[4]) {
     pattern_span(g_fb_back + (uint32_t)y * g_fb_stride, (uint32_t)from, (uint32_t)to, &p);
 }
 
-FAST void effect_gradient_row(int x0, int x1, int y, const float ch[3], const float step[3], const float up[4][4]) {
+FAST void effect_gradient_row(int x0, int x1, int y, const float ch[3], const float step[3], const float up[4][4], void *memory) {
     const float *const round_up = up[y & 3];
     int max[3];
     channel_max(max);
@@ -397,26 +407,26 @@ FAST void effect_gradient_row(int x0, int x1, int y, const float ch[3], const fl
     const unsigned r_at = g_fb_bpp == 16 ? 11 : g_fb_bpp == 8 ? 5 : 3, g_at = g_fb_bpp == 16 ? 5 : g_fb_bpp == 8 ? 2 : 1;
     float r = ch[0], g = ch[1], b = ch[2];
     const float dr = step[0], dg = step[1], db = step[2];
-    enum { PART = sizeof(g_draw_scratch) / 2 };
+    enum { PART = ROW_MEMORY / 2u };
     for (int from = x0; from <= x1;) {
         const int end = x1 - from >= PART ? from + PART - 1 : x1;
         if (g_fb_bpp == 16) {
-            uint16_t *to = (uint16_t *)g_draw_scratch;
+            uint16_t *to = memory;
             for (int x = from; x <= end; x++, r += dr, g += dg, b += db) {
                 const float up = round_up[x & 3];
                 *to++ = (uint16_t)(channel(r, up, 31) << 11 | channel(g, up, 63) << 5 | channel(b, up, 31));
             }
         } else if (rgb) {
-            uint8_t *to = (uint8_t *)g_draw_scratch;
+            uint8_t *to = memory;
             for (int x = from; x <= end; x++, r += dr, g += dg, b += db) {
                 const float up = round_up[x & 3];
                 *to++ = (uint8_t)(channel(r, up, max[0]) << r_at | channel(g, up, max[1]) << g_at | channel(b, up, max[2]));
             }
         } else {
-            uint8_t *to = (uint8_t *)g_draw_scratch;
+            uint8_t *to = memory;
             for (int x = from; x <= end; x++, r += dr) *to++ = (uint8_t)channel(r, round_up[x & 3], max[0]);
         }
-        effect_blit_row(from, y, (const uint8_t *)g_draw_scratch, end - from + 1);
+        effect_blit_row(from, y, memory, end - from + 1);
         from = end + 1;
     }
 }
@@ -484,7 +494,7 @@ FAST static void put_row(uint8_t *d, const uint8_t *s, uint32_t n, unsigned size
     #undef MODE
 }
 
-void effect_blit_row(int x, int y, const uint8_t *src, int n) {
+FAST_CODE void effect_blit_row(int x, int y, const uint8_t *src, int n) {
     if (y < 0 || y >= g_fb_height || x + n <= 0 || x >= g_fb_width) return;
     int16_t from = (int16_t)(x < 0 ? 0 : x), to = (int16_t)(x + n < g_fb_width ? x + n - 1 : g_fb_width - 1);
     if (!clip_span(&from, &to, (int16_t)y)) return;
@@ -509,11 +519,18 @@ void effect_blit_row(int x, int y, const uint8_t *src, int n) {
     }
 }
 
-FAST void effect_replace(uint16_t from, uint16_t to) {
-    word_t *w = (word_t *)g_fb_back;  // which is always aligned
-    uint32_t n = g_fb_size / 4u;
+// Parts of 1024 bytes instead of rows
+enum { PART_WORDS = 256 };
+typedef struct { uint16_t from, to; } replace_t;
+
+FAST static void replace_parts(const void *job, int first, int end, void *memory) {
+    (void)memory;
+    const replace_t *c = job;
+    word_t *w = (word_t *)g_fb_back + first * PART_WORDS;  // which is always aligned
+    uint32_t n = g_fb_size / 4u - (uint32_t)first * PART_WORDS;
+    if (n > (uint32_t)(end - first) * PART_WORDS) n = (uint32_t)(end - first) * PART_WORDS;
     const uint32_t bpp = g_fb_bpp, all = bpp == 16 ? 0xFFFFu : (1u << bpp) - 1u, unit = 0xFFFFFFFFu / all;  // one for each pixel of a word
-    const uint32_t old = (from & all) * unit, new = (to & all) * unit;
+    const uint32_t old = (c->from & all) * unit, new = (c->to & all) * unit;
     if (bpp == 16)     for (; n; n--, w++) *w = select16(*w ^ old, *w, new);
     else if (bpp == 8) for (; n; n--, w++) *w = select8(*w ^ old, *w, new);
     else for (; n; n--, w++) {
@@ -523,13 +540,20 @@ FAST void effect_replace(uint16_t from, uint16_t to) {
         m = (m & unit) * all;
         *w = (*w & m) | (new & ~m);
     }
-    uint8_t *p = (uint8_t *)w;
-    if (bpp == 16) {
+}
+
+void effect_replace(uint16_t from, uint16_t to) {
+    const replace_t c = { from, to };
+    both_cores(replace_parts, &c, 0, (int)((g_fb_size / 4u + PART_WORDS - 1u) / PART_WORDS), g_fb_size / 4u, 0);
+    // What is left behind the last word
+    uint8_t *p = g_fb_back + (g_fb_size & ~3u);
+    if (g_fb_bpp == 16) {
         if (g_fb_size & 2u) { uint16_t *const q = (uint16_t *)(void *)p; if (*q == from) *q = to; }
         return;
     }
-    for (n = g_fb_size & 3u; n; n--, p++) {
-        for (uint32_t at = 0; at < 8; at += bpp) {
+    const uint32_t all = (1u << g_fb_bpp) - 1u;
+    for (uint32_t n = g_fb_size & 3u; n; n--, p++) {
+        for (uint32_t at = 0; at < 8; at += g_fb_bpp) {
             if (((*p >> at ^ from) & all) == 0u) *p = (uint8_t)((*p & ~(all << at)) | (to & all) << at);
         }
     }

@@ -7,12 +7,15 @@
 #include "primitives.h"
 #include "effects.h"
 #include "framebuffer.h"
+#include "scissor.h"
+#include "../state/both_cores.h"
 #include "../state/coprocessor_state.h"
 #include "error_codes.h"
 #include "feature_flags.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
 
 #if FEATURE_FPU_PRIMITIVES
 
@@ -97,63 +100,109 @@ void prim_bezier_cubic(const uint8_t *payload, uint16_t len) {
 // PRIM_GRADIENT_RECT (0x13)
 // ---------------------------------------------------------------------------
 
+typedef struct {
+    float from[3], to[3], up[4][4];
+    int   x, y, w, steps;
+    int   first, count;                // of the columns in g_draw_scratch
+} gradient_t;
+
+// As many columns at once as fit into the memory
+enum { COLUMNS = sizeof(g_draw_scratch) / 8 };
+static uint16_t (*const s_wide)[COLUMNS]       = (void *)g_draw_scratch;  // 16bpp
+static uint8_t  (*const s_narrow)[2 * COLUMNS] = (void *)g_draw_scratch;
+
+static inline void color_at(const gradient_t *g, int i, float ch[3]) {
+    const float t = g->steps > 0 ? (float)i / (float)g->steps : 0.0f;
+    for (int k = 0; k < 3; k++) ch[k] = g->from[k] + (g->to[k] - g->from[k]) * t;
+}
+
+// Each row has one color, except for dithering, which repeats every 4 pixels
+static void gradient_down(const void *job, int from, int to, void *memory) {
+    (void)memory;
+    const gradient_t *g = job;
+    for (int y = from; y < to; y++) {
+        float    ch[3];
+        uint16_t color[4];
+        color_at(g, y - g->y, ch);
+        effect_pack4(ch, g->up[y & 3], color);
+        effect_pattern_row(g->x, g->x + g->w - 1, y, color);
+    }
+}
+
+// All rows are one of four
+static void gradient_across(const void *job, int from, int to, void *memory) {
+    (void)memory;
+    const gradient_t *g = job;
+    for (int y = from; y < to; y++) effect_blit_row(g->first, y, g_fb_bpp == 16 ? (const uint8_t *)s_wide[y & 3] : s_narrow[y & 3], g->count);
+}
+
 void prim_gradient_rect(const uint8_t *payload, uint16_t len) {
     if (len < 14) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
     int16_t  rx  = rd16s_fpu(payload + 1);
     int16_t  ry  = rd16s_fpu(payload + 3);
     int16_t  rw  = rd16s_fpu(payload + 5);
     int16_t  rh  = rd16s_fpu(payload + 7);
-    uint16_t c0  = rd16u_fpu(payload + 9);
-    uint16_t c1  = rd16u_fpu(payload + 11);
     uint8_t  dir = payload[13];
     if (rw <= 0 || rh <= 0) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
 
-    float from[3], to[3];
-    effect_unpack(c0, from);
-    effect_unpack(c1, to);
-    const int steps = (dir == 1 ? rh : rw) - 1;
-    const int top  = ry < 0 ? -ry : 0, bottom = rh < g_fb_height - ry ? rh : g_fb_height - ry;
-    const int left = rx < 0 ? -rx : 0, right  = rw < g_fb_width  - rx ? rw : g_fb_width  - rx;
-
-    // Across the gradient the dither matrix repeats every 4 pixels
-    #define COLOR_AT(i) \
-        const float t = steps > 0 ? (float)(i) / (float)steps : 0.0f; \
-        const float ch[3] = { from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t, from[2] + (to[2] - from[2]) * t }
-    float up[4][4];
-    effect_round_up(up);
-    uint16_t color[4];
-    if (dir == 1) {
-        for (int i = top; i < bottom; i++) {
-            COLOR_AT(i);
-            effect_pack4(ch, up[(ry + i) & 3], color);
-            effect_pattern_row(rx, rx + rw - 1, ry + i, color);
-        }
-        coprocessor_set_error(ERR_OK);
-        return;
-    }
-    // Sideways all rows are one of four. As many columns at once as fit into the memory
-    enum { COLUMNS = sizeof(g_draw_scratch) / 8 };
-    uint16_t (*const wide)[COLUMNS]     = (void *)g_draw_scratch;  // 16bpp
-    uint8_t  (*const narrow)[2 * COLUMNS] = (void *)g_draw_scratch;
-    for (int begun = left; begun < right; begun += COLUMNS) {
-        const int end = right - begun > COLUMNS ? begun + COLUMNS : right;
-        for (int i = begun; i < end; i++) {
-            COLOR_AT(i);
-            const int x = (rx + i) & 3;
-            const float down[4] = { up[0][x], up[1][x], up[2][x], up[3][x] };
-            effect_pack4(ch, down, color);
-            if (g_fb_bpp == 16) for (int y = 0; y < 4; y++) wide[y][i - begun] = color[y];
-            else                for (int y = 0; y < 4; y++) narrow[y][i - begun] = (uint8_t)color[y];
-        }
-        for (int y = ry + top; y < ry + bottom; y++) effect_blit_row(rx + begun, y, narrow[y & 3], end - begun);
-    }
-    #undef COLOR_AT
+    gradient_t g = { .x = rx, .y = ry, .w = rw, .steps = (dir == 1 ? rh : rw) - 1 };
+    effect_unpack(rd16u_fpu(payload + 9), g.from);
+    effect_unpack(rd16u_fpu(payload + 11), g.to);
+    effect_round_up(g.up);
+    box_t b;
     coprocessor_set_error(ERR_OK);
+    if (!clip_box(rx, ry, rw, rh, &b)) return;
+    const uint32_t pixels = (uint32_t)(b.x1 - b.x0) * (uint32_t)(b.y1 - b.y0);
+    if (dir == 1) { both_cores(gradient_down, &g, b.y0, b.y1, pixels / 8u + (uint32_t)(b.y1 - b.y0) * 40u, 0); return; }
+    for (g.first = b.x0; g.first < b.x1; g.first += g.count) {
+        g.count = b.x1 - g.first < COLUMNS ? b.x1 - g.first : COLUMNS;
+        for (int i = 0; i < g.count; i++) {
+            const int   x = g.first + i;
+            const float down[4] = { g.up[0][x & 3], g.up[1][x & 3], g.up[2][x & 3], g.up[3][x & 3] };
+            float    ch[3];
+            uint16_t color[4];
+            color_at(&g, x - rx, ch);
+            effect_pack4(ch, down, color);
+            if (g_fb_bpp == 16) for (int y = 0; y < 4; y++) s_wide[y][i] = color[y];
+            else                for (int y = 0; y < 4; y++) s_narrow[y][i] = (uint8_t)color[y];
+        }
+        both_cores(gradient_across, &g, b.y0, b.y1, pixels / 4u, 0);
+    }
 }
 
 // ---------------------------------------------------------------------------
 // PRIM_TRIANGLE_GRADIENT (0x0F)
 // ---------------------------------------------------------------------------
+
+typedef struct {
+    int     x0, y0, x1, y1, x2, y2, xmin, xmax, sign;
+    int64_t area;
+    int32_t d[3];
+    float   v0[3], v1[3], v2[3], step[3], up[4][4];
+} triangle_t;
+
+static void triangle_rows(const void *job, int first, int end, void *memory) {
+    const triangle_t *g = job;
+    for (int py = first; py < end; py++) {
+        const int64_t n0 = g->sign * ((int64_t)(g->y1 - g->y2) * (g->xmin - g->x2) + (int64_t)(g->x2 - g->x1) * (py - g->y2));
+        const int64_t n1 = g->sign * ((int64_t)(g->y2 - g->y0) * (g->xmin - g->x2) + (int64_t)(g->x0 - g->x2) * (py - g->y2));
+        const int64_t n[3] = { n0, n1, g->area - n0 - n1 };
+        const int32_t *const d = g->d;
+        int from = 0, to = g->xmax - g->xmin;  // where all three are positive
+        for (int i = 0; i < 3 && from <= to; i++) {
+            if (d[i] == 0) { if (n[i] < 0) to = -1; continue; }
+            const int64_t zero = n[i] / d[i];  // towards 0
+            if (d[i] > 0 && n[i] < 0)   { const int64_t first = (-n[i] + d[i] - 1) / d[i]; if (first > from) from = first > to ? to + 1 : (int)first; }
+            else if (d[i] < 0 && n[i] < 0) to = -1;
+            else if (d[i] < 0 && -zero < to) to = (int)-zero;
+        }
+        if (from > to) continue;
+        float ch[3];
+        const float w0 = (float)(n[0] + (int64_t)from * g->d[0]), w1 = (float)(n[1] + (int64_t)from * g->d[1]), w2 = (float)(n[2] + (int64_t)from * g->d[2]);
+        for (int i = 0; i < 3; i++) ch[i] = (w0 * g->v0[i] + w1 * g->v1[i] + w2 * g->v2[i]) / (float)g->area;
+        effect_gradient_row(g->xmin + from, g->xmin + to, py, ch, g->step, g->up, memory);
+    }
+}
 
 void prim_triangle_gradient(const uint8_t *payload, uint16_t len) {
     if (len < 19) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
@@ -195,27 +244,13 @@ void prim_triangle_gradient(const uint8_t *payload, uint16_t len) {
     const int32_t d0 = sign * (y1 - y2), d1 = sign * (y2 - y0), d2 = sign * (y0 - y1);
     float step[3];
     for (int i = 0; i < 3; i++) step[i] = ((float)d0 * v0[i] + (float)d1 * v1[i] + (float)d2 * v2[i]) / (float)area;
-    float up[4][4];
-    effect_round_up(up);
-    for (int py = ymin; py <= ymax; py++) {
-        const int64_t n0 = sign * ((int64_t)(y1 - y2) * (xmin - x2) + (int64_t)(x2 - x1) * (py - y2));
-        const int64_t n1 = sign * ((int64_t)(y2 - y0) * (xmin - x2) + (int64_t)(x0 - x2) * (py - y2));
-        const int64_t n[3] = { n0, n1, area - n0 - n1 };
-        const int32_t d[3] = { d0, d1, d2 };
-        int from = 0, to = xmax - xmin;  // where all three are positive
-        for (int i = 0; i < 3 && from <= to; i++) {
-            if (d[i] == 0) { if (n[i] < 0) to = -1; continue; }
-            const int64_t zero = n[i] / d[i];  // towards 0
-            if (d[i] > 0 && n[i] < 0)   { const int64_t first = (-n[i] + d[i] - 1) / d[i]; if (first > from) from = first > to ? to + 1 : (int)first; }
-            else if (d[i] < 0 && n[i] < 0) to = -1;
-            else if (d[i] < 0 && -zero < to) to = (int)-zero;
-        }
-        if (from > to) continue;
-        float ch[3];
-        const float w0 = (float)(n[0] + (int64_t)from * d0), w1 = (float)(n[1] + (int64_t)from * d1), w2 = (float)(n[2] + (int64_t)from * d2);
-        for (int i = 0; i < 3; i++) ch[i] = (w0 * v0[i] + w1 * v1[i] + w2 * v2[i]) / (float)area;
-        effect_gradient_row(xmin + from, xmin + to, py, ch, step, up);
-    }
+    triangle_t g = { .x0 = x0, .x1 = x1, .x2 = x2, .y0 = y0, .y1 = y1, .y2 = y2, .xmin = xmin, .xmax = xmax, .sign = sign, .area = area, .d = { d0, d1, d2 } };
+    memcpy(g.v0, v0, sizeof(v0));
+    memcpy(g.v1, v1, sizeof(v1));
+    memcpy(g.v2, v2, sizeof(v2));
+    memcpy(g.step, step, sizeof(step));
+    effect_round_up(g.up);
+    if (ymin <= ymax && xmin <= xmax) both_cores(triangle_rows, &g, ymin, ymax + 1, (uint32_t)(ymax - ymin + 1) * (uint32_t)(xmax - xmin + 1), ROW_MEMORY);
     coprocessor_set_error(ERR_OK);
 }
 

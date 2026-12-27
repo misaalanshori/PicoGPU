@@ -9,6 +9,7 @@
 #include "packed.h"
 #include "scissor.h"
 #include "framebuffer.h"
+#include "../state/both_cores.h"
 #include "../state/coprocessor_state.h"
 #include "error_codes.h"
 #include "opcodes.h"
@@ -102,11 +103,18 @@ static run_t run_of(shape_t s, int y) {
     return y >= s_rows[s].top && y <= s_rows[s].bottom ? s_run[s][y + 1] : k_empty;
 }
 
-static void fill_shape(uint16_t c) {
-    for (int y = s_band + imax(s_rows[OUTER].top, 0); y < s_band_end && y <= s_band + s_rows[OUTER].bottom; y++) {
+static void fill_runs(const void *job, int from, int to, void *memory) {
+    (void)memory;
+    for (int y = from; y < to; y++) {
         const run_t r = run_of(OUTER, y);
-        effect_fill_hspan((int16_t)imax(r.from, 0), (int16_t)imin(r.to, g_fb_width - 1), (int16_t)y, c);
+        effect_fill_hspan((int16_t)imax(r.from, 0), (int16_t)imin(r.to, g_fb_width - 1), (int16_t)y, *(const uint16_t *)job);
     }
+}
+
+static void fill_shape(uint16_t c) {
+    const int from = s_band + imax(s_rows[OUTER].top, 0), to = imin(s_band_end, s_band + s_rows[OUTER].bottom + 1);
+    // The calculation for a row costs as much as about 100 pixels of an image
+    if (from < to) both_cores(fill_runs, &c, from, to, (uint32_t)(to - from) * 100u, 0);
 }
 
 // Part of a circle around (cx, cy): from direction (x0, y0) counter-clockwise to
@@ -666,16 +674,25 @@ static void prim_flood_fill(const uint8_t *p, uint16_t len) {
 // =============================================================================
 // FILL_SCREEN (opcode 0x31) — fast framebuffer clear
 // =============================================================================
+#define PART_BYTES 2048u
+
+static void fill_parts(const void *job, int from, int to, void *memory) {
+    (void)memory;
+    typedef uint32_t __attribute__((may_alias)) word_t;
+    const uint32_t c = *(const uint32_t *)job, first = (uint32_t)from * PART_BYTES;
+    const uint32_t bytes = (uint32_t)to * PART_BYTES < g_fb_size ? (uint32_t)(to - from) * PART_BYTES : g_fb_size - first;
+    word_t *w = (word_t *)(g_fb_back + first);
+    uint32_t n = bytes / 4u;
+    for (; n >= 8; n -= 8, w += 8) { w[0] = c; w[1] = c; w[2] = c; w[3] = c; w[4] = c; w[5] = c; w[6] = c; w[7] = c; }
+    while (n--) *w++ = c;
+    memcpy(w, &c, bytes & 3u);
+}
+
 void handle_fill_screen(const uint8_t *payload, uint16_t len) {
     if (!g_fb_back) { coprocessor_set_error(ERR_NOT_ACTIVE); return; }
-    uint16_t color = (len >= 2) ? ((uint16_t)payload[0] | ((uint16_t)payload[1] << 8)) : 0;
-    if (g_fb_bpp <= 8) {
-        memset(g_fb_back, g_fb_bpp == 8 ? color & 0xFF : packed_byte(color), g_fb_size);
-    } else {
-        // 16bpp: two pixels at a time
-        uint32_t *fb32 = (uint32_t *)g_fb_back;
-        for (uint32_t i = 0; i < g_fb_size / 4; i++) fb32[i] = color * 0x10001u;
-    }
+    const uint16_t color = (len >= 2) ? ((uint16_t)payload[0] | ((uint16_t)payload[1] << 8)) : 0;
+    const uint32_t word = g_fb_bpp == 16 ? color * 0x10001u : (g_fb_bpp == 8 ? color & 0xFFu : packed_byte(color)) * 0x01010101u;
+    both_cores(fill_parts, &word, 0, (int)((g_fb_size + PART_BYTES - 1u) / PART_BYTES), g_fb_size / 8u, 0);
     coprocessor_set_error(ERR_OK);
 }
 

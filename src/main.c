@@ -32,6 +32,7 @@
 #include "protocol/packets.h"
 #include "protocol/dispatch.h"
 #include "state/gpu_lock.h"
+#include "state/both_cores.h"
 #include "state/hang.h"
 #include "vm/vm_core.h"
 
@@ -73,15 +74,15 @@ static void gpio_irq_handler(uint gpio, uint32_t events) {
 }
 
 // =============================================================================
-// Core 1 entry — services the VBLANK interrupts (buffer flips, TE) and, in
-// parallel mode, runs scripts. Never returns.
+// Core 1 entry — services the VBLANK interrupts (buffer flips, TE), helps Core 0 with
+// larger drawing commands and, in parallel mode, runs scripts. Never returns.
 // =============================================================================
 static bool core1_background(void) {
+    bool busy = both_cores_help();
 #if FEATURE_VM_PARALLEL_CORE1
-    return vm_core1_service() == VM_BUSY;
-#else
-    return false;
+    busy |= vm_core1_service() == VM_BUSY;
 #endif
+    return busy;
 }
 
 static void core1_entry(void) {

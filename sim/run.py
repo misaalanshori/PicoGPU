@@ -66,7 +66,7 @@ def build_demo(demo, dll="demo.dll", link_packets=6, extra=()):
 
 def build_drawing():
     """The firmware's drawing code for this PC, with the checks in host/gfx.c."""
-    src = [FW / "src/graphics" / f"{n}.c" for n in ("effects", "packed", "primitives", "primitives_fpu", "region", "scissor", "blit", "target", "image", "palette", "text")] + [FW / "src/assets/vram.c", FW / "src/fonts/font_default_8x8.c"]
+    src = [FW / "src/graphics" / f"{n}.c" for n in ("effects", "packed", "primitives", "primitives_fpu", "region", "scissor", "blit", "target", "image", "palette", "text")] + [FW / "src/assets/vram.c", FW / "src/fonts/font_default_8x8.c", SIM / "host/both_cores.c"]
     flags = ["-O2", "-w", "-DFEATURE_TARGET_RP2350=1", "-DFEATURE_FPU_PRIMITIVES=1", f"-I{FW / 'include'}", f"-I{FW / 'src'}", f"-I{FW / 'src/graphics'}"]
     # Once more on a screen that is larger than the working memory of the shapes
     for name, size in (("gfx.exe", []), ("gfx_large.exe", ["-DWIDTH=1104", "-DHEIGHT=1060"])):

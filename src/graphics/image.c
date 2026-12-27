@@ -14,6 +14,7 @@
 #include "target.h"
 #include "../assets/vram.h"
 #include "../hal/rp2350/display_rp2350.h"
+#include "../state/both_cores.h"
 #include "../state/coprocessor_state.h"
 #include "error_codes.h"
 #include "opcodes.h"
@@ -78,27 +79,27 @@ static inline uint32_t to332(uint32_t c) { return (c >> 8 & 0xE0u) | (c >> 6 & 0
 // ---------------------------------------------------------------------------
 // Ordered dithering for RGB565 -> RGB332: what the conversion cuts off, 2 bits of
 // red and 3 of green and blue, decides how often a pixel gets the next step.
-static uint32_t s_dither[4];  // for the current row, one word per column
-
-static void dither_row(int y) {
+static void dither_row(uint32_t dither[4], int y) {  // one word per column
     static const uint8_t bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
     for (int x = 0; x < 4; x++) {
         // Bayer 2x2 is the coarse part of the 4x4 matrix
         const uint32_t t = g_state.dither_mode == DITHER_BAYER2 ? (bayer[y & 3][x] & 12u) : bayer[y & 3][x];
-        s_dither[x] = (t >> 1) << 21 | (t >> 2) << 11 | t >> 1;
+        dither[x] = (t >> 1) << 21 | (t >> 2) << 11 | t >> 1;
     }
 }
 
-static inline uint32_t dithered332(uint32_t c, int x) {
-    uint32_t s = spread(c) + s_dither[x & 3];
+static inline uint32_t dithered332(uint32_t c, uint32_t dither) {
+    uint32_t s = spread(c) + dither;
     const uint32_t over = s & 0x08010020u;  // a channel that ran past its maximum
     s |= over - (over >> 3);                // its upper bits to 1
     return to332(pack(s & SPREAD));
 }
 
-static void copy_to332(uint8_t *d, const uint16_t *c, int n, int x) {
+static void copy_to332(uint8_t *d, const uint16_t *c, int n, int x, int y) {
     if (g_state.dither_mode != DITHER_NONE) {
-        for (int i = 0; i < n; i++) d[i] = (uint8_t)dithered332(c[i], x + i);
+        uint32_t dither[4];
+        dither_row(dither, y);
+        for (int i = 0; i < n; i++) d[i] = (uint8_t)dithered332(c[i], dither[(x + i) & 3]);
         return;
     }
     for (; n > 0 && ((uintptr_t)d & 3u); n--) *d++ = (uint8_t)to332(*c++);
@@ -219,7 +220,7 @@ static void put_row(int x, int y, int n, const uint16_t *c, uint32_t solid, cons
         if (!c && w == 32u) {
             memset(d, (int)to332(solid), (size_t)n);
         } else if (opa == 255u) {
-            copy_to332(d, c, n, x);  // only this one dithers
+            copy_to332(d, c, n, x, y);  // only this one dithers
         } else if (c) {
             for (int i = 0; i < n; i++) d[i] = spread_to332(mix(spread(c[i]), k_spread332[d[i]], w));
         } else {
@@ -242,6 +243,35 @@ static void put_row(int x, int y, int n, const uint16_t *c, uint32_t solid, cons
     #undef FOUR
 }
 
+static void table_rows(const void *job, int from, int to, void *memory) {
+    (void)memory;
+    const box_t *const b = job;
+    const uint8_t *const table = (const uint8_t *)g_draw_scratch;
+    if (g_fb_bpp == 8) {
+        for (int y = from; y < to; y++) {
+            uint8_t *d = g_fb_back + (uint32_t)y * g_fb_stride + b->x0;
+            for (int n = b->x1 - b->x0; n > 0; n--, d++) *d = table[*d];
+        }
+        return;
+    }
+    const bool dither = g_state.dither_mode != DITHER_NONE;
+    for (int y = from; y < to; y++) {
+        const uint8_t *const t = table + (dither ? (uint32_t)(y & 3) * 512u : 0u);
+        uint8_t *const row = g_fb_back + (uint32_t)y * g_fb_stride;
+        const uint32_t begin = (uint32_t)b->x0 * g_fb_bpp, end = (uint32_t)b->x1 * g_fb_bpp;  // bits
+        uint32_t at = begin >> 3;
+        const uint32_t last = end >> 3, left = 0xFFu >> (begin & 7u), right = 0xFF00u >> (end & 7u) & 0xFFu;
+        #define PUT(m) row[at] = (uint8_t)((row[at] & ~(m)) | (t[(at & 1u) * 256u + row[at]] & (m)))
+        if (at == last) { PUT(left & right); continue; }
+        if (begin & 7u) { PUT(left); at++; }
+        if ((at & 1u) && at < last) { PUT(0xFFu); at++; }
+        for (; at + 2u <= last; at += 2) { row[at] = t[row[at]]; row[at + 1u] = t[256u + row[at + 1u]]; }
+        if (at < last) { PUT(0xFFu); at++; }
+        if (right) PUT(right);
+        #undef PUT
+    }
+}
+
 // One color with the same alpha everywhere has few possible results. For large
 // areas of a screen with at most 256 colors they are looked up.
 //   8 bits per pixel: number = table[row & 3][column & 3][what was there]
@@ -254,10 +284,7 @@ static bool mix_by_table(const box_t *b, uint32_t solid, uint32_t w) {
     if (g_fb_bpp == 8 && !numbered()) {
         if (pixels < 300) return false;
         for (uint32_t k = 0; k < 256; k++) table[k] = spread_to332(mix(s, k_spread332[k], w));
-        for (int y = b->y0; y < b->y1; y++) {
-            uint8_t *d = g_fb_back + (uint32_t)y * g_fb_stride + b->x0;
-            for (int n = b->x1 - b->x0; n > 0; n--, d++) *d = table[*d];
-        }
+        both_cores(table_rows, b, b->y0, b->y1, (uint32_t)pixels / 2u, 0);
         return true;
     }
     if (g_fb_bpp > 4 || pixels < 4000) return false;
@@ -281,21 +308,7 @@ static bool mix_by_table(const box_t *b, uint32_t solid, uint32_t w) {
             }
         }
     }
-    for (int y = b->y0; y < b->y1; y++) {
-        const uint8_t *const t = table + (dither ? (uint32_t)(y & 3) * 512u : 0u);
-        uint8_t *const row = g_fb_back + (uint32_t)y * g_fb_stride;
-        const uint32_t from = (uint32_t)b->x0 * g_fb_bpp, to = (uint32_t)b->x1 * g_fb_bpp;  // bits
-        uint32_t at = from >> 3;
-        const uint32_t last = to >> 3, left = 0xFFu >> (from & 7u), right = 0xFF00u >> (to & 7u) & 0xFFu;
-        #define PUT(m) row[at] = (uint8_t)((row[at] & ~(m)) | (t[(at & 1u) * 256u + row[at]] & (m)))
-        if (at == last) { PUT(left & right); continue; }
-        if (from & 7u) { PUT(left); at++; }
-        if ((at & 1u) && at < last) { PUT(0xFFu); at++; }
-        for (; at + 2u <= last; at += 2) { row[at] = t[row[at]]; row[at + 1u] = t[256u + row[at + 1u]]; }
-        if (at < last) { PUT(0xFFu); at++; }
-        if (right) PUT(right);
-        #undef PUT
-    }
+    both_cores(table_rows, b, b->y0, b->y1, (uint32_t)pixels / 2u, 0);
     return true;
 }
 
@@ -310,16 +323,23 @@ static uint32_t color565(uint16_t c) {
     return g_palette[s_solid_number];
 }
 
+typedef struct { box_t b; uint32_t color; uint8_t opa; } blend_t;
+
+static void blend_rows(const void *job, int from, int to, void *memory) {
+    (void)memory;
+    const blend_t *r = job;
+    for (int y = from; y < to; y++) put_row(r->b.x0, y, r->b.x1 - r->b.x0, NULL, r->color, NULL, r->opa);
+}
+
 void handle_blend_rect(const uint8_t *p, uint16_t len) {
     if (len < 11) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
-    const uint32_t c = color565(rd16(p + 8));
-    box_t b;
+    blend_t r = { .color = color565(rd16(p + 8)), .opa = p[10] };
     coprocessor_set_error(ERR_OK);
-    if (p[10] == 0 || !clip_box(rd16s(p), rd16s(p + 2), rd16(p + 4), rd16(p + 6), &b)) return;
+    if (p[10] == 0 || !clip_box(rd16s(p), rd16s(p + 2), rd16(p + 4), rd16(p + 6), &r.b)) return;
     const uint32_t w = weight(p[10]);
     if (w == 0) return;
-    if (w < 32u && mix_by_table(&b, c, w)) return;
-    for (int y = b.y0; y < b.y1; y++) put_row(b.x0, y, b.x1 - b.x0, NULL, c, NULL, p[10]);
+    if (w < 32u && mix_by_table(&r.b, r.color, w)) return;
+    both_cores(blend_rows, &r, r.b.y0, r.b.y1, (uint32_t)(r.b.x1 - r.b.x0) * (uint32_t)(r.b.y1 - r.b.y0), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -334,17 +354,18 @@ typedef struct {
 } image_t;
 
 // Working memory: rows of at most this many pixels. Wider ones are drawn in parts.
-#define ROW_PIXELS 640u
-#define MAX_COLUMNS 512  // of the image, for the fast way of smoothing: see COLUMN()
+// Each core has its own.
+#define ROW_PIXELS 320u
+#define MAX_COLUMNS 256  // of the image, for the fast way of smoothing: see COLUMN()
 typedef struct {
     uint16_t color[ROW_PIXELS];
     uint8_t  alpha[ROW_PIXELS];
     uint16_t column[ROW_PIXELS];
     uint32_t across[ROW_PIXELS];
     uint32_t down[MAX_COLUMNS];
+    int      across_row;  // of the image, that `across` holds; -1 = none
 } rows_t;
-_Static_assert(sizeof(rows_t) <= sizeof(g_draw_scratch), "g_draw_scratch is too small");
-#define s_rows (*(rows_t *)g_draw_scratch)
+_Static_assert(sizeof(rows_t) <= ROW_MEMORY, "for one core");
 
 static inline uint32_t color_at(const image_t *m, int x, int y) {
     const uint8_t *row = m->px + (uint32_t)y * m->stride;
@@ -423,65 +444,65 @@ static void fetch(const image_t *m, bool smooth, int32_t u, int32_t v, int32_t u
     }
 }
 
-// Another common case: no smoothing, no rotation, and s_rows.column says which pixel of
+// Another common case: no smoothing, no rotation, and rows->column says which pixel of
 // the image belongs to each column. All of them lie inside of it.
-static void pick_row(const image_t *m, int row, int n) {
+static void pick_row(rows_t *rows, const image_t *m, int row, int n) {
     const uint8_t  *line   = m->px + (uint32_t)row * m->stride;
-    const uint16_t *column = s_rows.column;
+    const uint16_t *column = rows->column;
     switch (m->format) {
-        case PIXEL_FORMAT_RGB332: for (int i = 0; i < n; i++) s_rows.color[i] = (uint16_t)from332(line[column[i]]); return;
-        case IMAGE_FORMAT_A8:     for (int i = 0; i < n; i++) s_rows.alpha[i] = line[column[i]]; return;
-        case IMAGE_FORMAT_A4:     for (int i = 0; i < n; i++) s_rows.alpha[i] = (uint8_t)((line[column[i] >> 1] >> (column[i] & 1 ? 0 : 4) & 15u) * 17u); return;
+        case PIXEL_FORMAT_RGB332: for (int i = 0; i < n; i++) rows->color[i] = (uint16_t)from332(line[column[i]]); return;
+        case IMAGE_FORMAT_A8:     for (int i = 0; i < n; i++) rows->alpha[i] = line[column[i]]; return;
+        case IMAGE_FORMAT_A4:     for (int i = 0; i < n; i++) rows->alpha[i] = (uint8_t)((line[column[i] >> 1] >> (column[i] & 1 ? 0 : 4) & 15u) * 17u); return;
         default: break;
     }
     const uint16_t *color = (const uint16_t *)(const void *)line;
-    for (int i = 0; i < n; i++) s_rows.color[i] = color[column[i]];
+    for (int i = 0; i < n; i++) rows->color[i] = color[column[i]];
     if (m->format != IMAGE_FORMAT_RGB565A8) return;
     const uint8_t *alpha = m->alpha + (uint32_t)row * (m->stride / 2u);
-    for (int i = 0; i < n; i++) s_rows.alpha[i] = alpha[column[i]];
+    for (int i = 0; i < n; i++) rows->alpha[i] = alpha[column[i]];
 }
 
 // The common case of fetch(): an opaque RGB565 image, scaled, not rotated, and
 // only pixels whose neighbours lie inside it. The part that comes from the left
 // and right stays the same as long as the row in the image does.
-static int s_across_row;  // of the image, that s_rows.across holds; -1 = none
 
-// s_rows.column: the pixel of the image counted from `first`, the weight of its nearer
+// rows->column: the pixel of the image counted from `first`, the weight of its nearer
 // neighbour and on which side that is. The same for all rows.
 #define COLUMN(c)       ((c) & (MAX_COLUMNS - 1u))
 #define COLUMN_WEIGHT(c) ((c) >> 10)
 #define COLUMN_RIGHT    512u
-static void smooth_columns(int32_t u, int32_t ux, int n) {
+static void smooth_columns(rows_t *rows, int32_t u, int32_t ux, int n) {
     const int first = u >> 16;
     for (int i = 0; i < n; i++, u += ux) {
         int side;
         const uint32_t w = neighbour(u, &side);
-        s_rows.column[i] = (uint16_t)((uint32_t)((u >> 16) - first) | (side > 0 ? COLUMN_RIGHT : 0u) | w << 10);
+        rows->column[i] = (uint16_t)((uint32_t)((u >> 16) - first) | (side > 0 ? COLUMN_RIGHT : 0u) | w << 10);
     }
 }
 
-static void smooth_row(const image_t *m, int32_t u, int32_t v, int n, uint16_t *out) {
+static void smooth_row(rows_t *rows, const image_t *m, int32_t u, int32_t v, int n, uint16_t *out) {
     const source_t y = locate(v);
     const int first = u >> 16;
     const uint16_t *here = (const uint16_t *)(m->px + (uint32_t)y.at * m->stride) + first;
     const uint16_t *next = (const uint16_t *)(m->px + (uint32_t)y.next * m->stride) + first;
-    const uint16_t *column = s_rows.column;
-    if (s_across_row != y.at) {
-        s_across_row = y.at;
+    const uint16_t *column = rows->column;
+    if (rows->across_row != y.at) {
+        rows->across_row = y.at;
         for (int i = 0; i < n; i++) {
             const uint32_t c = column[i];
             const uint16_t *const px = here + COLUMN(c);
-            s_rows.across[i] = mix(spread(px[c & COLUMN_RIGHT ? 1 : -1]), spread(px[0]), COLUMN_WEIGHT(c));
+            rows->across[i] = mix(spread(px[c & COLUMN_RIGHT ? 1 : -1]), spread(px[0]), COLUMN_WEIGHT(c));
         }
     }
     const int      columns = (int)COLUMN(column[n - 1]) + 1;
     const uint32_t w       = weight(y.part);
-    for (int i = 0; i < columns; i++) s_rows.down[i] = mix(spread(next[i]), spread(here[i]), w);
-    const uint32_t *across = s_rows.across, *down = s_rows.down;
+    for (int i = 0; i < columns; i++) rows->down[i] = mix(spread(next[i]), spread(here[i]), w);
+    const uint32_t *across = rows->across, *down = rows->down;
     for (int i = 0; i < n; i++) out[i] = pack((across[i] + down[COLUMN(column[i])]) >> 1 & SPREAD);  // half of each
 }
 
-static void draw_columns(const uint8_t *p, const image_t *image, box_t b);
+typedef struct { const uint8_t *p; const image_t *image; box_t b; uint32_t solid; } columns_t;
+static void draw_columns(const void *job, int from, int to, void *memory);
 
 void handle_draw_image(const uint8_t *p, uint16_t len) {
     if (len < 23 || !g_vram) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
@@ -514,19 +535,34 @@ void handle_draw_image(const uint8_t *p, uint16_t len) {
     box_t b;
     if (opa == 0 || !clip_box(x, y, w, h, &b)) return;
     if (flags & IMAGE_NO_TEAR) display_rp2350_wait_beam(b.y0, b.y1);
+    const uint32_t solid = color565(rd16(p + 21));
+    int widest = (int)ROW_PIXELS;
+    if (!(flags & (IMAGE_TRANSFORM | IMAGE_HFLIP | IMAGE_VFLIP)) && w == m.w && h == m.h && m.format != PIXEL_FORMAT_RGB332 && m.format != IMAGE_FORMAT_A4) {
+        widest = INT16_MAX;  // copied as it is, without working memory
+    } else if (!(flags & IMAGE_TRANSFORM) && m.w > w) {
+        // Fewer columns if more than MAX_COLUMNS of the image would fall on them
+        const int fit = (int)((uint32_t)(MAX_COLUMNS - 2) * (uint32_t)w / (uint32_t)m.w);
+        if (fit < widest) widest = fit < 16 ? 16 : fit;
+    }
     for (const int end = b.x1; b.x0 < end; b.x0 = b.x1) {
-        b.x1 = end - b.x0 > (int)ROW_PIXELS ? b.x0 + (int)ROW_PIXELS : end;
-        draw_columns(p, &m, b);
+        b.x1 = end - b.x0 > widest ? b.x0 + widest : end;
+        const columns_t job = { p, &m, b, solid };
+        both_cores(draw_columns, &job, b.y0, b.y1, (uint32_t)(b.x1 - b.x0) * (uint32_t)(b.y1 - b.y0), sizeof(rows_t));
     }
 }
 
-static void draw_columns(const uint8_t *p, const image_t *image, box_t b) {
-    const image_t  m = *image;
+// Rows first to end - 1 of at most ROW_PIXELS columns
+static void draw_columns(const void *job, int first, int end, void *memory) {
+    const uint8_t *const p    = ((const columns_t *)job)->p;
+    const image_t        m    = *((const columns_t *)job)->image;
+    rows_t *const        rows = memory;
+    box_t b = ((const columns_t *)job)->b;
+    b.y0 = first;
+    b.y1 = end;
     const int      x = rd16s(p), y = rd16s(p + 2), w = rd16(p + 4), h = rd16(p + 6);
     const uint8_t  flags = p[19], opa = p[20];
-    const uint32_t solid  = color565(rd16(p + 21));
+    const uint32_t solid  = ((const columns_t *)job)->solid;
     const bool     mask   = m.format >= IMAGE_FORMAT_A8, opaque = m.format == PIXEL_FORMAT_RGB332 || m.format == PIXEL_FORMAT_RGB565;
-    const bool     dither = g_fb_bpp == 8 && !numbered() && !mask && g_state.dither_mode != DITHER_NONE;
     const int      n      = b.x1 - b.x0;
 
     int32_t u, v, ux, vx = 0, uy = 0, vy;
@@ -553,12 +589,11 @@ static void draw_columns(const uint8_t *p, const image_t *image, box_t b) {
 
     if (!direct && !smooth && !(flags & IMAGE_TRANSFORM)) {
         int32_t pos = u;
-        for (int i = 0; i < n; i++, pos += ux) s_rows.column[i] = (uint16_t)(pos >> 16);
-        int row = -1;  // of the image, that s_rows holds
+        for (int i = 0; i < n; i++, pos += ux) rows->column[i] = (uint16_t)(pos >> 16);
+        int row = -1;  // of the image, that rows holds
         for (int dy = b.y0; dy < b.y1; dy++, v += vy) {
-            if (dither) dither_row(dy);
-            if (row != v >> 16) pick_row(&m, row = v >> 16, n);
-            put_row(b.x0, dy, n, mask ? NULL : s_rows.color, solid, opaque ? NULL : s_rows.alpha, opa);
+            if (row != v >> 16) pick_row(rows, &m, row = v >> 16, n);
+            put_row(b.x0, dy, n, mask ? NULL : rows->color, solid, opaque ? NULL : rows->alpha, opa);
         }
         return;
     }
@@ -571,11 +606,10 @@ static void draw_columns(const uint8_t *p, const image_t *image, box_t b) {
         while (to > from && (locate(u + ux * (to - 1)).at >= m.w || locate(u + ux * (to - 1)).next >= m.w)) to--;
         if (from == to || locate(u + ux * (to - 1)).at - locate(u + ux * from).at >= MAX_COLUMNS) from = to = 0;
     }
-    s_across_row = -1;
-    if (to > from) smooth_columns(u + ux * from, ux, to - from);
+    rows->across_row = -1;
+    if (to > from) smooth_columns(rows, u + ux * from, ux, to - from);
 
     for (int dy = b.y0; dy < b.y1; dy++, u = advance(u, uy, 1), v = advance(v, vy, 1)) {
-        if (dither) dither_row(dy);
         const source_t sv = locate(v);
         if (direct && sv.at >= 0 && sv.at < m.h) {
             const uint8_t *line = m.px + (uint32_t)sv.at * m.stride;
@@ -586,10 +620,10 @@ static void draw_columns(const uint8_t *p, const image_t *image, box_t b) {
         }
         int left = n, right = n;  // columns before left and from right on are still to do
         if (to > from && sv.at >= 0 && sv.at < m.h && sv.next >= 0 && sv.next < m.h) {
-            uint16_t *const out = g_fb_bpp == 16 && opa == 255u ? (uint16_t *)(g_fb_back + (uint32_t)dy * g_fb_stride) + b.x0 + from : s_rows.color;
-            smooth_row(&m, u + ux * from, v, to - from, out);
+            uint16_t *const out = g_fb_bpp == 16 && opa == 255u ? (uint16_t *)(g_fb_back + (uint32_t)dy * g_fb_stride) + b.x0 + from : rows->color;
+            smooth_row(rows, &m, u + ux * from, v, to - from, out);
             // With soft edges the image counts as one with alpha, like in fetch(): 255 times opa
-            if (out == s_rows.color) put_row(b.x0 + from, dy, to - from, out, 0, NULL, m.soft_edges && opa != 255u ? 255u * opa >> 8 : opa);
+            if (out == rows->color) put_row(b.x0 + from, dy, to - from, out, 0, NULL, m.soft_edges && opa != 255u ? 255u * opa >> 8 : opa);
             left  = from;
             right = to;
         }
@@ -597,8 +631,8 @@ static void draw_columns(const uint8_t *p, const image_t *image, box_t b) {
         for (int i = 0; i < 2; i++) {
             const int at = rest[i][0], count = rest[i][1] - at;
             if (count <= 0) continue;
-            fetch(&m, smooth, advance(u, ux, at), advance(v, vx, at), ux, vx, count, s_rows.color, s_rows.alpha);
-            put_row(b.x0 + at, dy, count, mask ? NULL : s_rows.color, solid, opaque && !m.soft_edges ? NULL : s_rows.alpha, opa);
+            fetch(&m, smooth, advance(u, ux, at), advance(v, vx, at), ux, vx, count, rows->color, rows->alpha);
+            put_row(b.x0 + at, dy, count, mask ? NULL : rows->color, solid, opaque && !m.soft_edges ? NULL : rows->alpha, opa);
         }
     }
 }

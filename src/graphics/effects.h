@@ -59,8 +59,8 @@ void effect_round_up(float up[4][4]);  // up[y & 3][x & 3]
 void effect_pack4(const float ch[3], const float round_up[4], uint16_t color[4]);
 
 // Pixels x0 to x1 of row y, whose channels start with ch[] and change by step[] from
-// one to the next. Uses g_draw_scratch.
-void effect_gradient_row(int x0, int x1, int y, const float ch[3], const float step[3], const float up[4][4]);
+// one to the next. memory: see both_cores.h
+void effect_gradient_row(int x0, int x1, int y, const float ch[3], const float step[3], const float up[4][4], void *memory);
 
 // Framebuffer globals — defined in profiles.c, declared here for graphics code.
 extern uint8_t  *g_fb_back;
@@ -72,5 +72,6 @@ extern uint8_t   g_fb_bpp;
 extern uint32_t  g_fb_size;
 
 // Working memory for the one drawing command that runs at a time: flood fill,
-// shapes, gradients, wrap-around copies. Holds nothing between commands.
+// shapes, gradients, wrap-around copies. Holds nothing between commands. If both cores
+// draw, each has its half of it (state/both_cores.h).
 extern uint32_t g_draw_scratch[2048];

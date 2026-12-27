@@ -9,6 +9,7 @@
 #include "target.h"
 #include "framebuffer.h"
 #include "../assets/vram.h"
+#include "../state/both_cores.h"
 #include "../state/coprocessor_state.h"
 #include "error_codes.h"
 #include "feature_flags.h"
@@ -161,6 +162,34 @@ void handle_blit_sprite(const uint8_t *payload, uint16_t len) {
 // DRAW_VRAM_SPRITE (0x51) — blit from VRAM with transforms
 // Payload: x(2LE), y(2LE), w(2LE), h(2LE), vram_offset(4LE), transform_flags(1), palette_color(2LE)
 // =============================================================================
+typedef struct {
+    box_t          b;
+    const uint8_t *px;       // of the pixel that belongs to the top left corner of b
+    int            across, next;  // from there to the next one to the right and down, in bytes
+    bool           plain, use_color;
+    uint16_t       color;
+} sprite_t;
+
+static void sprite_rows(const void *job, int first, int end, void *memory) {
+    const sprite_t s = *(const sprite_t *)job;
+    const int n = s.b.x1 - s.b.x0;
+    const uint8_t *row = s.px + (first - s.b.y0) * s.next;
+    for (int y = first; y < end; y++, row += s.next) {
+        const uint8_t *from = row;
+        if (s.plain) { effect_blit_row(s.b.x0, y, row, n); continue; }
+        if (g_fb_bpp == 16) {
+            uint16_t *to = memory;
+            for (int i = 0; i < n; i++, from += s.across) to[i] = (uint16_t)(from[0] | from[1] << 8);
+            if (s.use_color) for (int i = 0; i < n; i++) if (!effect_transparent(to[i])) to[i] = s.color;
+        } else {
+            uint8_t *to = memory;
+            for (int i = 0; i < n; i++, from += s.across) to[i] = *from;
+            if (s.use_color) for (int i = 0; i < n; i++) if (!effect_transparent(to[i])) to[i] = (uint8_t)s.color;
+        }
+        effect_blit_row(s.b.x0, y, memory, n);
+    }
+}
+
 void handle_draw_vram_sprite(const uint8_t *payload, uint16_t len) {
     if (!g_fb_back) { coprocessor_set_error(ERR_NOT_ACTIVE); return; }
     if (len < 14) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
@@ -188,40 +217,22 @@ void handle_draw_vram_sprite(const uint8_t *payload, uint16_t len) {
 
     const uint8_t *sprite = g_vram + offset;
 
-    if ((flags & (TRANSFORM_ROT_MASK | TRANSFORM_HFLIP | TRANSFORM_VFLIP | TRANSFORM_PALETTE)) == 0) {
-        for (uint32_t row = 0; row < src_h; row++) effect_blit_row(dst_x, dst_y + (int)row, sprite + row * src_w * bytes_per_px, src_w);
-        coprocessor_set_error(ERR_OK);
-        return;
-    }
-
     // Row by row on the target. From one pixel to the next the sprite is walked through
     // in steps of one pixel or one row, forwards or backwards.
     const bool sideways = rot == ROT_90 || rot == ROT_270;
-    const int  w = sideways ? src_h : src_w, h = sideways ? src_w : src_h;
-    box_t b;
+    const int  w = sideways ? src_h : src_w, h = sideways ? src_w : src_h, size = (int)bytes_per_px;
+    sprite_t s = { .use_color = use_pal, .color = pal_col, .plain = (flags & (TRANSFORM_ROT_MASK | TRANSFORM_HFLIP | TRANSFORM_VFLIP | TRANSFORM_PALETTE)) == 0 };
     coprocessor_set_error(ERR_OK);
-    if (!clip_box(dst_x, dst_y, w, h, &b)) return;
+    if (!clip_box(dst_x, dst_y, w, h, &s.b)) return;
     // Clockwise: at 90 degrees x on the target runs up through the sprite, at 180 to the
     // left and at 270 down. Mirroring turns the direction around once more.
     const bool back_x = (rot == ROT_180 || rot == ROT_270) != hflip, back_y = (rot == ROT_90 || rot == ROT_180) != vflip;
-    const int  right = back_x ? -1 : 1, down = back_y ? -(int)src_w : src_w;  // in the sprite, in pixels
-    const int  first = (back_x ? src_w - 1 : 0) + (back_y ? (src_h - 1) * src_w : 0);
-    const int  across = sideways ? down : right, next = sideways ? right : down;
-    const int  n = b.x1 - b.x0;
-    int at = first + (b.y0 - dst_y) * next + (b.x0 - dst_x) * across;
+    const int  right = back_x ? -size : size, down = (back_y ? -(int)src_w : (int)src_w) * size;  // in the sprite, in bytes
+    const int  first = ((back_x ? src_w - 1 : 0) + (back_y ? (src_h - 1) * src_w : 0)) * size;
+    s.across = sideways ? down : right;
+    s.next   = sideways ? right : down;
+    s.px     = sprite + first + (s.b.y0 - dst_y) * s.next + (s.b.x0 - dst_x) * s.across;
     _Static_assert(TARGET_MAX_WIDTH * 2u <= sizeof(g_draw_scratch), "a row");
-    for (int y = b.y0; y < b.y1; y++, at += next) {
-        if (bytes_per_px == 2) {
-            uint16_t *to = (uint16_t *)g_draw_scratch;
-            const uint8_t *from = sprite + at * 2;
-            for (int i = 0; i < n; i++, from += across * 2) to[i] = (uint16_t)(from[0] | from[1] << 8);
-            if (use_pal) for (int i = 0; i < n; i++) if (!effect_transparent(to[i])) to[i] = pal_col;
-        } else {
-            uint8_t *to = (uint8_t *)g_draw_scratch;
-            const uint8_t *from = sprite + at;
-            for (int i = 0; i < n; i++, from += across) to[i] = *from;
-            if (use_pal) for (int i = 0; i < n; i++) if (!effect_transparent(to[i])) to[i] = (uint8_t)pal_col;
-        }
-        effect_blit_row(b.x0, y, (const uint8_t *)g_draw_scratch, n);
-    }
+    const uint32_t row = (uint32_t)(s.b.x1 - s.b.x0) * bytes_per_px, rows = (uint32_t)(s.b.y1 - s.b.y0);
+    both_cores(sprite_rows, &s, s.b.y0, s.b.y1, row * rows / (s.plain ? 2u : 1u), s.plain ? 0u : row);
 }
