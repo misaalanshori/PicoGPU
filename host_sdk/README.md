@@ -1,6 +1,6 @@
 # PicoGPU Host SDK
 
-Plain C host driver for the **PicoGPU** SPI graphics coprocessor (RP2350 / RP2040).
+Plain C host driver for the **PicoGPU** SPI graphics coprocessor (RP2350).
 
 Drop `gpu_driver.c`, `gpu_driver.h`, `gpu_opcodes.h`, and `gpu_profiles.h` into your project. Implement the six `gpu_hal_*` platform functions. Then call `gpu_system_config()` and start drawing.
 

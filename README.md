@@ -15,7 +15,7 @@ Your MCU  ──── SPI ────►  PicoGPU (RP2350)  ──── DVI/H
               ◄──── MISO ─────                ◄──── BUSY/TE ─────
 ```
 
-**Current implementation status:** Phases 0–5 complete. Every output profile and demo scene passes the [timing simulator](sim/README.md), which runs the real firmware on a PC.
+**Current implementation status:** see [Roadmap](#roadmap). Every output profile and demo scene passes the [timing simulator](sim/README.md), which runs the real firmware on a PC.
 
 With [scripts](#scripts), the host does not even have to send the drawing commands: the GPU runs a small program of yours at every display refresh.
 
@@ -104,10 +104,8 @@ All features are enabled or disabled at compile time via `-D` flags in `platform
 | `FEATURE_BEGIN_END_FRAME` | `1` | BEGIN/END_FRAME frame lifecycle commands |
 | `FEATURE_FRAME_STATS` | `1` | Per-frame render time and ring buffer stats |
 | `FEATURE_EVENT_BUFFER` | `1` | Unsolicited async event ring (16 entries) |
-| `FEATURE_DEFERRED_DRAW` | `1` | Single-deferred draw queue for single-buffer profiles |
+| `FEATURE_DEFERRED_DRAW` | `1` | Profiles that collect commands and draw them in VBLANK |
 | `FEATURE_CAPTURE_REGION` | `1` | Framebuffer→VRAM region capture |
-| `FEATURE_ARBITRARY_ROTATION` | `0` | Non-orthogonal sprite rotation (FPU, planned) |
-| `FEATURE_VECTOR_FONTS` | `0` | stb_truetype scalable fonts (planned) |
 | `FEATURE_PAWN_VM` | `1` | Scripts in Pawn |
 | `FEATURE_PAWN_FLOAT` | `1` | Floating point for scripts |
 | `FEATURE_VM_COOPERATIVE` | `1` | Scripts can take turns with SPI commands |
@@ -152,6 +150,9 @@ A profile defines the logical render resolution, the physical DVI output timing,
 | `0x06` | `GPU_PROFILE_848x480_SINGLE` | 848×480 | 256 | 1 | 848×480@60 | 397.5 KB | 47 KB | 11 + 36 KB | yes |
 | `0x07` | `GPU_PROFILE_400x300_DOUBLE` | 400×300 | 256 | 2 | 800×600@60, 2× | 2× 117.2 KB | 201 KB | 141 + 60 KB | yes |
 | `0x08` | `GPU_PROFILE_512x384_DOUBLE` | 512×384 | 256 | 2 | 1024×768@60, 2× | 2× 192 KB | 51 KB | 11 + 40 KB | yes |
+| `0x09` | `GPU_PROFILE_640x480_DEFERRED` | 640×480 | 256 | 1, collects | 640×480@60 | 300 KB | 131 KB | 79 + 52 KB | yes |
+| `0x0A` | `GPU_PROFILE_640x360_DEFERRED` | 640×360 | 256 | 1, collects | 1280×720@60, 2× | 225 KB | 208 KB | 155 + 60 KB | yes |
+| `0x0B` | `GPU_PROFILE_848x480_DEFERRED` | 848×480 | 256 | 1, collects | 848×480@60 | 397.5 KB | 39 KB | 11 + 28 KB | yes |
 | `0x11` | `GPU_PROFILE_320x240_16BPP` | 320×240 | 65,536 | 2 | 640×480@60, 2× | 2× 150 KB | 139 KB | 91 + 56 KB | yes |
 | `0x12` | `GPU_PROFILE_320x180_16BPP` | 320×180 | 65,536 | 2 | 1280×720@60, 4× | 2× 112.5 KB | 216 KB | 163 + 60 KB | yes |
 | `0x13` | `GPU_PROFILE_640x360_16BPP` | 640×360 | 65,536 | 1 | 1280×720@60, 2× | 450 KB | 15 KB | 0 + 15 KB | – |
@@ -159,6 +160,7 @@ A profile defines the logical render resolution, the physical DVI output timing,
 | `0x15` | `GPU_PROFILE_512x384_16BPP` | 512×384 | 65,536 | 1 | 1024×768@60, 2× | 384 KB | 51 KB | 11 + 40 KB | yes |
 | `0x16` | `GPU_PROFILE_424x240_16BPP` | 424×240 | 65,536 | 2 | 848×480@60, 2× | 2× 198.8 KB | 47 KB | 11 + 36 KB | yes |
 | `0x17` | `GPU_PROFILE_480x270_16BPP` | 480×270 | 65,536 | 1 | 1920×1080@30, 4× | 253.1 KB | 171 KB | 111 + 60 KB | yes |
+| `0x18` | `GPU_PROFILE_512x384_16BPP_DEFERRED` | 512×384 | 65,536 | 1, collects | 1024×768@60, 2× | 384 KB | 43 KB | 11 + 32 KB | yes |
 | `0x21` | `GPU_PROFILE_640x480_4BPP` | 640×480 | 16 | 2 | 640×480@60 | 2× 150 KB | 139 KB | 91 + 48 KB | yes |
 | `0x22` | `GPU_PROFILE_800x600_4BPP` | 800×600 | 16 | 1 | 800×600@60 | 234.4 KB | 191 KB | 131 + 60 KB | yes |
 | `0x23` | `GPU_PROFILE_1024x768_4BPP` | 1024×768 | 16 | 1 | 1024×768@60 | 384 KB | 43 KB | 11 + 32 KB | yes |
@@ -173,12 +175,12 @@ A profile defines the logical render resolution, the physical DVI output timing,
 | `0x63` | `GPU_PROFILE_1280x720_1BPP` | 1280×720 | 2 | 2 | 1280×720@60 | 2× 112.5 KB | 201 KB | 141 + 60 KB | yes |
 | `0x64` | `GPU_PROFILE_2560x1440_1BPP` | 2560×1440 | 2 | 1 | 2560×1440@30 | 450 KB | 13 KB | 0 + 13 KB | – |
 
-Profiles other than `0x01` to `0x04`, `0x11` and `0x12` need firmware 1.4.0 or newer; older ones answer with `ERR_UNSUPPORTED_PROFILE`.
+Profiles other than `0x01` to `0x04`, `0x11` and `0x12` need firmware 1.4.0 or newer, those that collect commands 1.7.0; older ones answer with `ERR_UNSUPPORTED_PROFILE`.
 
 Which one to take:
 
 - **65,536 colors**: `0x11` and `0x12` draw off-screen first, `0x13` (640×360) has the most pixels, `0x14` and `0x17` leave the most memory.
-- **256 colors**: RGB332, or any 256 of the 65,536 with [a palette](host_sdk/DOCS.md#101-pixel-format--gpu_set_pixel_formatformat). `0x05` is the largest without tearing, `0x06` the largest of all.
+- **256 colors**: RGB332, or any 256 of the 65,536 with [a palette](host_sdk/DOCS.md#101-pixel-format--gpu_set_pixel_formatformat). `0x05` is the largest without tearing, `0x06` the largest of all. `0x09` to `0x0B`, and `0x18` with 65,536 colors, have one buffer but [collect what you draw](host_sdk/DOCS.md#63-buffering-modes) until the display is not looking: good for small changes on a large picture.
 - **16 colors**: from a palette they are enough for user interfaces and, with dithering, for pictures. `0x24` fills a 1280×720 screen pixel by pixel.
 - **4 or 2 colors**: text and diagrams. `0x61` is 1920×1080 at 60 Hz, `0x64` 2560×1440 at 30 Hz.
 
@@ -214,6 +216,7 @@ main.c
 ├── Core 0 — Command processing loop
 │   ├── transport/spi_slave.c          — PIO receive / transmit / BUSY, DMA ring
 │   ├── protocol/packets.c             — CRC check, response framing
+│   ├── protocol/deferred.c            — Collects commands until VBLANK, in some profiles
 │   ├── protocol/dispatch.c            — State machine + opcode routing
 │   │   ├── graphics/primitives.c      — 20 drawing primitives
 │   │   ├── graphics/primitives_fpu.c  — FPU: Bézier, gradient, Gouraud
@@ -300,7 +303,7 @@ Arena:              474 KB
   Framebuffer A:    75 KB   (320×240×1)
   Framebuffer B:    75 KB   (back buffer)
   Scan-out lists:   16 KB
-  VRAM:             289 KB  (sprite cache, bump-allocated)
+  VRAM:             289 KB  (sprite cache)
   Sound:            the rest, if it is switched on
 ```
 
@@ -388,7 +391,7 @@ picoGPU/
 │   │   ├── assets/                 ← VRAM, named VRAM, display lists
 │   │   ├── fonts/                  ← Built-in 8×8 bitmap font
 │   │   ├── memory/                 ← Arena allocator, profile table
-│   │   ├── protocol/               ← Packet parser, opcode dispatcher
+│   │   ├── protocol/               ← Packet parser, opcode dispatcher, command queue
 │   │   ├── state/                  ← GPU state struct
 │   │   ├── transport/              ← SPI PIO slave, DMA ring, flow control
 │   │   ├── vm/                     ← Scripts: loading, scheduling, protection, functions
@@ -439,4 +442,8 @@ The SDK is MCU-agnostic. Implement six HAL functions (`gpu_hal_spi_write`, `gpu_
 | 2 | ✅ Complete | Scissor stack, pixel formats, dither, blend, BEGIN/END_FRAME, frame stats, event buffer |
 | 3 | ✅ Complete | FPU primitives, named VRAM, display lists, region ops (copy/scroll/tilemap/9-patch/capture) |
 | 4 | ✅ Complete | Pawn scripts: load, exec, schedule on VBLANK / BEGIN_FRAME / END_FRAME; blocking, cooperative and parallel modes |
-| 5 | ✅ Complete | Off-screen drawing, images with alpha, scaling and rotation, smooth letters, sound over HDMI |
+| – | ✅ Complete | Not in the original plan: off-screen drawing, images with alpha, scaling and any rotation, smooth letters, sound over HDMI, 32 profiles |
+| 5 | Not started | Scalable fonts (stb_truetype) |
+| 6 | Not started | RP2040 |
+
+Ideas without a plan: smooth lines, 24 bits per pixel, an interrupt pin for events, ST7796 emulation, 3D, PSRAM.

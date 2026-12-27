@@ -153,7 +153,7 @@ gives the same result. Only needed after changes to the simulator.
 ## 3. Run it on the boards
 
 > Tested on a Pico 2 and an ESP32-S3 on 26 December 2026, with the picture recorded
-> by a USB capture card: all 28 profiles up to 1920×1080@60 and 2560×1440@30, pixel for
+> by a USB capture card: 28 profiles up to 1920×1080@60 and 2560×1440@30, pixel for
 > pixel, and the demos for a quarter of an hour without an error or a lost picture. Mode switches take the card about 0.6 s.
 
 ### Wire them
@@ -240,7 +240,7 @@ The logs are optional and can be opened at any time.
 GPU log: a summary when you open the port, then what happens from there on:
 
 ```
-[GPU] PicoGPU 1.6.0, running for 12 s
+[GPU] PicoGPU 1.7.0, running for 12 s
 [GPU] profile 0x02: 640x480, 8 bits per pixel; 131072 bytes of VRAM
 [GPU] 0 damaged packets so far
 ```
@@ -251,8 +251,8 @@ ESP32 log:
 [DEMO] RESET complete, GPU ready: YES
 [DEMO] [LINK] Fastest error-free: write 80.0 MHz, read 26.7 MHz
 [DEMO] [LINK] Using: write 20.0 MHz, read 8.0 MHz
-[DEMO] Firmware version: 1.6.0
-[DEMO] Capabilities: 0x007DF867
+[DEMO] Firmware version: 1.7.0
+[DEMO] Capabilities: 0x00FDF867
 ```
 
 The fastest clocks depend on your wires. 20 MHz or more for writing is good.

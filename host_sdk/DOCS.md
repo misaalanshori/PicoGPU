@@ -1,6 +1,6 @@
 # PicoGPU Host SDK — Complete Integration Reference
 
-**Firmware version:** 1.x (RP2350 primary, RP2040 planned)
+**Firmware version:** 1.7 (RP2350)
 **Document version:** 1.0
 
 ---
@@ -44,7 +44,7 @@
 
 ## 1. Overview
 
-PicoGPU is a dedicated graphics coprocessor built on Raspberry Pi RP2350 (or RP2040), connected to your host MCU via a custom SPI protocol. The coprocessor owns the framebuffer, executes drawing commands, manages its own memory, and outputs DVI/HDMI video independently of the host.
+PicoGPU is a dedicated graphics coprocessor built on the Raspberry Pi RP2350, connected to your host MCU via a custom SPI protocol. The coprocessor owns the framebuffer, executes drawing commands, manages its own memory, and outputs DVI/HDMI video independently of the host.
 
 **Key facts:**
 - The host sends commands; the coprocessor draws. The host never touches pixels directly.
@@ -77,12 +77,6 @@ PicoGPU is a dedicated graphics coprocessor built on Raspberry Pi RP2350 (or RP2
 | DVI D1+ | GPU → Monitor | GP17 | |
 | DVI D2− | GPU → Monitor | GP18 | Red lane |
 | DVI D2+ | GPU → Monitor | GP19 | |
-
-**Optional 17th pin:**
-
-| Signal | Direction | Purpose |
-|---|---|---|
-| INT | GPU → Host | Active LOW when event buffer is non-empty. Only present when `FEATURE_INT_PIN` is compiled. |
 
 ### 2.2 D/C Pin Protocol
 
@@ -302,7 +296,7 @@ A profile defines:
 - **Logical resolution** — the pixel grid the host draws into (framebuffer dimensions).
 - **Physical output timing** — the DVI signal, from 640×480@60 to 1920×1080@60 and 2560×1440@30.
 - **Pixel scale** — integer duplication factor (e.g. 2×2 means each logical pixel becomes a 2×2 block on screen).
-- **Buffering mode** — single or double.
+- **Buffering mode** — two buffers, one, or one that collects commands (section 6.3).
 - **bpp class** — bits per pixel: 1, 2, 4, 8 or 16, and with that the number of colors.
 
 The bpp class determines framebuffer byte size. The actual pixel *encoding* (RGB332, MONO8, RGB565, etc.) is selected separately with `SET_PIXEL_FORMAT`.
@@ -319,6 +313,9 @@ The bpp class determines framebuffer byte size. The actual pixel *encoding* (RGB
 | `0x06` | `GPU_PROFILE_848x480_SINGLE` | 848×480 | 256 | 1 | 848×480@60 | 397.5 KB | 47 KB | 11 + 36 KB | yes |
 | `0x07` | `GPU_PROFILE_400x300_DOUBLE` | 400×300 | 256 | 2 | 800×600@60, 2× | 2× 117.2 KB | 201 KB | 141 + 60 KB | yes |
 | `0x08` | `GPU_PROFILE_512x384_DOUBLE` | 512×384 | 256 | 2 | 1024×768@60, 2× | 2× 192 KB | 51 KB | 11 + 40 KB | yes |
+| `0x09` | `GPU_PROFILE_640x480_DEFERRED` | 640×480 | 256 | 1, collects | 640×480@60 | 300 KB | 131 KB | 79 + 52 KB | yes |
+| `0x0A` | `GPU_PROFILE_640x360_DEFERRED` | 640×360 | 256 | 1, collects | 1280×720@60, 2× | 225 KB | 208 KB | 155 + 60 KB | yes |
+| `0x0B` | `GPU_PROFILE_848x480_DEFERRED` | 848×480 | 256 | 1, collects | 848×480@60 | 397.5 KB | 39 KB | 11 + 28 KB | yes |
 | `0x11` | `GPU_PROFILE_320x240_16BPP` | 320×240 | 65,536 | 2 | 640×480@60, 2× | 2× 150 KB | 139 KB | 91 + 56 KB | yes |
 | `0x12` | `GPU_PROFILE_320x180_16BPP` | 320×180 | 65,536 | 2 | 1280×720@60, 4× | 2× 112.5 KB | 216 KB | 163 + 60 KB | yes |
 | `0x13` | `GPU_PROFILE_640x360_16BPP` | 640×360 | 65,536 | 1 | 1280×720@60, 2× | 450 KB | 15 KB | 0 + 15 KB | – |
@@ -326,6 +323,7 @@ The bpp class determines framebuffer byte size. The actual pixel *encoding* (RGB
 | `0x15` | `GPU_PROFILE_512x384_16BPP` | 512×384 | 65,536 | 1 | 1024×768@60, 2× | 384 KB | 51 KB | 11 + 40 KB | yes |
 | `0x16` | `GPU_PROFILE_424x240_16BPP` | 424×240 | 65,536 | 2 | 848×480@60, 2× | 2× 198.8 KB | 47 KB | 11 + 36 KB | yes |
 | `0x17` | `GPU_PROFILE_480x270_16BPP` | 480×270 | 65,536 | 1 | 1920×1080@30, 4× | 253.1 KB | 171 KB | 111 + 60 KB | yes |
+| `0x18` | `GPU_PROFILE_512x384_16BPP_DEFERRED` | 512×384 | 65,536 | 1, collects | 1024×768@60, 2× | 384 KB | 43 KB | 11 + 32 KB | yes |
 | `0x21` | `GPU_PROFILE_640x480_4BPP` | 640×480 | 16 | 2 | 640×480@60 | 2× 150 KB | 139 KB | 91 + 48 KB | yes |
 | `0x22` | `GPU_PROFILE_800x600_4BPP` | 800×600 | 16 | 1 | 800×600@60 | 234.4 KB | 191 KB | 131 + 60 KB | yes |
 | `0x23` | `GPU_PROFILE_1024x768_4BPP` | 1024×768 | 16 | 1 | 1024×768@60 | 384 KB | 43 KB | 11 + 32 KB | yes |
@@ -340,12 +338,12 @@ The bpp class determines framebuffer byte size. The actual pixel *encoding* (RGB
 | `0x63` | `GPU_PROFILE_1280x720_1BPP` | 1280×720 | 2 | 2 | 1280×720@60 | 2× 112.5 KB | 201 KB | 141 + 60 KB | yes |
 | `0x64` | `GPU_PROFILE_2560x1440_1BPP` | 2560×1440 | 2 | 1 | 2560×1440@30 | 450 KB | 13 KB | 0 + 13 KB | – |
 
-Profiles other than `0x01` to `0x04`, `0x11` and `0x12` need firmware 1.4.0 or newer; older ones answer with `ERR_UNSUPPORTED_PROFILE`.
+Profiles other than `0x01` to `0x04`, `0x11` and `0x12` need firmware 1.4.0 or newer, those that collect commands 1.7.0; older ones answer with `ERR_UNSUPPORTED_PROFILE`.
 
 Which one to take:
 
 - **65,536 colors**: `0x11` and `0x12` draw off-screen first, `0x13` (640×360) has the most pixels, `0x14` and `0x17` leave the most memory.
-- **256 colors**: RGB332, or any 256 of the 65,536 with [a palette](#101-pixel-format--gpu_set_pixel_formatformat). `0x05` is the largest without tearing, `0x06` the largest of all.
+- **256 colors**: RGB332, or any 256 of the 65,536 with [a palette](#101-pixel-format--gpu_set_pixel_formatformat). `0x05` is the largest without tearing, `0x06` the largest of all. `0x09` to `0x0B`, and `0x18` with 65,536 colors, have one buffer but [collect what you draw](#63-buffering-modes) until the display is not looking: good for small changes on a large picture.
 - **16 colors**: from a palette they are enough for user interfaces and, with dithering, for pictures. `0x24` fills a 1280×720 screen pixel by pixel.
 - **4 or 2 colors**: text and diagrams. `0x61` is 1920×1080 at 60 Hz, `0x64` 2560×1440 at 30 Hz.
 
@@ -353,7 +351,7 @@ Every pixel of a profile without a scale is one on the screen. The profiles with
 
 > The faster the signal, the further HSTX runs beyond its specification. On the board that all of them were tried on, the clock works up to 744 MHz and fails from 750 MHz on, and `0x61` needs 690 MHz. A chip or a cable that cannot do it shows no picture, or a flickering one; nothing else happens. `0x62` is the same picture with 372 MHz, as for 1280×720.
 
-`gpu_profile_info(id, &info)` gives size, bits per pixel and buffers without asking the GPU.
+`gpu_profile_info(id, &info)` gives size, bits per pixel, buffers and whether it collects commands without asking the GPU.
 
 > `0xFF` — returned by `GET_PROFILE` when UNINITIALIZED. Not a valid `SYSTEM_CONFIG` argument.
 
@@ -374,11 +372,15 @@ Sending an unknown profile ID returns `ERR_UNSUPPORTED_PROFILE` and the GPU stay
 - Use the TE pin hardware interrupt to restrict drawing to the VBLANK window (~0.7–1.4 ms) for tear-free output.
 - Half the SRAM cost of double-buffer — significantly more VRAM available.
 
-**Single-deferred buffer:**
-- One framebuffer plus an 8 KB deferred command queue.
-- Small fixed-size draw commands are enqueued during active scanout and flushed at VBLANK.
-- **Streaming commands** (`BLIT_SPRITE`, `UPLOAD_VRAM`, `LOAD_PROCEDURE`) **always bypass the deferred queue** and execute immediately. These can still cause tearing for large pixel blits.
-- Management commands (queries, VRAM ops) also bypass and execute immediately.
+**One buffer that collects commands (`_DEFERRED` profiles, firmware 1.7.0 or newer):**
+- One framebuffer, and 8 KB for commands. What you draw waits there and is drawn in one go at the start of the next VBLANK, as fast as the GPU can. The host needs neither the TE pin nor good timing.
+- Between `gpu_begin_frame()` and `gpu_end_frame()` commands stay together: nothing is drawn before `gpu_end_frame()`. Without them, every VBLANK draws what has arrived by then.
+- **No tearing as long as the drawing takes less than VBLANK**: 1.4 ms at 640×480, 0.7 ms at 1280×720. That is plenty for changing parts of a picture. If you draw everything anew in every frame, the top of the screen may flicker; take a profile with two buffers for that.
+- The picture stays from frame to frame, so draw only what changes.
+- The order is always kept. Clip rectangles, blend mode, palette and so on wait together with the shapes. Uploads are done at once, unless a waiting command uses VRAM: then they wait, too.
+- When the 8 KB are full, the next VBLANK draws what is there, even in the middle of a frame. A shape takes about 15 bytes, so that is some 500 of them. Nothing gets lost.
+- Scripts draw at once, and their `SwapBuffers()` does nothing. Procedures on `END_FRAME` run after the host's drawing.
+- An answer from the GPU, such as `gpu_get_status()`, does not mean that everything has been drawn. `GPU_EVT_FRAME_COMPLETE` does, and the frame counter of `gpu_get_frame_stats()`.
 
 ### 6.4 VRAM — Sprite Cache
 
@@ -427,7 +429,7 @@ gpu_set_pixel_format(GPU_PIXEL_FORMAT_RGB332);  // default for 8bpp; may omit
 gpu_enable_frame_stats(true);
 
 // Step 6 — Upload persistent assets to VRAM
-uint32_t sprite_offset = gpu_get_vram_used();   // current bump pointer
+uint32_t sprite_offset = gpu_get_vram_used();   // where free VRAM begins
 gpu_upload_vram(sprite_offset, GPU_BLIT_RAW, my_sprite_data, my_sprite_size);
 
 // Step 7 — Begin rendering
@@ -559,8 +561,8 @@ Marks the logical boundaries of one rendered frame.
 
 - `BEGIN_FRAME`: resets the per-frame ring-buffer peak counter and frame timing timer. In double-buffer mode, this is the best time to drain events (`gpu_get_events()`).
 - `END_FRAME` in double-buffer: equivalent to `SWAP_BUFFERS` — requests a VBLANK buffer flip.
-- `END_FRAME` in single-deferred: triggers the deferred draw queue flush.
-- `END_FRAME` in single-buffer: updates frame stats; no rendering action.
+- `END_FRAME` in a profile that collects commands: they are drawn in the next VBLANK (section 6.3).
+- `END_FRAME` with a single buffer: updates frame stats; no rendering action.
 
 Using `BEGIN_FRAME`/`END_FRAME` is required to get meaningful `GET_FRAME_STATS` data.
 
@@ -846,7 +848,7 @@ Scanline flood fill from seed point `(x,y)`. Fills all pixels that match the see
 
 ### 11.17 FPU Primitives — RP2350 Only
 
-The following require `FEATURE_FPU_PRIMITIVES` in the firmware and the RP2350 hardware FPU. On unsupported builds (RP2040 or `FEATURE_FPU_PRIMITIVES=0`) they return `ERR_FEATURE_UNAVAILABLE`. Always check `GET_CAPABILITIES` bit 2 (`GPU_CAP_FPU_PRIMITIVES`) before use. See §27 for the capability-safe usage pattern.
+The following require `FEATURE_FPU_PRIMITIVES` in the firmware, which is on by default. Without it they return `ERR_FEATURE_UNAVAILABLE`. Always check `GET_CAPABILITIES` bit 2 (`GPU_CAP_FPU_PRIMITIVES`) before use. See §27 for the capability-safe usage pattern.
 
 #### Quadratic Bézier Curve
 
@@ -974,7 +976,7 @@ gpu_upload_vram(offset, GPU_BLIT_RAW, my_32x32_data, 1024);
 // Now 'offset' is valid as the sprite's VRAM base address
 ```
 
-> **VRAM is not a heap.** The GPU's VRAM is a flat bump-pointer allocator. There is no `free()` for raw offsets. Once data is uploaded, its bytes are "allocated" until the next profile switch. Use named VRAM (§15.2) if you need to track allocations by name.
+> There is no `free()` for offsets that you choose yourself: such data counts as used until the next profile switch, though you can overwrite it at any time. Memory with a name (§15.2) can be freed.
 
 ### 12.4 `DRAW_VRAM_SPRITE` — Blit Cached Sprite
 
@@ -1003,10 +1005,9 @@ Blits a sprite from VRAM to the framebuffer at `(x, y)`. The sprite data at `vra
 - `palette_color` — solid color used when `GPU_TRANSFORM_PALETTE` is set. All non-chroma-key pixels are replaced with this color — useful for hit-flash effects, silhouettes, or shadows.
 
 **Rotation notes:**
-- Orthogonal rotations (0°/90°/180°/270°) work on both RP2040 and RP2350. They use pure index arithmetic — no trigonometry.
 - Sprites that are not square swap width and height at 90° and 270°; `x`, `y` stays the top left corner. Flips are applied before the rotation.
 - Up to firmware 1.1.0, 90° and 270° mirrored the sprite instead of rotating it.
-- Arbitrary-angle rotation (e.g. 45°) is **RP2350 only**, compiled with `FEATURE_ARBITRARY_ROTATION`. Not supported via this API currently (future extension).
+- For any other angle use `gpu_draw_image()` with a transform (section 12.7).
 
 **Clip rect and chroma key apply.**
 
@@ -1185,7 +1186,7 @@ void gpu_swap_buffers(void);
 
 In double-buffer profiles: requests a front/back buffer swap at the next VBLANK. The swap happens at the start of vertical blanking — zero tearing. After swapping, the new back buffer retains its previous content (the old front buffer).
 
-No-op in single-buffer profiles.
+No-op in single-buffer profiles. In profiles that collect commands: they are drawn in the next VBLANK.
 
 ### 14.2 `gpu_swap_buffers_immediate()`
 
@@ -1193,7 +1194,7 @@ No-op in single-buffer profiles.
 void gpu_swap_buffers_immediate(void);
 ```
 
-Swaps without waiting for VBLANK. Can tear. Useful when:
+Swaps without waiting for VBLANK, or draws what has been collected. Can tear. Useful when:
 - You are already within the VBLANK window (detected via TE pin interrupt).
 - You want to confirm a draw immediately during debugging.
 
@@ -1272,7 +1273,7 @@ gpu_upload_vram(sprites.background, GPU_BLIT_RAW, bg_data, BG_BYTES);
 gpu_draw_vram_sprite(px, py, 16, 16, sprites.player, GPU_TRANSFORM_ROT_0, 0);
 ```
 
-There is no per-sprite free — VRAM offsets are valid until the next profile switch or RESET.
+Offsets are valid until the next profile switch or RESET.
 
 ### 15.2 Named VRAM Strategy
 
@@ -1292,7 +1293,7 @@ if (off != GPU_VRAM_OFFSET_INVALID) {
     gpu_draw_vram_sprite(x, y, 16, 16, off, 0, 0);
 }
 
-// Free the slot (does NOT reclaim VRAM bytes — see §28.4):
+// Free the name and its memory:
 gpu_vram_free_named("player_idle");
 ```
 
@@ -1319,8 +1320,14 @@ uint32_t gpu_vram_lookup(const char *name);
 // Returns offset for 'name', or GPU_VRAM_OFFSET_INVALID if not found.
 
 void gpu_vram_free_named(const char *name);
-// Marks the slot free. Does NOT reclaim VRAM bytes.
+// Frees the name. New names can use the memory again.
 ```
+
+**Where names are placed:** in the first gap between other names that is large enough. The memory holds whatever was there before. The GPU does not move names to join gaps, so free and allocate what has about the same size.
+
+**Together with your own offsets:** begin at `gpu_get_vram_used()`, which is behind all names. The GPU remembers how far your data reaches (uploads, captures, render targets, display lists) and places names only behind it. That memory is not used for names again before the next profile switch, so upload your own data first and allocate names afterwards. A sound buffer in VRAM is not counted.
+
+> Before firmware 1.7.0, freeing a name did not free its memory.
 
 **Hash collision warning:** The table uses FNV-1a 32-bit hashes. Hash collisions are possible but extremely unlikely for typical asset name sets. The SDK provides `gpu_fnv1a32(name)` if you need the raw hash for any reason.
 
@@ -1358,12 +1365,14 @@ gpu_exec_display_list(0);  // slot 0
 
 ### 16.3 Rules and Constraints
 
-- Only one recording session at a time. `BEGIN_DISPLAY_LIST` during an active recording returns `ERR_INVALID_PARAM`.
+- Only one recording session at a time. `BEGIN_DISPLAY_LIST` during an active recording returns `ERR_DISPLAY_LIST_ACTIVE`.
 - `EXEC_DISPLAY_LIST` can be called inside a display list (composable), up to a nesting depth of **4**.
 - Streaming commands (`BLIT_SPRITE`, `UPLOAD_VRAM`) **cannot be recorded**. They return `ERR_FEATURE_UNAVAILABLE` during a recording session.
 - Display lists do not support branching, loops, or parameterisation. Use the Pawn VM for dynamic content.
 - If a recorded command would push the cursor past `max_bytes`, it is dropped and `ERR_DISPLAY_LIST_FULL` is set. Recording continues for subsequent commands.
-- The display list is verified on playback via a CRC-16 header checksum. A corrupted list returns `ERR_CRC_MISMATCH`.
+- Only what draws is recorded. Settings (clip rectangles, blend and dither mode, chroma key) take effect at once instead; those that apply when the list is played are used.
+- A list holds at most 65,535 bytes of commands. `END_DISPLAY_LIST` refuses a longer one with `ERR_OUT_OF_MEMORY`.
+- The display list is verified on playback with a CRC-16. A corrupted list returns `ERR_INVALID_PARAM`.
 
 ### 16.4 VRAM Sizing Guidance
 
@@ -1433,7 +1442,7 @@ Renders a tile-based scrollable background from VRAM-resident data.
 
 **Prerequisites (must be done before `DRAW_TILEMAP`):**
 1. Upload the tile sheet to VRAM at `tile_vram_offset`. The tile sheet is a flat array of `N` tiles, each `tile_w × tile_h` pixels, packed consecutively.
-2. Upload the map grid to VRAM at `map_vram_offset`. The grid is `map_cols × map_rows` bytes, one tile index per byte (big maps may require `uint16_t` indices — current implementation uses 1 byte per tile, supporting up to 255 distinct tile types).
+2. Upload the map grid to VRAM at `map_vram_offset`. The grid is `map_cols × map_rows` bytes, one tile index per byte, for up to 256 different tiles.
 
 **Parameters:**
 - `tile_vram_offset` — base of the tile sheet in VRAM.
@@ -1456,7 +1465,7 @@ All query commands follow the MISO response protocol (§3.4). Call them during a
 uint8_t gpu_get_status(void);
 ```
 
-Returns the error code from the most recently completed command. See §26 for error code definitions.
+Returns the error code from the most recently completed command. See §28 for error code definitions. In a profile that collects commands it tells whether the command was accepted; what goes wrong when it is drawn is an event (section 19).
 
 **Response:** 1 byte.
 
@@ -1473,11 +1482,11 @@ Returns the active profile ID, or `0xFF` if UNINITIALIZED.
 ### 18.3 VRAM Free / Used
 
 ```c
-uint32_t gpu_get_vram_free(void);  // bytes not yet allocated
-uint32_t gpu_get_vram_used(void);  // bytes allocated (bump pointer position)
+uint32_t gpu_get_vram_free(void);  // bytes behind everything that is in use
+uint32_t gpu_get_vram_used(void);  // where they begin
 ```
 
-Returns VRAM allocation state. `free + used = total VRAM for this profile/VM configuration`. Use `gpu_get_vram_used()` to find the next free offset for a raw `UPLOAD_VRAM`.
+Returns VRAM allocation state. `free + used = total VRAM for this profile/VM configuration`. Use `gpu_get_vram_used()` to find the next free offset for a raw `UPLOAD_VRAM`. Gaps left by freed names count as used until the last name behind them is gone, although new names find them.
 
 **Response:** 4 bytes, uint32 LE each.
 
@@ -1549,17 +1558,28 @@ The number of transfers that arrived damaged since the GPU was switched on. The 
 
 ## 19. Event System
 
-The GPU maintains an unsolicited event ring buffer (capacity: 16 events). Events are generated by the GPU independently of host commands.
+The GPU notes what happens in a buffer for 16 events, for the host to read when it likes.
 
 ### 19.1 Event Types
 
 | Constant | Value | Payload | Meaning |
 |---|---|---|---|
-| `GPU_EVT_FRAME_COMPLETE` | `0x01` | frame_count (uint32) | Emitted at every VBLANK when frame stats are enabled |
+| `GPU_EVT_FRAME_COMPLETE` | `0x01` | frame_count (uint32) | After every `END_FRAME`, when the frame has been drawn |
 | `GPU_EVT_VM_PROC_DONE` | `0x02` | return value (int32) | A script procedure completed, or missed its trigger if `flags` contains `GPU_EVT_FLAG_SKIPPED` (section 26.4) |
-| `GPU_EVT_VRAM_NEARLY_FULL` | `0x03` | bytes_free (uint32) | VRAM < 20% free |
-| `GPU_EVT_ERROR` | `0x04` | error code in bits 0–7, details above | A script was stopped (section 26.4) |
-| `GPU_EVT_BUFFER_OVERFLOW` | `0xFF` | dropped_count (uint32) | Events were dropped due to ring overflow |
+| `GPU_EVT_VRAM_NEARLY_FULL` | `0x03` | bytes_free (uint32) | Less than 20% of the VRAM is free now. Comes again only after there was more |
+| `GPU_EVT_ERROR` | `0x04` | error code in bits 0–7, details above | A command failed, a packet arrived damaged, or a script was stopped |
+| `GPU_EVT_BUFFER_OVERFLOW` | `0xFF` | dropped_count (uint32) | The buffer was full and this many events were lost |
+
+**Errors** (firmware 1.7.0 or newer; older ones only report scripts):
+
+| | `GPU_EVT_ERROR_CODE(p)` | `GPU_EVT_ERROR_OPCODE(p)` | `GPU_EVT_ERROR_SHAPE(p)` |
+|---|---|---|---|
+| A command failed | `GPU_ERR_*` | `GPU_OP_*` | `GPU_PRIM_*` for `GPU_OP_DRAW_PRIMITIVE` |
+| A damaged packet | `GPU_ERR_CRC_MISMATCH` | 0 | 0 |
+
+Commands inside a display list are reported one by one. An error that is still waiting to be read is not added again, so one mistake in every frame does not fill the buffer. `GPU_ERR_VM_FAULT` has other details, see section 26.4. `gpu_vram_lookup()` of an unknown name is not an error here. Functions called by scripts return their error to the script.
+
+**When the buffer is full**, frames make room for everything else, and `GPU_EVT_BUFFER_OVERFLOW` counts what got lost. Read it once per frame to see everything.
 
 ### 19.2 Draining Events
 
@@ -1573,7 +1593,7 @@ for (uint8_t i = 0; i < count; i++) {
             frames_rendered++;
             break;
         case GPU_EVT_ERROR:
-            handle_gpu_error((uint8_t)events[i].payload);
+            handle_gpu_error(GPU_EVT_ERROR_CODE(events[i].payload), GPU_EVT_ERROR_OPCODE(events[i].payload));
             break;
         case GPU_EVT_VM_PROC_DONE:
             on_vm_done();
@@ -1586,11 +1606,7 @@ for (uint8_t i = 0; i < count; i++) {
 }
 ```
 
-### 19.3 INT Pin (Optional)
-
-When `FEATURE_INT_PIN` is compiled in, the GPU drives the INT pin LOW whenever the event buffer is non-empty. Connect an interrupt-capable GPIO on the host to INT and call `gpu_get_events()` in the interrupt handler instead of polling.
-
-Without INT, call `gpu_get_events()` once per frame (e.g. at `gpu_begin_frame()`).
+Call it once per frame, for example at `gpu_begin_frame()`. There is no interrupt pin.
 
 ---
 
@@ -1998,7 +2014,6 @@ uint32_t caps = gpu_get_capabilities();
 
 if (caps & GPU_CAP_RP2350)          { /* RP2350 — 16bpp and FPU available */ }
 if (caps & GPU_CAP_FPU_PRIMITIVES)  { /* Bézier, gradient, Gouraud triangle safe to use */ }
-if (caps & GPU_CAP_ARBITRARY_ROTATION) { /* Non-orthogonal sprite rotation available */ }
 if (caps & GPU_CAP_RGB565)          { /* 16bpp profiles available */ }
 if (caps & GPU_CAP_PAWN_VM)         { /* VM commands available */ }
 if (caps & GPU_CAP_DISPLAY_LIST)    { /* BEGIN/END/EXEC_DISPLAY_LIST available */ }
@@ -2008,6 +2023,7 @@ if (caps & GPU_CAP_EVENT_BUFFER)    { /* GET_EVENTS available */ }
 if (caps & GPU_CAP_FRAME_STATS)     { /* GET_FRAME_STATS available after ENABLE_FRAME_STATS */ }
 if (caps & GPU_CAP_SURFACES)        { /* Render targets, DRAW_IMAGE, DRAW_GLYPHS, BLEND_RECT */ }
 if (caps & GPU_CAP_AUDIO)           { /* Sound over HDMI */ }
+if (caps & GPU_CAP_DEFERRED_DRAW)   { /* GPU_PROFILE_..._DEFERRED available */ }
 ```
 
 ### 27.1 Full Capabilities Bitmask
@@ -2017,11 +2033,11 @@ if (caps & GPU_CAP_AUDIO)           { /* Sound over HDMI */ }
 | 0 | `GPU_CAP_RP2350` | RP2350 build |
 | 1 | `GPU_CAP_RGB565` | 16bpp profiles available |
 | 2 | `GPU_CAP_FPU_PRIMITIVES` | Bézier, gradient rect, Gouraud triangle |
-| 3 | `GPU_CAP_ARBITRARY_ROTATION` | Non-orthogonal sprite rotation |
-| 4 | `GPU_CAP_VECTOR_FONTS` | stb_truetype scalable font support |
+| 3 | `GPU_CAP_ARBITRARY_ROTATION` | Never set. `gpu_draw_image()` turns images by any angle (bit 20) |
+| 4 | `GPU_CAP_VECTOR_FONTS` | Never set: there are no scalable fonts. Send letters of your own (section 13.3) |
 | 5 | `GPU_CAP_PAWN_VM` | Scripts available (section 26) |
 | 6 | `GPU_CAP_PAWN_FLOAT` | Float native functions in VM |
-| 7 | `GPU_CAP_ST7796_COMPAT` | ST7796 emulation compiled in |
+| 7 | `GPU_CAP_ST7796_COMPAT` | Never set: not implemented |
 | 11 | `GPU_CAP_DITHERING` | Bayer dither modes |
 | 12 | `GPU_CAP_DISPLAY_LIST` | Display list recording/playback |
 | 13 | `GPU_CAP_NAMED_VRAM` | Named VRAM slot management |
@@ -2033,12 +2049,13 @@ if (caps & GPU_CAP_AUDIO)           { /* Sound over HDMI */ }
 | 20 | `GPU_CAP_SURFACES` | Off-screen drawing, images with transparency (sections 11.18, 12.7, 13.3, 14.4) |
 | 21 | `GPU_CAP_AUDIO` | Sound over HDMI (section 32) |
 | 22 | `GPU_CAP_LINK_CLOCK` | `gpu_set_link_clock()` (section 8.2) |
+| 23 | `GPU_CAP_DEFERRED_DRAW` | Profiles that collect commands (section 6.3) |
 
 ---
 
 ## 28. Error Codes — Complete Reference
 
-The error code from the most recently completed command is readable via `gpu_get_status()`. The firmware stores the error code after *every* command execution, including successful ones (`ERR_OK`). Errors are also posted to the event buffer.
+The error code from the most recently completed command is readable via `gpu_get_status()`. The firmware stores the error code after *every* command execution, including successful ones (`ERR_OK`). Errors are also events (section 19).
 
 > **Note on spec divergence:** The error code values in this table reflect the **actual firmware and SDK implementation**. The original architectural specification (spec §5.4) had different numeric assignments. The firmware and host SDK are the canonical authority — do not use the raw spec §5.4 table if it differs.
 
@@ -2051,17 +2068,17 @@ The error code from the most recently completed command is readable via `gpu_get
 | `0x04` | `GPU_ERR_VRAM_FULL` | UPLOAD_VRAM or VRAM_ALLOC_NAMED: VRAM exhausted |
 | `0x05` | `GPU_ERR_NOT_INITIALIZED` | Draw command received while UNINITIALIZED |
 | `0x06` | `GPU_ERR_VM_UNAVAILABLE` | No VM heap reserved, or no script loaded |
-| `0x07` | `GPU_ERR_OUT_OF_MEMORY` | Arena out of memory; or display list byte_count overflow |
-| `0x08` | `GPU_ERR_FEATURE_UNAVAILABLE` | Command valid, but feature not compiled in (e.g. FPU primitive on RP2040) |
+| `0x07` | `GPU_ERR_OUT_OF_MEMORY` | Not enough memory for the profile; a display list is full; all 64 names are taken |
+| `0x08` | `GPU_ERR_FEATURE_UNAVAILABLE` | Command valid, but feature not compiled in (for example `BLIT_SPRITE` while recording a display list) |
 | `0x09` | `GPU_ERR_CLIP_STACK_OVERFLOW` | PUSH_CLIP_RECT with stack already at depth 8 |
 | `0x0A` | `GPU_ERR_CLIP_STACK_UNDERFLOW` | POP_CLIP_RECT with empty stack |
 | `0x0B` | `GPU_ERR_VRAM_NOT_FOUND` | VRAM_LOOKUP or VRAM_FREE_NAMED: name hash not in table |
 | `0x0C` | `GPU_ERR_DISPLAY_LIST_ACTIVE` | BEGIN_DISPLAY_LIST while already recording |
 | `0x0D` | `GPU_ERR_NO_DISPLAY_LIST` | END_DISPLAY_LIST with no active recording |
 | `0x0E` | `GPU_ERR_VM_FAULT` | A script procedure failed (section 26.4) |
-| `0x0F` | `GPU_ERR_BUSY` | Command received while GPU was in a state that cannot accept it |
-| `0x10` | `GPU_ERR_FRAME_NOT_OPEN` | Command requires an open frame (BEGIN_FRAME not called) |
-| `0xFF` | `GPU_ERR_INTERNAL` | Unclassified internal firmware error |
+| `0x0F` | `GPU_ERR_BUSY` | More script calls are waiting than the queue holds |
+| `0x10` | `GPU_ERR_FRAME_NOT_OPEN` | Not used |
+| `0xFF` | `GPU_ERR_INTERNAL` | Not used |
 
 ### 28.1 Error-Checking Pattern
 
@@ -2081,9 +2098,7 @@ if (offset == GPU_VRAM_OFFSET_INVALID) {
 
 ### 28.2 CRC Mismatch Behavior
 
-On CRC failure:
-- **Buffered commands** (draw primitives, VRAM management, etc.): Command is rejected entirely. No side effects. `ERR_CRC_MISMATCH` is set.
-- **Streamed commands** (`BLIT_SPRITE`, `UPLOAD_VRAM`): The GPU has already written partial data to the destination. This is treated as a visual artifact. Re-issue the command to overwrite with correct data.
+A damaged packet is not executed, not even in part. `ERR_CRC_MISMATCH` is set, there is an event, and `gpu_get_link_errors()` counts it.
 
 ---
 
@@ -2282,75 +2297,38 @@ void on_host_reconnect(void) {
 
 ## 30. Known Limitations and Caveats
 
-### 30.1 No D/C Hardware Resync (C4)
+### 30.1 Not There
 
-The D/C pin is wired but not yet used for hardware packet resync. The firmware uses the `0xAA` sync byte scan + CRC-16 rejection as its primary corruption recovery mechanism. This provides reasonable robustness but is not as strong as D/C-based resync. If you experience persistent corruption after a glitch, send a `SOFT_RESET` and reinitialize.
+- **Scalable fonts.** The GPU has one font, 8×8 pixels, in whole multiples of its size. For others, send the letters as images with smooth edges: section 13.3.
+- **24 bits per pixel.** Pictures can have 65,536 colors at most.
+- **Smooth lines.** Lines, circles and polygons have hard edges. Letters and images can have smooth ones.
+- **An interrupt pin for events.** Ask with `gpu_get_events()`.
+- **The RP2040.** The firmware needs the HSTX output of the RP2350.
+- Emulation of an ST7796 display, 3D, and external memory (PSRAM).
 
-### 30.2 SPI CS Not PIO-Gated (C5)
+### 30.2 `BLIT_SPRITE`: Compressed Sprites Must Fit One Packet
 
-The PIO SPI receiver does not gate on CS; it runs the clock-edge sampling loop unconditionally. This means:
-- Dummy clocks generated by the host during MISO reads may inject spurious bytes into the MOSI stream. The `0xAA` sync scan + CRC catches most of these.
-- If CS deasserts mid-byte, the partial byte is not flushed from the ISR shift register. The next transaction may see a framing offset.
+`gpu_blit_sprite()` sends raw sprites of any size, in several packets of whole rows. Compressed data cannot be split like that: more than 4,089 bytes are not sent at all. Use `gpu_upload_vram()`, which splits compressed data, and draw from VRAM.
 
-**Mitigation:** Always deassert CS only at 8-bit boundaries (which the SDK does automatically). Keep CS HIGH for at least 100 ns between transactions.
+### 30.3 Names in VRAM Are Not Moved
 
-### 30.3 BLIT_SPRITE Payload Size Ceiling (4089 bytes hard limit)
+Freed memory is used again, but gaps stay where they are. If nothing fits although enough bytes are free in total, free more, or switch the profile. See section 15.2.
 
-`BLIT_SPRITE` has no byte_offset field. The firmware accumulates the full payload into a 4 KB scratch buffer. Packets exceeding `MAX_PAYLOAD_SIZE` (4096 bytes) are rejected with `ERR_PAYLOAD_TOO_LARGE` in the parser — this is a hard limit. The effective pixel ceiling per packet (4089 bytes after the 7-byte header) constrains single-packet sprites to approximately **63×63 px at 8bpp** or **45×45 px at 16bpp**.
-
-The SDK row-chunks to work around this for tall sprites, but this cannot help when a single row exceeds 4089 bytes. For sprites wider than these limits, always use `UPLOAD_VRAM` + `DRAW_VRAM_SPRITE`.
-
-### 30.4 VRAM Named Slot: No Memory Reclaim on Free
-
-`gpu_vram_free_named()` marks the 64-entry slot as available, but the underlying VRAM bytes are **not reclaimed**. The bump pointer (`g_vram_used`) is never decremented. Repeated alloc/free cycles will exhaust VRAM monotonically until the next profile switch.
-
-**Implication:** Named VRAM is designed for session-level asset management (allocate at startup, use throughout, clear on profile switch). It is not suitable for dynamic per-frame allocation cycles.
-
-### 30.5 Named VRAM and Raw UPLOAD_VRAM Cannot Safely Mix
-
-Both `gpu_vram_alloc_named()` and `gpu_upload_vram()` share the same bump pointer (`g_vram_used`). Mixing both allocation strategies risks offset overlap:
-- If you call `gpu_upload_vram()` at a raw offset below `g_vram_used`, it overwrites already-named data.
-- If you call `gpu_upload_vram()` at a raw offset above `g_vram_used`, the bump pointer is not advanced, so the next named alloc may collide.
-
-**Rule:** Use either raw offsets or named slots for a given VRAM region, not both interchangeably.
-
-### 30.6 VRAM Is Zeroed on Every Profile Switch and RESET
+### 30.4 VRAM Is Zeroed on Every Profile Switch and RESET
 
 There is no partial preservation. All VRAM data, all named slots, all display list registrations — gone. Design your startup code to rebuild from scratch after any `SYSTEM_CONFIG` or RESET.
 
-### 30.7 Flood Fill Performance
+### 30.5 Large Flood Fills Take Long
 
-`gpu_flood_fill()` is a recursive scanline flood fill. For large regions, it processes the entire fill area before dequeuing the next SPI command. During a large flood fill, the ring buffer may fill if the host continues sending commands; BUSY will assert.
+`gpu_flood_fill()` has to look at every pixel. Commands behind it wait, and BUSY goes HIGH when the ring buffer is full. For areas whose shape you know, `gpu_fill_screen()`, `gpu_rect_filled()` or `gpu_polygon_filled()` are much faster.
 
-**Mitigation:** Send flood fills during low-traffic moments (e.g. at the start of a frame before other draws). For large static fills, use `gpu_fill_screen()` or `gpu_rect_filled()` instead.
+### 30.6 Display Lists
 
-### 30.8 BLIT_SPRITE During Recording Ignored
+`BLIT_SPRITE` and `UPLOAD_VRAM` cannot be recorded; they return `ERR_FEATURE_UNAVAILABLE`, and the recording goes on. A list can play others, up to a depth of 4. It has at most 65,535 bytes.
 
-Streaming commands (`BLIT_SPRITE`, `UPLOAD_VRAM`) cannot be recorded into display lists. They return `ERR_FEATURE_UNAVAILABLE` if called between `BEGIN_DISPLAY_LIST` and `END_DISPLAY_LIST`. The recording session continues; only that command is skipped.
+### 30.7 Overclock (`CPU_SPEED_FAST`)
 
-### 30.9 Display List Nesting Depth = 4
-
-`EXEC_DISPLAY_LIST` inside a display list is supported, but only to depth 4. Deeper nesting returns `ERR_INVALID_PARAM`. For typical HUD composition (top-level exec → panel layer → icon layer → text layer), depth 4 is sufficient.
-
-### 30.10 50 µs Query Guard Is a Conservative Placeholder
-
-The 50 µs delay between sending a query and reading the MISO response is a placeholder. Under maximum ring buffer load with complex commands, Core 0 scheduling latency may exceed this. If you observe stale zero-responses from queries, increase the guard time in `gpu_query()` or call `gpu_wait_not_busy()` with a timeout before the response read.
-
-### 30.11 VREG Overclock (CPU_SPEED_FAST)
-
-The firmware supports an optional 432 MHz / 1.40 V overclock via `CPU_SPEED_FAST=1` in the platformio.ini. This is outside Raspberry Pi's documented operating envelope and requires `vreg_disable_voltage_limit()`. The standard spec-compliant configuration is 384 MHz / 1.30 V. If you see instability, disable the overclock.
-
-### 30.12 Hardware RESET Only Stops Main Loop
-
-The hardware RESET handler (`GPIO_IRQ_EDGE_FALL` on GP7) sets a flag that is polled by the main loop. If Core 0 is stuck in an infinite loop inside a command handler (e.g. a pathological flood fill), the RESET flag will not be processed until the handler returns. The watchdog timer is not yet implemented. For stuck scenarios, power-cycle the GPU.
-
-### 30.13 Deferred Queue Fixed at 8 KB
-
-The deferred draw queue (single-deferred profiles) is a flat 8 KB SRAM ring allocated from the arena. The deferred command format is `[opcode(1B)][len_lo(1B)][len_hi(1B)][payload(len B)]`. If the queue is full when a draw command arrives, `ERR_OVERFLOW` is returned and the command is dropped. For deferred profiles, budget your per-frame commands to stay within 8 KB total payload.
-
-### 30.14 SWAP_BUFFERS Is Deferred to VBLANK
-
-`SWAP_BUFFERS` sets `g_state.swap_pending = true` and returns immediately. The actual pointer swap happens inside the VBLANK scanline callback (`line == 0`). There is a 1-frame window where `swap_pending` is true but the swap has not yet occurred. `SWAP_BUFFERS_IMMEDIATE` calls `display_rp2350_swap_buffers()` synchronously and can tear.
+The firmware normally runs at 384 MHz and 1.30 V. `CPU_SPEED_FAST=1` in platformio.ini selects 432 MHz and 1.40 V, which is more than Raspberry Pi allows and needs `vreg_disable_voltage_limit()`. If you see instability, switch it off.
 
 ---
 
