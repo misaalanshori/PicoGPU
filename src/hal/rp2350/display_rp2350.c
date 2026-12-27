@@ -199,7 +199,14 @@ void display_rp2350_wait_beam(int y0, int y1) {
     // caught up with. The limit only matters if output is not running.
     const int behind = y1 - (y1 - y0) / 3;
     const absolute_time_t limit = make_timeout_time_ms(40);
+#if GPU_LOG_TIMES
+    extern uint32_t g_beam_us;
+    const uint32_t t0 = time_us_32();
+#endif
     for (int row; (row = dvi_scanout_row()) >= y0 - 2 && row < behind && !time_reached(limit);) tight_loop_contents();
+#if GPU_LOG_TIMES
+    g_beam_us += time_us_32() - t0;
+#endif
 }
 
 bool display_rp2350_set_pixel_format(uint8_t format_enum) {

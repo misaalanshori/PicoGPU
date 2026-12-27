@@ -35,6 +35,7 @@
 
 #include "pico/time.h"
 #include "gpu_log.h"
+#include <stdio.h>
 #include <string.h>
 #include <stdint.h>
 
@@ -514,9 +515,49 @@ void dispatch_host_command(uint8_t opcode, const uint8_t *payload, uint16_t len)
 // =============================================================================
 static void execute(uint8_t opcode, const uint8_t *payload, uint16_t len);
 
+#if GPU_LOG_TIMES
+// Which commands take how long, once a second. A drawing primitive counts under its own
+// number + 0x100. "beam": waiting until the display is elsewhere (IMAGE_NO_TEAR).
+uint32_t g_beam_us;
+#define KINDS 48u  // of commands in one second; next to Core 1's stack, as other memory is full
+typedef struct { uint32_t us; uint16_t count, what; } kind_time_t;
+static kind_time_t __scratch_x("times") s_times[KINDS];
+static void log_times(uint8_t opcode, const uint8_t *payload, uint16_t len, uint32_t us) {
+    static uint32_t since, bytes, sum;
+    const uint16_t what = opcode == OP_DRAW_PRIMITIVE && len ? (uint16_t)(0x100u + payload[0]) : opcode;
+    uint32_t k = 0;
+    while (k < KINDS - 1u && s_times[k].count != 0 && s_times[k].what != what) k++;
+    s_times[k].what = what;
+    s_times[k].us += us;
+    s_times[k].count++;
+    sum += us;
+    bytes += len;
+    const uint32_t now = time_us_32();
+    if (now - since < 1000000u) return;
+    printf("[times] busy %lu%%, beam %lu us, %lu bytes:", (unsigned long)(sum / 10000u), (unsigned long)g_beam_us, (unsigned long)bytes);
+    for (int n = 0; n < 8; n++) {
+        k = 0;
+        for (uint32_t i = 1; i < KINDS; i++) if (s_times[i].us > s_times[k].us) k = i;
+        if (s_times[k].us == 0) break;
+        printf(" %02x %lu us/%u", s_times[k].what, (unsigned long)s_times[k].us, s_times[k].count);
+        s_times[k].us = 0;
+    }
+    printf("\n");
+    memset(s_times, 0, sizeof(s_times));
+    g_beam_us = bytes = sum = 0;
+    since = now;
+}
+#endif
+
 void dispatch_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
     const uint32_t begun = hang_begin(opcode, payload, len);
+#if GPU_LOG_TIMES
+    const uint32_t t0 = time_us_32();
+#endif
     execute(opcode, payload, len);
+#if GPU_LOG_TIMES
+    log_times(opcode, payload, len, time_us_32() - t0);
+#endif
     hang_end(begun);
 }
 
