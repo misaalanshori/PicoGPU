@@ -308,9 +308,14 @@ typedef struct {
 // when its trigger came again, so it missed that one. Reported once in a row.
 #define GPU_EVT_FLAG_SKIPPED     0x01u
 
-// GPU_EVT_ERROR payload, when a script failed: error code, interpreter error
-// code (see DOCS.md section 26), and where in the bytecode it happened.
+// GPU_EVT_ERROR payload: the error code (GPU_ERR_*). For a command also its opcode, 0 if
+// a packet arrived damaged, and for GPU_OP_DRAW_PRIMITIVE which shape it was (GPU_PRIM_*).
+// An error is not reported again while you have not read it yet.
 #define GPU_EVT_ERROR_CODE(p)      ((uint8_t)(p))
+#define GPU_EVT_ERROR_OPCODE(p)    ((uint8_t)((p) >> 8))
+#define GPU_EVT_ERROR_SHAPE(p)     ((uint8_t)((p) >> 16))
+// For GPU_ERR_VM_FAULT instead: interpreter error code (see DOCS.md section 26), and
+// where in the bytecode it happened.
 #define GPU_EVT_ERROR_VM_CODE(p)   ((uint8_t)((p) >> 8))
 #define GPU_EVT_ERROR_VM_OFFSET(p) ((uint16_t)((p) >> 16))
 

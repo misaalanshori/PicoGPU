@@ -553,12 +553,27 @@ static void log_times(uint8_t opcode, const uint8_t *payload, uint16_t len, uint
 }
 #endif
 
+// Errors go into the event buffer, so that the host does not have to ask for the status
+// after every command. Commands in a display list count one by one.
+static void report_error(uint8_t opcode, const uint8_t *payload, uint16_t len) {
+    const uint8_t err = coprocessor_new_error();
+    if (err == ERR_OK) return;
+#if FEATURE_PAWN_VM
+    if (s_from_script) return;         // the script gets it as a result
+#endif
+    if (err == ERR_VM_FAULT) return;   // has been reported, with more details
+    if (opcode == OP_VRAM_LOOKUP) return;  // "there is no such name" is an answer
+    event_buffer_push_error(err, opcode, opcode == OP_DRAW_PRIMITIVE && len ? payload[0] : 0u);
+}
+
 void dispatch_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
     const uint32_t begun = hang_begin(opcode, payload, len);
 #if GPU_LOG_TIMES
     const uint32_t t0 = time_us_32();
 #endif
+    (void)coprocessor_new_error();
     execute(opcode, payload, len);
+    report_error(opcode, payload, len);
 #if GPU_LOG_TIMES
     log_times(opcode, payload, len, time_us_32() - t0);
 #endif

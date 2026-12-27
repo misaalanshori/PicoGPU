@@ -74,6 +74,20 @@ void event_buffer_push(uint8_t type, uint32_t payload) {
     event_buffer_push_flagged(type, 0, payload);
 }
 
+// The same mistake in every frame, or in a thousand commands of one, must not push
+// everything else out of the buffer.
+void event_buffer_push_error(uint8_t error, uint8_t opcode, uint8_t shape) {
+    const uint32_t payload = (uint32_t)error | (uint32_t)opcode << 8 | (uint32_t)shape << 16;
+    critical_section_enter_blocking(&s_lock);
+    bool known = false;
+    for (uint8_t i = 0; i < s_count; i++) {
+        const gpu_event_t *e = &s_buf[(s_head + i) & (EVENT_BUFFER_CAPACITY - 1u)];
+        known |= e->event_type == EVT_ERROR && e->payload == payload;
+    }
+    if (!known) push(EVT_ERROR, 0, payload);
+    critical_section_exit(&s_lock);
+}
+
 uint8_t event_buffer_drain(gpu_event_t *out, uint8_t max_count) {
     critical_section_enter_blocking(&s_lock);
     uint8_t n = (s_count < max_count) ? s_count : max_count;

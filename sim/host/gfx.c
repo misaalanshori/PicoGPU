@@ -21,6 +21,7 @@ void *fast_memmove(void *, const void *, size_t);
 #undef memmove
 
 #include "../../src/graphics/effects.h"
+#include "../../src/state/event_buffer.h"
 #include "../../src/graphics/primitives.h"
 #include "../../src/graphics/region.h"
 #include "../../src/graphics/scissor.h"
@@ -40,6 +41,7 @@ gpu_state_t g_state;
 void coprocessor_set_error(uint8_t err) { g_state.last_error = err; }
 void display_rp2350_wait_beam(int y0, int y1) { (void)y0; (void)y1; }
 void display_rp2350_palette_changed(void) {}
+void event_buffer_push(uint8_t type, uint32_t payload) { (void)type; (void)payload; }
 
 static int failures;
 static const char *what;

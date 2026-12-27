@@ -3,6 +3,7 @@
 #include "../graphics/packed.h"
 #include "error_codes.h"
 #include "../state/coprocessor_state.h"
+#include "../state/event_buffer.h"
 #include "../graphics/target.h"
 
 #include <string.h>
@@ -15,6 +16,7 @@ uint8_t  *g_vram      = NULL;
 uint32_t  g_vram_size = 0u;
 uint32_t  g_vram_used = 0u;
 static uint32_t s_raw_end;       // end of what has been written outside of named slots
+static bool     s_nearly_full;   // the host has been told
 
 // ---------------------------------------------------------------------------
 // vram_init  — called by profiles.c after arena allocation
@@ -25,6 +27,7 @@ void vram_init(uint8_t *ptr, uint32_t size)
     g_vram_size = size;
     g_vram_used = 0u;
     s_raw_end   = 0u;
+    s_nearly_full = false;
 }
 
 uint32_t vram_raw_end(void) { return s_raw_end; }
@@ -37,6 +40,10 @@ void vram_update_used(void)
     if (named > used) used = named;
 #endif
     g_vram_used = used;
+
+    const bool nearly_full = g_vram_size - used < g_vram_size / 5u;
+    if (nearly_full && !s_nearly_full) event_buffer_push(EVT_VRAM_NEARLY_FULL, g_vram_size - used);
+    s_nearly_full = nearly_full;
 }
 
 void vram_wrote(uint32_t offset, uint32_t bytes)

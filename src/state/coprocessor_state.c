@@ -24,6 +24,15 @@ void coprocessor_state_init(void) {
     g_state.missed_frames       = 0;
 }
 
+static uint8_t s_new_error;
+
 void coprocessor_set_error(uint8_t err) {
     g_state.last_error = err;
+    if (err != ERR_OK) s_new_error = err;
+}
+
+uint8_t coprocessor_new_error(void) {
+    const uint8_t err = s_new_error;
+    s_new_error = ERR_OK;
+    return err;
 }

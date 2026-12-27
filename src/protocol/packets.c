@@ -3,6 +3,7 @@
 #include "../graphics/effects.h"
 #include "../state/both_cores.h"
 #include "../state/coprocessor_state.h"
+#include "../state/event_buffer.h"
 #include "../state/gpu_lock.h"
 #include "error_codes.h"
 #include "opcodes.h"
@@ -63,6 +64,7 @@ static uint32_t s_damaged;  // since power-on
 static void damaged(void) {
     s_damaged++;
     coprocessor_set_error(ERR_CRC_MISMATCH);
+    event_buffer_push_error(ERR_CRC_MISMATCH, 0, 0);
 }
 
 uint32_t packets_damaged(void) { return s_damaged; }
@@ -91,7 +93,7 @@ bool __not_in_flash_func(packets_process)(void) {
         const uint32_t len = (uint32_t)hdr[2] | (uint32_t)hdr[3] << 8u;
         wants_reply = op >= 0xE0u || op == OP_VRAM_ALLOC_NAMED || op == OP_VRAM_LOOKUP;
         if (left < 6u) { damaged(); break; }
-        if (len > SPI_MAX_PAYLOAD) { coprocessor_set_error(ERR_PAYLOAD_TOO_LARGE); break; }
+        if (len > SPI_MAX_PAYLOAD) { coprocessor_set_error(ERR_PAYLOAD_TOO_LARGE); event_buffer_push_error(ERR_PAYLOAD_TOO_LARGE, op, 0); break; }
         if (left < len + 6u) { damaged(); break; }
 
         uint8_t tail[2];

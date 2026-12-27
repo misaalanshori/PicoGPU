@@ -11,8 +11,8 @@
 // ---------------------------------------------------------------------------
 #define EVT_FRAME_COMPLETE    0x01u  // Pushed on every END_FRAME
 #define EVT_VM_PROC_DONE      0x02u  // VM procedure execution finished
-#define EVT_VRAM_NEARLY_FULL  0x03u  // VRAM usage crossed 80% threshold
-#define EVT_ERROR             0x04u  // Error condition (error code in payload byte 0)
+#define EVT_VRAM_NEARLY_FULL  0x03u  // Less than 20% of VRAM is free now; payload: bytes
+#define EVT_ERROR             0x04u  // A command or a script has failed; payload byte 0: ERR_*
 #define EVT_BUFFER_OVERFLOW   0xFFu  // Sentinel: events were dropped
 
 // EVT_VM_PROC_DONE: the trigger of schedule <payload> was skipped, because the
@@ -43,6 +43,10 @@ void event_buffer_init(void);
 // EVT_BUFFER_OVERFLOW sentinel and the new event is discarded (drop-oldest policy).
 // Safe from either core, not from interrupts.
 void event_buffer_push(uint8_t type, uint32_t payload);
+
+// EVT_ERROR for a command of the host: ERR_*, the opcode (0 for a damaged packet) and,
+// for DRAW_PRIMITIVE, which one. Not repeated while the host has not read it.
+void event_buffer_push_error(uint8_t error, uint8_t opcode, uint8_t shape);
 void event_buffer_push_flagged(uint8_t type, uint8_t flags, uint32_t payload);
 
 // Drain up to max_count events into out[]. Returns the number actually drained.

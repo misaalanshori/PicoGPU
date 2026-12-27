@@ -42,3 +42,6 @@ void coprocessor_state_init(void);
 
 // Record an error code in g_state.last_error.
 void coprocessor_set_error(uint8_t err);
+
+// The last error since this was called last, ERR_OK if there was none
+uint8_t coprocessor_new_error(void);
