@@ -198,6 +198,14 @@ void __not_in_flash_func(spi_slave_finish)(const spi_txn_t *t) {
     restore_interrupts(irq);
 }
 
+void __not_in_flash_func(spi_slave_progress)(const spi_txn_t *t, uint32_t done) {
+    if (!s_release_due || t->held) return;  // the host is not waiting, or not for room
+    const uint32_t irq = save_and_disable_interrupts();
+    s_read = (t->start + done) & RING_MASK;
+    try_release();
+    restore_interrupts(irq);
+}
+
 void __not_in_flash_func(spi_slave_force_busy)(void) {
     s_reset_hold = true;
     // Drive BUSY HIGH and park FLOW at `pull block`, as if CS had just risen.

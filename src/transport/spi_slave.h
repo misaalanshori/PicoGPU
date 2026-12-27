@@ -47,6 +47,10 @@ const uint8_t *spi_slave_data(const spi_txn_t *t, uint32_t offset, uint32_t len,
 // current transaction is held.
 void spi_slave_respond(const uint8_t *data, uint32_t len);
 
+// The first `done` bytes of a transaction are not needed any more. The host can send the
+// next one as soon as there is room for it, while this one is still being worked on.
+void spi_slave_progress(const spi_txn_t *t, uint32_t done);
+
 // Release a transaction returned by spi_slave_next().
 void spi_slave_finish(const spi_txn_t *t);
 

@@ -116,6 +116,7 @@ bool __not_in_flash_func(packets_process)(void) {
         if (large) dispatch_locked_command(op, payload, (uint16_t)len);
         else       dispatch_host_command(op, payload, (uint16_t)len);
         pos += len + 6u;
+        spi_slave_progress(&t, pos);
     }
 
     if (t.held && wants_reply) {
