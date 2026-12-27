@@ -106,6 +106,7 @@ typedef struct {
     uint16_t width, height;
     uint8_t  bits;      // per pixel: 1, 2, 4, 8 or 16
     uint8_t  buffers;   // 2: draw off-screen, then gpu_swap_buffers()
+    bool     deferred;  // the GPU collects what you draw and draws it in the next VBLANK
 } gpu_profile_info_t;
 bool gpu_profile_info(uint8_t profile_id, gpu_profile_info_t *info);
 void gpu_soft_reset(void);

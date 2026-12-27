@@ -55,9 +55,8 @@
   #define FEATURE_DISPLAY_LIST 0
 #endif
 
-// --- Single-deferred draw queue ---
-// On BUFFERING_SINGLE_DEFERRED profiles, draw commands are queued in SRAM
-// and flushed at END_FRAME rather than executed during active scanout.
+// --- Profiles that collect drawing commands and draw them in VBLANK ---
+// See src/protocol/deferred.h
 #ifndef FEATURE_DEFERRED_DRAW
   #define FEATURE_DEFERRED_DRAW 0
 #endif
@@ -167,7 +166,7 @@
 // GPU Version
 // =============================================================================
 #define GPU_VERSION_MAJOR 1
-#define GPU_VERSION_MINOR 6
+#define GPU_VERSION_MINOR 7
 #define GPU_VERSION_PATCH 0
 
 // =============================================================================
@@ -191,7 +190,8 @@
 // Tuning Constants
 // =============================================================================
 
-// Size of the deferred-command queue in bytes
+// Size of the queue for commands that wait for VBLANK, in bytes. Must hold the largest
+// packet; the profiles that have it get this much less VRAM.
 #ifndef DEFERRED_QUEUE_SIZE_BYTES
   #define DEFERRED_QUEUE_SIZE_BYTES 8192
 #endif

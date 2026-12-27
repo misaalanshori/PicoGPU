@@ -4,6 +4,7 @@
 // Handles all query opcodes in-line; routes drawing commands to subsystems.
 
 #include "dispatch.h"
+#include "deferred.h"
 #include "packets.h"
 #include "../transport/spi_slave.h"
 #include "../state/coprocessor_state.h"
@@ -44,6 +45,12 @@
 #define RESPONSE_BUF_SIZE 256u
 static uint8_t  s_response_buf[RESPONSE_BUF_SIZE];
 static uint32_t s_response_len = 0;
+
+#if FEATURE_PAWN_VM
+static bool s_from_script;  // executing a script's command
+#else
+#define s_from_script false
+#endif
 
 void dispatch_init(void) {
     s_response_len = 0;
@@ -127,6 +134,9 @@ static uint32_t build_capabilities(void) {
     caps |= (1u << 20);  // GPU_CAP_SURFACES
     caps |= (1u << 21);  // GPU_CAP_AUDIO
     caps |= (1u << 22);  // GPU_CAP_LINK_CLOCK
+#if FEATURE_DEFERRED_DRAW
+    caps |= (1u << 23);  // GPU_CAP_DEFERRED_DRAW
+#endif
     return caps;
 }
 
@@ -279,12 +289,14 @@ static void queue_swap(void) {
 
 static void handle_swap_buffers(void) {
     if (!g_fb_back) { coprocessor_set_error(ERR_NOT_ACTIVE); return; }
-    queue_swap();
+    // What waits belongs to the host's frame; a script has nothing to swap there
+    if (s_from_script || !deferred_show(false)) queue_swap();
     coprocessor_set_error(ERR_OK);
 }
 
 static void handle_swap_buffers_immediate(void) {
     if (!g_fb_back) { coprocessor_set_error(ERR_NOT_ACTIVE); return; }
+    if (!s_from_script) deferred_flush();
     display_rp2350_swap_immediate();  // may tear
     coprocessor_set_error(ERR_OK);
 }
@@ -377,57 +389,42 @@ static void handle_begin_frame(void) {
     coprocessor_set_error(ERR_OK);
 }
 
-#if FEATURE_DEFERRED_DRAW
-static bool s_flushing_deferred;
-#endif
-
-static void handle_end_frame(void) {
+// The rest of END_FRAME, as soon as everything has been drawn. timed: the drawing began
+// at t0 (us), when the display had begun first_vblank refreshes.
+static void frame_complete(bool timed, uint32_t t0, uint32_t first_vblank) {
 #if FEATURE_PAWN_VM
     vm_frame_trigger(TRIGGER_END_FRAME);  // scripts add to the picture before the flip
     use_state_of(false);
 #endif
-
-    // Compute render time
-    if (g_state.frame_stats_enabled && g_state.in_frame) {
-        uint64_t delta_us  = time_us_64() - g_state.frame_start_us;
-        g_state.last_render_ms = (uint16_t)(delta_us / 1000u);
+    if (g_state.frame_stats_enabled && timed) {
+        g_state.last_render_ms = (uint16_t)((time_us_32() - t0) / 1000u);
         // Every VBLANK that passed while drawing showed a repeated frame.
-        uint32_t missed = g_state.missed_frames +
-                          (display_rp2350_vblank_count() - s_frame_vblank);
+        const uint32_t missed = g_state.missed_frames + (display_rp2350_vblank_count() - first_vblank);
         g_state.missed_frames = (uint8_t)(missed < 255u ? missed : 255u);
     }
-
-    // Increment frame counter
     g_state.frame_count++;
 
     // Double-buffer: schedule VBLANK swap (same as SWAP_BUFFERS)
     if (g_fb_back) queue_swap();
+    event_buffer_push(EVT_FRAME_COMPLETE, g_state.frame_count);
+}
 
 #if FEATURE_DEFERRED_DRAW
-    // Single-deferred mode: flush the deferred command queue now
-    if (g_deferred_queue && g_deferred_queue_write > 0) {
-        s_flushing_deferred = true;  // execute, do not re-queue
-        uint32_t pos = 0;
-        while (pos + 3u <= g_deferred_queue_write) {
-            uint8_t  op   = g_deferred_queue[pos];
-            uint16_t plen = (uint16_t)g_deferred_queue[pos+1] |
-                            ((uint16_t)g_deferred_queue[pos+2] << 8);
-            if (pos + 3u + plen > g_deferred_queue_write) break;
-            dispatch_command(op, g_deferred_queue + pos + 3, plen);
-            pos += 3u + plen;
-        }
-        g_deferred_queue_write = 0;  // reset queue
-        s_flushing_deferred = false;
-    }
+void dispatch_frame_drawn(uint32_t t0, uint32_t first_vblank) { frame_complete(true, t0, first_vblank); }
+
+void dispatch_use_host_state(void) {
+#if FEATURE_PAWN_VM
+    use_state_of(false);
+#endif
+}
 #endif
 
-    // Push EVT_FRAME_COMPLETE to event buffer
-    event_buffer_push(EVT_FRAME_COMPLETE, g_state.frame_count);
-
+static void handle_end_frame(void) {
+    // With a queue nothing has been drawn yet
+    if (!deferred_show(true)) frame_complete(g_state.in_frame, (uint32_t)g_state.frame_start_us, s_frame_vblank);
     g_state.in_frame = false;
     coprocessor_set_error(ERR_OK);
 }
-
 
 static void handle_set_dither_mode(const uint8_t *payload, uint16_t len) {
     if (len < 1) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
@@ -457,7 +454,6 @@ typedef struct {
 
 static draw_state_t s_other_state;     // of the side that is not active
 static bool         s_script_state;    // the script's state is the active one
-static bool         s_from_script;     // executing a script's command
 static volatile bool s_reset_state;    // a new procedure has started
 static const draw_state_t k_default_state = { .dither_mode = DITHER_NONE, .blend_mode = BLEND_OVERWRITE, .chroma_key_color = 0xF81F };
 
@@ -558,9 +554,7 @@ static void log_times(uint8_t opcode, const uint8_t *payload, uint16_t len, uint
 static void report_error(uint8_t opcode, const uint8_t *payload, uint16_t len) {
     const uint8_t err = coprocessor_new_error();
     if (err == ERR_OK) return;
-#if FEATURE_PAWN_VM
     if (s_from_script) return;         // the script gets it as a result
-#endif
     if (err == ERR_VM_FAULT) return;   // has been reported, with more details
     if (opcode == OP_VRAM_LOOKUP) return;  // "there is no such name" is an answer
     event_buffer_push_error(err, opcode, opcode == OP_DRAW_PRIMITIVE && len ? payload[0] : 0u);
@@ -644,6 +638,9 @@ static void execute(uint8_t opcode, const uint8_t *payload, uint16_t len) {
     }
 #endif
 
+    // Some profiles collect what the host draws until the next VBLANK
+    if (!s_from_script && deferred_take(opcode, payload, len)) return;
+
     // -------------------------------------------------------------------------
     // Drawing state commands (no framebuffer access)
     // -------------------------------------------------------------------------
@@ -683,11 +680,7 @@ static void execute(uint8_t opcode, const uint8_t *payload, uint16_t len) {
     // executing it. Streaming commands and management opcodes are exempted
     // inside dl_record_command() itself.
     // -------------------------------------------------------------------------
-#if FEATURE_PAWN_VM
-    if (dl_is_recording() && !s_from_script) {  // it is the host's recording
-#else
-    if (dl_is_recording()) {
-#endif
+    if (dl_is_recording() && !s_from_script && !deferred_flushing()) {  // it is the host's recording
         // BEGIN_DISPLAY_LIST during an active recording → forbidden; let the
         // handler report ERR_INVALID_PARAM by falling through to normal dispatch.
         if (opcode != OP_BEGIN_DISPLAY_LIST &&
@@ -699,33 +692,6 @@ static void execute(uint8_t opcode, const uint8_t *payload, uint16_t len) {
     }
 #endif
 
-#if FEATURE_DEFERRED_DRAW
-    // -------------------------------------------------------------------------
-    // Single-deferred mode intercept:
-    // Small fixed-payload draw commands are enqueued rather than executed
-    // immediately during active scanout. Streaming commands bypass this queue.
-    // Only active when a BUFFERING_SINGLE_DEFERRED profile is running.
-    // -------------------------------------------------------------------------
-    if (g_deferred_queue != NULL && !s_flushing_deferred &&
-        opcode != OP_BLIT_SPRITE &&
-        opcode != OP_UPLOAD_VRAM &&
-        opcode != OP_LOAD_PROCEDURE) {
-        // Enqueue: [opcode(1B)][len_lo(1B)][len_hi(1B)][payload(len)]
-        uint32_t needed = 3u + (uint32_t)len;
-        if (g_deferred_queue_write + needed <= g_deferred_queue_size) {
-            uint8_t *p = g_deferred_queue + g_deferred_queue_write;
-            p[0] = opcode;
-            p[1] = (uint8_t)(len & 0xFF);
-            p[2] = (uint8_t)(len >> 8);
-            if (len > 0 && payload) __builtin_memcpy(p + 3, payload, len);
-            g_deferred_queue_write += needed;
-        } else {
-            coprocessor_set_error(ERR_OVERFLOW);
-        }
-        return;
-    }
-#endif
-
     // A flip is still pending: g_fb_back is the finished frame waiting to be
     // shown. Drawing into it now would put half of the next frame on screen.
     // Meanwhile the ring keeps filling and BUSY paces the host to the display.
@@ -734,19 +700,8 @@ static void execute(uint8_t opcode, const uint8_t *payload, uint16_t len) {
     switch (opcode) {
         case OP_DRAW_PRIMITIVE:     handle_draw_primitive(payload, len);         return;
         case OP_FILL_SCREEN:        handle_fill_screen(payload, len);            return;
-        // H3 NOTE — BLIT_SPRITE streaming limitation:
-        // The spec (§5.7) envisions BLIT_SPRITE as a "streamed" command whose
-        // pixel data drains directly from the ring buffer, allowing sprites up
-        // to 255×255 pixels (65,025 bytes at 1bpp). This implementation instead
-        // accumulates the ENTIRE payload into a 4 KB scratch buffer before
-        // dispatching (packets.c). Payloads exceeding MAX_PAYLOAD_SIZE (4096 B)
-        // are rejected with ERR_PAYLOAD_TOO_LARGE in the parser — so the
-        // practical ceiling is ~4089 bytes of pixel data (6-byte header leaves
-        // ~4089 B), approximately 63×63 px at 1bpp or ~45×45 px at 2bpp.
-        // Unlike UPLOAD_VRAM / LOAD_PROCEDURE, BLIT_SPRITE has no byte_offset
-        // field in its wire format, so there is no chunking workaround.
-        // To support large BLIT_SPRITEs without PIO streaming: upload the
-        // sprite data via UPLOAD_VRAM (chunked), then use DRAW_VRAM_SPRITE.
+        // A packet has at most SPI_MAX_PAYLOAD bytes. The SDK sends larger sprites as
+        // several of these, row by row; compressed ones have to fit.
         case OP_BLIT_SPRITE:        handle_blit_sprite(payload, len);            return;
         case OP_DRAW_VRAM_SPRITE:   handle_draw_vram_sprite(payload, len);       return;
         case OP_RENDER_TEXT:        handle_render_text(payload, len);            return;

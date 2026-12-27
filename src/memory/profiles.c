@@ -11,6 +11,7 @@
 #include "../hal/rp2350/display_rp2350.h"
 #include "../hal/rp2350/hdmi_audio.h"
 #include "../hal/rp2350/timings.h"
+#include "../protocol/deferred.h"
 #include "error_codes.h"
 #include "opcodes.h"
 #include "feature_flags.h"
@@ -26,16 +27,6 @@
 #include "../vm/vm_core.h"
 
 // =============================================================================
-// Deferred queue globals (exposed via profiles.h)
-// =============================================================================
-#if FEATURE_DEFERRED_DRAW
-uint8_t  *g_deferred_queue      = NULL;
-uint32_t  g_deferred_queue_size = 0;
-uint32_t  g_deferred_queue_write = 0;
-#endif
-
-
-// =============================================================================
 // Profile Table (spec §3.4)
 // =============================================================================
 // All of this has to fit into ARENA_MAX_BYTES:
@@ -44,12 +35,14 @@ uint32_t  g_deferred_queue_write = 0;
 //                   for profiles with a short list. With a palette 3 or 4 rows of
 //                   RGB565 and a table on top.
 //   VRAM and heap   as listed here
+//   command queue   DEFERRED_QUEUE_SIZE_BYTES if the profile collects commands
 //   sound           6-7 KB for packets, and a buffer unless the host has one in VRAM
 //
 // IDs: the high digit is that of the pixel formats, see include/opcodes.h.
 // =============================================================================
 #define X2 BUFFERING_DOUBLE
 #define X1 BUFFERING_SINGLE
+#define XD BUFFERING_SINGLE_DEFERRED  // DEFERRED_QUEUE_SIZE_BYTES less VRAM than X1
 static const profile_t s_profiles[] = {
     // ID    width height scale bits buffers signal          VRAM  with VM + heap  short list
     // RGB332, or 256 colours of a palette
@@ -61,6 +54,11 @@ static const profile_t s_profiles[] = {
     { 0x06,  848,  480, 1, 1,  8, X1, TIMING_848x480_60,       47,   11,  36,  false },
     { 0x07,  400,  300, 2, 2,  8, X2, TIMING_800x600_60,      201,  141,  60,  false },
     { 0x08,  512,  384, 2, 2,  8, X2, TIMING_1024x768_60,       51,   11,  40,  false },
+#if FEATURE_DEFERRED_DRAW
+    { 0x09,  640,  480, 1, 1,  8, XD, TIMING_640x480_60,      131,   79,  52,  false },
+    { 0x0A,  640,  360, 2, 2,  8, XD, TIMING_1280x720_60,      208,  155,  60,  false },
+    { 0x0B,  848,  480, 1, 1,  8, XD, TIMING_848x480_60,       39,   11,  28,  false },
+#endif
     // RGB565
     { 0x11,  320,  240, 2, 2, 16, X2, TIMING_640x480_60,      139,   91,  56,  false },
     { 0x12,  320,  180, 4, 4, 16, X2, TIMING_1280x720_60,      216,  163,  60,  false },
@@ -69,6 +67,9 @@ static const profile_t s_profiles[] = {
     { 0x15,  512,  384, 2, 2, 16, X1, TIMING_1024x768_60,       51,   11,  40,  false },
     { 0x16,  424,  240, 2, 2, 16, X2, TIMING_848x480_60,       47,   11,  36,  false },
     { 0x17,  480,  270, 4, 4, 16, X1, TIMING_1920x1080_30,      171,  111,  60,  false },
+#if FEATURE_DEFERRED_DRAW
+    { 0x18,  512,  384, 2, 2, 16, XD, TIMING_1024x768_60,       43,   11,  32,  false },
+#endif
     // 16 colours
     { 0x21,  640,  480, 1, 1,  4, X2, TIMING_640x480_60,      139,   91,  48,  false },
     { 0x22,  800,  600, 1, 1,  4, X1, TIMING_800x600_60,      191,  131,  60,  false },
@@ -88,6 +89,7 @@ static const profile_t s_profiles[] = {
 };
 #undef X1
 #undef X2
+#undef XD
 
 #define NUM_PROFILES (sizeof(s_profiles) / sizeof(s_profiles[0]))
 
@@ -146,6 +148,7 @@ void handle_system_config(const uint8_t *payload, uint16_t len) {
     // 1. Stop video (on a frame boundary) before touching any FB pointers
     display_rp2350_stop();
     g_state.swap_pending = false;
+    deferred_init(NULL, 0);
 
     // 2. Reset arena and re-allocate all regions BEFORE restarting video,
     //    so the scanline callback always sees valid framebuffer pointers.
@@ -205,20 +208,15 @@ void handle_system_config(const uint8_t *payload, uint16_t len) {
 #endif
     }
 
+    // Queue for the commands that wait for VBLANK
+    if (prof->buffering == BUFFERING_SINGLE_DEFERRED) {
+        uint8_t *queue = arena_alloc(DEFERRED_QUEUE_SIZE_BYTES, 4);
+        if (!queue) { config_failed(); return; }
+        deferred_init(queue, DEFERRED_QUEUE_SIZE_BYTES);
+    }
+
     // 3. Now restart video with correct FB pointers in place
     if (!display_rp2350_apply_profile(prof)) { config_failed(); return; }
-
-#if FEATURE_DEFERRED_DRAW
-    // Allocate deferred draw queue for single-deferred profiles
-    if (prof->buffering == BUFFERING_SINGLE_DEFERRED) {
-        g_deferred_queue      = arena_alloc(DEFERRED_QUEUE_SIZE_BYTES, 4);
-        g_deferred_queue_size = DEFERRED_QUEUE_SIZE_BYTES;
-    } else {
-        g_deferred_queue      = NULL;
-        g_deferred_queue_size = 0;
-    }
-    g_deferred_queue_write = 0;
-#endif
 
 #if FEATURE_NAMED_VRAM
     vram_named_clear();
@@ -261,11 +259,7 @@ void handle_soft_reset(void) {
     g_fb_stride = g_fb_size = 0;
     target_init();
     vram_init(NULL, 0);
-#if FEATURE_DEFERRED_DRAW
-    g_deferred_queue      = NULL;
-    g_deferred_queue_size = 0;
-    g_deferred_queue_write = 0;
-#endif
+    deferred_init(NULL, 0);
 #if FEATURE_NAMED_VRAM
     vram_named_clear();
 #endif

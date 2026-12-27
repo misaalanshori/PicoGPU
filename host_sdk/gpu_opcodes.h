@@ -198,6 +198,7 @@
 #define GPU_CAP_SURFACES            (1u << 20)  // render targets, blended images
 #define GPU_CAP_AUDIO               (1u << 21)  // sound over HDMI
 #define GPU_CAP_LINK_CLOCK          (1u << 22)  // gpu_set_link_clock()
+#define GPU_CAP_DEFERRED_DRAW       (1u << 23)  // GPU_PROFILE_..._DEFERRED
 
 // =============================================================================
 // Transform flags for DRAW_VRAM_SPRITE (spec §7.2)

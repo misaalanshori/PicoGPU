@@ -7,6 +7,7 @@
 #include "../state/gpu_lock.h"
 #include "error_codes.h"
 #include "opcodes.h"
+#include "deferred.h"
 #include "dispatch.h"
 
 #include "pico.h"
@@ -98,6 +99,7 @@ bool __not_in_flash_func(packets_process)(void) {
 
         uint8_t tail[2];
         memcpy(tail, spi_slave_data(&t, pos + 4u + len, 2u, NULL), 2u);
+        deferred_prepare(op, (uint16_t)len);
         // A large payload that wraps is put together in the second half of the drawing
         // code's working memory. No command with more than SPI_SMALL bytes uses that; but
         // a script may be drawing on Core 1, so the lock comes first.

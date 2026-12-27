@@ -30,6 +30,7 @@
 #include "state/coprocessor_state.h"
 #include "hal/rp2350/display_rp2350.h"
 #include "transport/spi_slave.h"
+#include "protocol/deferred.h"
 #include "protocol/packets.h"
 #include "protocol/dispatch.h"
 #include "assets/vram.h"
@@ -299,6 +300,7 @@ int main(void) {
         // the CS interrupt and VBLANK set the event flag, so one that arrives
         // in between is not missed.
         bool busy = packets_process();
+        busy |= deferred_service();
 #if FEATURE_PAWN_VM
         busy |= vm_service() == VM_BUSY;
 #endif
