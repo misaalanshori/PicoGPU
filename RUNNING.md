@@ -241,7 +241,7 @@ power-up before it starts.
 GPU log, once it is ready (parts of the log can be missing, it never waits for the PC):
 
 ```
-[GPU]  v1.4.0  GPU_LOGGING=ON
+[GPU]  v1.5.0  GPU_LOGGING=ON
 [GPU] [main] Core 1 launched. GPU state = UNINITIALIZED. Waiting for SYSTEM_CONFIG.
 ```
 
@@ -249,10 +249,10 @@ ESP32 log:
 
 ```
 [DEMO] RESET complete, GPU ready: YES
-[DEMO] [LINK] Fastest error-free: write 40.0 MHz, read 26.7 MHz
+[DEMO] [LINK] Fastest error-free: write 80.0 MHz, read 26.7 MHz
 [DEMO] [LINK] Using: write 20.0 MHz, read 8.0 MHz
-[DEMO] Firmware version: 1.4.0
-[DEMO] Capabilities: 0x003DF867
+[DEMO] Firmware version: 1.5.0
+[DEMO] Capabilities: 0x007DF867
 ```
 
 The fastest clocks depend on your wires. 20 MHz or more for writing is good.

@@ -91,7 +91,7 @@ All features are enabled or disabled at compile time via `-D` flags in `platform
 | Flag | Default | Description |
 |---|---|---|
 | `CPU_SPEED_FAST` | `0` | `1` = 432 MHz @ 1.40 V (overclock). `0` = 384 MHz @ 1.30 V |
-| `SPI_MAX_HZ` | `40000000` | Fastest SPI clock accepted. Lower values protect better against ringing on long wires |
+| `SPI_MAX_HZ` | `40000000` | Fastest SPI clock until the host says something else with `gpu_set_link_clock()`, up to 80 MHz. Lower values protect better against ringing on long wires |
 | `GPU_LOG_COMMANDS` | `0` | Log every received command over USB serial (slow) |
 | `FEATURE_TARGET_RP2350` | `1` | RP2350 build — enables HSTX, hardware FPU paths |
 | `FEATURE_RGB565` | `1` | 16bpp profiles available |
@@ -217,7 +217,9 @@ main.c
 │   │   ├── graphics/primitives_fpu.c  — FPU: Bézier, gradient, Gouraud
 │   │   ├── graphics/blit.c            — BLIT_SPRITE, DRAW_VRAM_SPRITE
 │   │   ├── graphics/text.c            — Bitmap font rendering
+│   │   ├── graphics/image.c           — Scaled, turned, transparent images; letters
 │   │   ├── graphics/effects.c         — Pixel write pipeline (scissor, blend), dithering
+│   │   ├── graphics/packed.c          — 4, 2 and 1 bits per pixel, a word at a time
 │   │   ├── graphics/scissor.c         — Clip rect stack (depth 8)
 │   │   ├── graphics/region.c          — Copy, scroll, replace, tilemap
 │   │   ├── graphics/nine_patch.c      — 9-slice scalable panels
@@ -225,9 +227,10 @@ main.c
 │   │   ├── assets/vram_named.c        — Named slot table (64 entries)
 │   │   ├── assets/display_list.c      — Record/playback command lists
 │   │   ├── memory/profiles.c          — SYSTEM_CONFIG, arena partition
+│   │   ├── state/both_cores.c         — Shares the rows of a command with Core 1
 │   │   └── state/coprocessor_state.c  — Global GPU state
 │
-├── Core 1 — VBLANK interrupts only: buffer flips and the TE pin
+├── Core 1 — VBLANK interrupts (buffer flips, the TE pin), and half of every larger drawing command
 │
 └── DMA — hal/rp2350/dvi_scanout.c: whole frames to HSTX, no CPU involved
 ```
@@ -244,9 +247,33 @@ Every pixel written by a drawing command passes through this gate order in `effe
 5. Framebuffer write
 ```
 
-Dithering comes earlier: gradients compute colors with a fraction, and `effect_pack()` spreads the rounding error over a Bayer pattern. A color sent by the host is exact and is never changed.
+Dithering comes earlier: gradients compute colors with a fraction, and `effect_pack4()` spreads the rounding error over a Bayer pattern. A color sent by the host is exact and is never changed.
 
-**Fast path:** filled primitives write whole rows with `effect_fill_hspan()`, clipped and with the blend mode, but without chroma key. `FILL_SCREEN` overwrites everything.
+Hardly anything goes pixel by pixel, though. Commands put a row together and hand it to `effect_blit_row()`, `effect_pattern_row()` or `effect_fill_hspan()`, which clip it once and then work on whole 32-bit words. With a known color every blend mode is `pixel = (pixel & keep) ^ flip`. Filled primitives ignore the chroma key; `FILL_SCREEN` overwrites everything.
+
+`python sim/run.py` compares the results with simple versions that do go pixel by pixel, in every pixel format.
+
+### Speed
+
+Measured on a Pico 2 at 384 MHz with the benchmark of [PicoGPU_Demo](https://github.com/misaalanshori/PicoGPU_Demo) (`pio run -e benchmark`), in microseconds, from the first bit on the wire until the command is done:
+
+| | 320×240, 256 colors | 320×180, 65,536 colors | 640×480, 16 colors |
+|---|---:|---:|---:|
+| Fill the screen | 51 | 71 | 99 |
+| Gradient over the whole screen | 227 | 219 | 491 |
+| Scroll the whole screen | 304 | 341 | 1,124 |
+| Tile map over the whole screen, 16×16 tiles | 625 | 696 | 3,714 |
+| 30 letters, built-in font | 61 | 69 | 74 |
+| 30 letters with smooth edges | 427 | 394 | 804 |
+| Sprite, 64×64 | 39 | 40 | 54 |
+| Same, turned by 90° | 70 | 84 | 90 |
+| RGB565 picture, 64×64 | 97 | 51 | 255 |
+| Same, half transparent | 184 | 108 | 791 |
+| Same, scaled to 150×150 with smoothing | 1,837 | 1,511 | 2,709 |
+| Half transparent rectangle, 200×150 | 319 | 363 | 241 |
+| 84 small commands of a user interface | 2,064 | 1,804 | 3,303 |
+
+The time on the wire, here at 20 MHz, is included: 100 bytes take 40 µs.
 
 ### Video Output
 
@@ -304,7 +331,7 @@ Power-on / RESET / SOFT_RESET
 | Core | Role |
 |---|---|
 | **Core 0** | Command processing: drains SPI ring buffer, parses packets, routes opcodes, executes draw commands, manages MISO responses |
-| **Core 1** | Two interrupts per frame: flips buffers and raises TE when vertical blanking starts, lowers TE when it ends. Prepares sound packets. Runs scripts in parallel mode, otherwise asleep |
+| **Core 1** | Two interrupts per frame: flips buffers and raises TE when vertical blanking starts, lowers TE when it ends. Prepares sound packets. Draws together with Core 0 (`state/both_cores.c`): both take the next few rows of a command until none is left. Runs scripts in parallel mode |
 
 `SWAP_BUFFERS` and `END_FRAME` set `g_state.swap_pending`; Core 1 flips the pointers at the next VBLANK. Until then, commands that draw wait, so the frame about to be shown is never overwritten.
 
