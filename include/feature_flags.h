@@ -173,9 +173,9 @@
 // =============================================================================
 // Arena Sizing
 // =============================================================================
-#define ARENA_OVERHEAD_BYTES (57u * 1024u)   // 57 KB: USB stack + pico_hdmi + stacks + other BSS
+#define ARENA_OVERHEAD_BYTES (46u * 1024u)   // USB stack, SPI ring, working memory, code in RAM, stacks
 #define TOTAL_SRAM_BYTES     (520u * 1024u)   // RP2350 (SRAM0-5)
-#define ARENA_MAX_BYTES      (TOTAL_SRAM_BYTES - ARENA_OVERHEAD_BYTES)  // 463 KB available
+#define ARENA_MAX_BYTES      (TOTAL_SRAM_BYTES - ARENA_OVERHEAD_BYTES)  // 474 KB available
 
 // Seconds to wait for a serial monitor after power-on, to see the log of the start
 #ifndef GPU_LOG_WAIT_S

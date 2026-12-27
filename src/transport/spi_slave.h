@@ -36,9 +36,12 @@ void spi_slave_ready(void);
 // Oldest unprocessed command transaction, or false if there is none.
 bool spi_slave_next(spi_txn_t *out);
 
-// Bytes [offset, offset+len) of a transaction, contiguous in memory. Copies
-// into an internal buffer only when the range wraps around the ring.
-const uint8_t *spi_slave_data(const spi_txn_t *t, uint32_t offset, uint32_t len);
+// Bytes [offset, offset+len) of a transaction, contiguous in memory. If they wrap
+// around the end of the ring they are copied to `to`, or, up to SPI_SMALL bytes, into an
+// internal buffer if that is NULL.
+#define SPI_SMALL 128u
+bool spi_slave_wraps(const spi_txn_t *t, uint32_t offset, uint32_t len);
+const uint8_t *spi_slave_data(const spi_txn_t *t, uint32_t offset, uint32_t len, uint8_t *to);
 
 // Prepare a response for the host's next CS window. Only valid while the
 // current transaction is held.

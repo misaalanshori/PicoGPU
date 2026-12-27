@@ -6,7 +6,12 @@
 #include "error_codes.h"
 #include "opcodes.h"
 
+// Next to Core 1's stack, of whose 4 KB it uses the upper half
+#ifdef __arm__
+uint16_t      __attribute__((section(".scratch_x.palette"))) g_palette[PALETTE_COLORS];
+#else
 uint16_t      g_palette[PALETTE_COLORS];
+#endif
 palette_map_t g_palette_map;
 
 // From 0-255 per channel, rounded to the nearest

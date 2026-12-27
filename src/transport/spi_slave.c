@@ -51,15 +51,15 @@ static uint load_program(const uint16_t *ins, uint8_t len) {
 #define RING_MASK (RING_SIZE - 1u)
 _Static_assert(RING_SIZE >= SPI_MAX_PACKET + 2048u, "ring must hold a full packet on top of a backlog");
 
-static uint8_t s_ring[RING_SIZE] __attribute__((aligned(RING_SIZE)));
-static uint8_t s_unwrap[SPI_MAX_PAYLOAD];  // scratch for payloads that wrap
+static uint8_t s_ring[RING_SIZE] __attribute__((aligned(RING_SIZE), section(".spi_ring")));  // tools/memory_map.py
+static uint8_t s_unwrap[SPI_SMALL];  // for small pieces that wrap
 
 static uint s_dma_rx, s_dma_tx;
 static uint8_t s_tx_buf[264];
 
 // Transaction queue: produced by the CS interrupt, consumed by the main loop.
-#define TXN_SLOTS 256u
-static spi_txn_t         s_txns[TXN_SLOTS];
+#define TXN_SLOTS 128u
+static spi_txn_t         __scratch_x("spi") s_txns[TXN_SLOTS];
 static volatile uint32_t s_txn_in, s_txn_out;
 static volatile uint32_t s_read;      // ring offset of the oldest unconsumed byte
 static uint32_t          s_boundary;  // ring offset where the next transaction starts
@@ -154,14 +154,17 @@ bool __not_in_flash_func(spi_slave_next)(spi_txn_t *out) {
     return true;
 }
 
-const uint8_t *__not_in_flash_func(spi_slave_data)(const spi_txn_t *t, uint32_t offset, uint32_t len) {
+const uint8_t *__not_in_flash_func(spi_slave_data)(const spi_txn_t *t, uint32_t offset, uint32_t len, uint8_t *to) {
     const uint32_t at = (t->start + offset) & RING_MASK;
     if (at + len <= RING_SIZE) return &s_ring[at];
     const uint32_t first = RING_SIZE - at;
-    memcpy(s_unwrap, &s_ring[at], first);
-    memcpy(s_unwrap + first, s_ring, len - first);
-    return s_unwrap;
+    if (!to) to = s_unwrap;
+    memcpy(to, &s_ring[at], first);
+    memcpy(to + first, s_ring, len - first);
+    return to;
 }
+
+bool __not_in_flash_func(spi_slave_wraps)(const spi_txn_t *t, uint32_t offset, uint32_t len) { return ((t->start + offset) & RING_MASK) + len > RING_SIZE; }
 
 void spi_slave_respond(const uint8_t *data, uint32_t len) {
     if (len > sizeof(s_tx_buf)) len = sizeof(s_tx_buf);

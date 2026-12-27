@@ -502,6 +502,10 @@ uint8_t dispatch_script_command(uint8_t opcode, const uint8_t *payload, uint16_t
 
 void dispatch_host_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
     gpu_lock();
+    dispatch_locked_command(opcode, payload, len);
+}
+
+void dispatch_locked_command(uint8_t opcode, const uint8_t *payload, uint16_t len) {
 #if FEATURE_PAWN_VM
     // Queries do not draw; while a script draws, they are the common case.
     if (opcode < OP_GET_STATUS) use_state_of(false);

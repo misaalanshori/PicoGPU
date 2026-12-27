@@ -1,6 +1,9 @@
 #include "packets.h"
 #include "../transport/spi_slave.h"
+#include "../graphics/effects.h"
+#include "../state/both_cores.h"
 #include "../state/coprocessor_state.h"
+#include "../state/gpu_lock.h"
 #include "error_codes.h"
 #include "opcodes.h"
 #include "dispatch.h"
@@ -12,7 +15,7 @@
 // ---------------------------------------------------------------------------
 // CRC-16/CCITT  (poly 0x1021, init 0xFFFF, no reflection, no final XOR)
 // ---------------------------------------------------------------------------
-static uint16_t g_crc_table[256];
+static uint16_t __scratch_x("crc") g_crc_table[256];
 
 void packets_init(void) {
     for (uint32_t i = 0; i < 256u; i++) {
@@ -79,7 +82,7 @@ bool __not_in_flash_func(packets_process)(void) {
     while (pos < t.len) {
         const uint32_t left = t.len - pos;
         uint8_t hdr[4] = { 0 };
-        memcpy(hdr, spi_slave_data(&t, pos, left < 4u ? left : 4u), left < 4u ? left : 4u);
+        memcpy(hdr, spi_slave_data(&t, pos, left < 4u ? left : 4u, NULL), left < 4u ? left : 4u);
         if (hdr[0] != SPI_SYNC_BYTE) {
             if (hdr[0] != 0u) damaged();
             break;
@@ -92,14 +95,22 @@ bool __not_in_flash_func(packets_process)(void) {
         if (left < len + 6u) { damaged(); break; }
 
         uint8_t tail[2];
-        memcpy(tail, spi_slave_data(&t, pos + 4u + len, 2u), 2u);
-        const uint8_t *payload = spi_slave_data(&t, pos + 4u, len);
+        memcpy(tail, spi_slave_data(&t, pos + 4u + len, 2u, NULL), 2u);
+        // A large payload that wraps is put together in the second half of the drawing
+        // code's working memory. No command with more than SPI_SMALL bytes uses that; but
+        // a script may be drawing on Core 1, so the lock comes first.
+        const bool large = len > SPI_SMALL && spi_slave_wraps(&t, pos + 4u, len);
+        if (large) gpu_lock();
+        _Static_assert(ROW_MEMORY >= SPI_MAX_PAYLOAD, "a payload fits");
+        const uint8_t *payload = spi_slave_data(&t, pos + 4u, len, large ? (uint8_t *)g_draw_scratch + ROW_MEMORY : NULL);
         const uint16_t crc = crc16_block(crc16_block(0xFFFFu, &hdr[1], 3u), payload, len);
         if (crc != ((uint16_t)tail[0] | (uint16_t)tail[1] << 8u)) {
+            if (large) gpu_unlock();
             damaged();
             break;
         }
-        dispatch_host_command(op, payload, (uint16_t)len);
+        if (large) dispatch_locked_command(op, payload, (uint16_t)len);
+        else       dispatch_host_command(op, payload, (uint16_t)len);
         pos += len + 6u;
     }
 

@@ -12,6 +12,9 @@ void dispatch_init(void);
 // to the handler, update the status. For every valid CRC-checked packet.
 void dispatch_host_command(uint8_t opcode, const uint8_t *payload, uint16_t len);
 
+// The same if the caller has the GPU lock already. It is released here.
+void dispatch_locked_command(uint8_t opcode, const uint8_t *payload, uint16_t len);
+
 // Execute a command from a script, with the script's own clip, blend, dither
 // and transparency settings. Returns its error code; the host's status is
 // untouched. The caller holds the GPU lock.
