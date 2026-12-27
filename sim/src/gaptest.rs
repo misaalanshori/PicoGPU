@@ -110,6 +110,18 @@ fn events(g: &mut Gpu, h: &mut Host) -> String {
     g.k.cmd(0x21, &[]);
     let e = g.events();
     g.check(e == [(4, 0x210A)], format!("and later: {:x?}", e));
+    // A host that rarely asks: frames make room, and what got lost is counted
+    for i in 0..40 {
+        g.k.cmd(0x12, &[]); g.k.cmd(0x13, &[]);
+        if i == 30 { g.k.cmd(0xFD, &[]) }
+    }
+    g.k.cmd(0xFC, &[]);
+    g.status();
+    let e = g.events();
+    let count = |t: u8| e.iter().filter(|e| e.0 == t).count() as u32;
+    let lost = e.iter().find(|e| e.0 == 0xFF).map_or(0, |e| e.1);
+    g.check(e.len() == 16 && count(0xFF) == 1 && e.contains(&(4, 0xFD01)) && e.contains(&(4, 0xFC01)) && count(1) + 2 + lost == 42,
+        format!("40 frames and two mistakes: {} frames, {} lost, {:x?}", count(1), lost, e));
     // "No such name" is an answer, not a mistake; what works is not reported
     let mut r = [0u8; 4];
     (g.k.query)(0x82, hash("nobody").to_le_bytes().as_ptr(), 4, r.as_mut_ptr(), 4);

@@ -13,7 +13,6 @@
 // ---------------------------------------------------------------------------
 static gpu_event_t s_buf[EVENT_BUFFER_CAPACITY];
 static uint8_t     s_head  = 0;   // index of oldest entry (read head)
-static uint8_t     s_tail  = 0;   // index of next write slot
 static uint8_t     s_count = 0;   // number of valid entries
 static critical_section_t s_lock; // scripts on Core 1 push events too
 
@@ -31,37 +30,42 @@ void event_buffer_init(void) {
     if (!critical_section_is_initialized(&s_lock)) critical_section_init(&s_lock);
     memset(s_buf, 0, sizeof(s_buf));
     s_head  = 0;
-    s_tail  = 0;
     s_count = 0;
+}
+
+static gpu_event_t *entry(uint8_t i) { return &s_buf[(s_head + i) & (EVENT_BUFFER_CAPACITY - 1u)]; }
+
+// The oldest event of this type, s_count if there is none
+static uint8_t find(uint8_t type) {
+    uint8_t i = 0;
+    while (i < s_count && entry(i)->event_type != type) i++;
+    return i;
+}
+
+static void append(uint8_t type, uint8_t flags, uint32_t payload) {
+    *entry(s_count++) = (gpu_event_t){ .event_type = type, .flags = flags, .timestamp_ms = now_ms(), .payload = payload };
+}
+
+static void drop(uint8_t i) {
+    for (; i + 1u < s_count; i++) *entry(i) = *entry(i + 1u);
+    s_count--;
 }
 
 static void push(uint8_t type, uint8_t flags, uint32_t payload) {
     if (s_count >= EVENT_BUFFER_CAPACITY) {
-        // Buffer full (s_head == s_tail): the oldest entry is dropped and the
-        // sentinel takes its slot, becoming the newest entry. Both indices move
-        // so that they stay equal, which is what "full" means.
-        gpu_event_t overflow = {
-            .event_type   = EVT_BUFFER_OVERFLOW,
-            .flags        = 0,
-            .timestamp_ms = now_ms(),
-            .payload      = 0,
-        };
-        s_buf[s_head] = overflow;
-        s_head = (s_head + 1u) & (EVENT_BUFFER_CAPACITY - 1u);
-        s_tail = s_head;
-        // count stays at capacity
-        return;
+        // One entry counts what gets lost
+        if (find(EVT_BUFFER_OVERFLOW) == s_count) {
+            const uint8_t frame = find(EVT_FRAME_COMPLETE);
+            drop(frame < s_count ? frame : 0);
+            append(EVT_BUFFER_OVERFLOW, 0, 1);
+        }
+        // Frames come 60 times per second. They make room for everything else.
+        const uint8_t frame = type == EVT_FRAME_COMPLETE ? s_count : find(EVT_FRAME_COMPLETE);
+        if (frame < s_count) drop(frame);
+        entry(find(EVT_BUFFER_OVERFLOW))->payload++;
+        if (s_count >= EVENT_BUFFER_CAPACITY) return;
     }
-
-    gpu_event_t ev = {
-        .event_type   = type,
-        .flags        = flags,
-        .timestamp_ms = now_ms(),
-        .payload      = payload,
-    };
-    s_buf[s_tail] = ev;
-    s_tail  = (s_tail  + 1u) & (EVENT_BUFFER_CAPACITY - 1u);
-    s_count++;
+    append(type, flags, payload);
 }
 
 void event_buffer_push_flagged(uint8_t type, uint8_t flags, uint32_t payload) {

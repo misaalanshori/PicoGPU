@@ -1,19 +1,19 @@
 #pragma once
 // event_buffer.h — Unsolicited GPU event ring buffer (spec §5.5, TIP §7 Phase 2 item 7)
 // 16-entry circular ring; events are pushed by firmware, drained by GET_EVENTS (0xE9).
-// If the buffer is full when a new event arrives, the oldest entry is dropped and
-// an EVT_BUFFER_OVERFLOW sentinel is written in its place.
+// When it is full, new events are lost, except that EVT_FRAME_COMPLETE makes room for the
+// others. An EVT_BUFFER_OVERFLOW entry says how many were lost.
 
 #include <stdint.h>
 
 // ---------------------------------------------------------------------------
 // Event type codes (spec §5.5 GET_EVENTS table)
 // ---------------------------------------------------------------------------
-#define EVT_FRAME_COMPLETE    0x01u  // Pushed on every END_FRAME
+#define EVT_FRAME_COMPLETE    0x01u  // After every END_FRAME, when the frame has been drawn
 #define EVT_VM_PROC_DONE      0x02u  // VM procedure execution finished
 #define EVT_VRAM_NEARLY_FULL  0x03u  // Less than 20% of VRAM is free now; payload: bytes
 #define EVT_ERROR             0x04u  // A command or a script has failed; payload byte 0: ERR_*
-#define EVT_BUFFER_OVERFLOW   0xFFu  // Sentinel: events were dropped
+#define EVT_BUFFER_OVERFLOW   0xFFu  // Events were lost; payload: how many
 
 // EVT_VM_PROC_DONE: the trigger of schedule <payload> was skipped, because the
 // procedure was still busy with the previous one.
@@ -39,9 +39,7 @@ typedef struct {
 // Reset the event ring to empty.
 void event_buffer_init(void);
 
-// Push an event. If the buffer is full, the oldest entry is replaced with an
-// EVT_BUFFER_OVERFLOW sentinel and the new event is discarded (drop-oldest policy).
-// Safe from either core, not from interrupts.
+// Push an event. Safe from either core, not from interrupts.
 void event_buffer_push(uint8_t type, uint32_t payload);
 
 // EVT_ERROR for a command of the host: ERR_*, the opcode (0 for a damaged packet) and,
