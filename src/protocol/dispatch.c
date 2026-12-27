@@ -518,7 +518,7 @@ static void execute(uint8_t opcode, const uint8_t *payload, uint16_t len);
 // Which commands take how long, once a second. A drawing primitive counts under its own
 // number + 0x100. "beam": waiting until the display is elsewhere (IMAGE_NO_TEAR).
 uint32_t g_beam_us;
-#define KINDS 48u  // of commands in one second; next to Core 1's stack, as other memory is full
+#define KINDS 28u  // of commands in one second; next to Core 1's stack, as other memory is full
 typedef struct { uint32_t us; uint16_t count, what; } kind_time_t;
 static kind_time_t __scratch_x("times") s_times[KINDS];
 static void log_times(uint8_t opcode, const uint8_t *payload, uint16_t len, uint32_t us) {
