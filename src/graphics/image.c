@@ -456,17 +456,31 @@ static inline uint32_t neighbour(int32_t pos, int *side) {
 
 // Pixels from, from + 1, ... of a row that starts at (u, v) in the image
 static void fetch(const image_t *m, bool smooth, int32_t u, int32_t v, int32_t ux, int32_t vx, int n, uint16_t *color, uint8_t *alpha) {
-    const bool plain = smooth && m->format == PIXEL_FORMAT_RGB565;
+    const bool plain = smooth && (m->format == PIXEL_FORMAT_RGB565 || m->format == IMAGE_FORMAT_RGB565A8) && m->w > 2 && m->h > 2;
+    const uint8_t *const alphas = m->format == IMAGE_FORMAT_RGB565A8 ? m->alpha : NULL;
+    const int alpha_stride = (int)(m->stride / 2u);
     for (int i = 0; i < n; i++, u = advance(u, ux, 1), v = advance(v, vx, 1)) {
-        if (plain && (uint32_t)((u >> 16) - 1) < (uint32_t)(m->w - 2) && (uint32_t)((v >> 16) - 1) < (uint32_t)(m->h - 2) && m->w > 2 && m->h > 2) {
+        if (plain && (uint32_t)((u >> 16) - 1) < (uint32_t)(m->w - 2) && (uint32_t)((v >> 16) - 1) < (uint32_t)(m->h - 2)) {
             // Not at the edge: the usual case
             int side_x, side_y;
             const uint32_t wx = neighbour(u, &side_x), wy = neighbour(v, &side_y);
+            alpha[i] = 255;
+            if (alphas) {
+                const uint8_t *const pa = alphas + (v >> 16) * alpha_stride + (u >> 16);
+                const uint32_t a = pa[0];
+                uint32_t ah = pa[side_x], ad = pa[side_y * alpha_stride];
+                if ((a & ah & ad) != 255u) {
+                    if ((a | ah | ad) == 0u) { alpha[i] = 0; continue; }
+                    const uint32_t fx = (uint32_t)u >> 8 & 0xFFu, fy = (uint32_t)v >> 8 & 0xFFu;
+                    if (ah != a) { const uint32_t part = (side_x < 0 ? 0x7Fu - fx : fx - 0x80u) * 2u; ah = (ah * part + a * (0x100u - part)) >> 8; }
+                    if (ad != a) { const uint32_t part = (side_y < 0 ? 0x7Fu - fy : fy - 0x80u) * 2u; ad = (ad * part + a * (0x100u - part)) >> 8; }
+                    alpha[i] = (uint8_t)((ah + ad) >> 1);
+                }
+            }
             const uint16_t *const px = (const uint16_t *)(const void *)(m->px + (uint32_t)(v >> 16) * m->stride) + (u >> 16);
             const uint32_t s = spread(px[0]);
             const uint32_t h = mix(spread(px[side_x]), s, wx), d = mix(spread(*(const uint16_t *)(const void *)((const uint8_t *)px + side_y * (int)m->stride)), s, wy);
             color[i] = pack((h + d) >> 1 & SPREAD);
-            alpha[i] = 255;
             continue;
         }
         source_t x = locate(u), y = locate(v);
