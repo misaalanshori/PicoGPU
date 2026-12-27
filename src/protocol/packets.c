@@ -5,6 +5,8 @@
 #include "opcodes.h"
 #include "dispatch.h"
 
+#include "pico.h"
+
 #include <string.h>
 
 // ---------------------------------------------------------------------------
@@ -62,7 +64,7 @@ static void damaged(void) {
 
 uint32_t packets_damaged(void) { return s_damaged; }
 
-bool packets_process(void) {
+bool __not_in_flash_func(packets_process)(void) {
     spi_txn_t t;
     if (!spi_slave_next(&t)) return false;
 

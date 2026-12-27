@@ -89,7 +89,7 @@ bool scissor_test(int16_t x, int16_t y) {
            (y >= c->y) && (y < c->y + c->h);
 }
 
-bool scissor_clip_hspan(int16_t *x0, int16_t *x1, int16_t y) {
+FAST_CODE bool scissor_clip_hspan(int16_t *x0, int16_t *x1, int16_t y) {
     if (s_depth == 0) return true;  // no clip; caller uses x0/x1 unchanged
     const clip_rect_t *c = &s_stack[s_depth - 1];
 
@@ -102,7 +102,7 @@ bool scissor_clip_hspan(int16_t *x0, int16_t *x1, int16_t y) {
     return (*x0 <= *x1);
 }
 
-bool clip_box(int x, int y, int w, int h, box_t *b) {
+FAST_CODE bool clip_box(int x, int y, int w, int h, box_t *b) {
     *b = (box_t){ x > 0 ? x : 0, y > 0 ? y : 0, x + w, y + h };
     if (b->x1 > g_fb_width)  b->x1 = g_fb_width;
     if (b->y1 > g_fb_height) b->y1 = g_fb_height;

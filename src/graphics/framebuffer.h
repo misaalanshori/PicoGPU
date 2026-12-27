@@ -4,6 +4,14 @@
 
 #include <stdint.h>
 
+// In RAM, for small functions that many others use: see tools/memory_map.py. About
+// 8 KB are free for this.
+#ifdef __arm__
+#define FAST_CODE __attribute__((noinline, section(".time_critical.draw")))
+#else
+#define FAST_CODE
+#endif
+
 // In double-buffer mode: g_fb_back = draw target, g_fb_front = scanout source.
 // In single-buffer mode: both point to the same allocation.
 extern uint8_t  *g_fb_back;     // Core 0 draws here

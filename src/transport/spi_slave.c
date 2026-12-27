@@ -145,14 +145,14 @@ static void __not_in_flash_func(on_cs_rise)(void) {
     try_release();
 }
 
-bool spi_slave_next(spi_txn_t *out) {
+bool __not_in_flash_func(spi_slave_next)(spi_txn_t *out) {
     if (s_txn_out == s_txn_in) return false;
     __dmb();
     *out = s_txns[s_txn_out % TXN_SLOTS];
     return true;
 }
 
-const uint8_t *spi_slave_data(const spi_txn_t *t, uint32_t offset, uint32_t len) {
+const uint8_t *__not_in_flash_func(spi_slave_data)(const spi_txn_t *t, uint32_t offset, uint32_t len) {
     const uint32_t at = (t->start + offset) & RING_MASK;
     if (at + len <= RING_SIZE) return &s_ring[at];
     const uint32_t first = RING_SIZE - at;
@@ -184,7 +184,7 @@ void spi_slave_respond(const uint8_t *data, uint32_t len) {
     s_response_armed = true;
 }
 
-void spi_slave_finish(const spi_txn_t *t) {
+void __not_in_flash_func(spi_slave_finish)(const spi_txn_t *t) {
     const uint32_t irq = save_and_disable_interrupts();
     s_read = (t->start + t->len) & RING_MASK;
     s_txn_out++;

@@ -37,7 +37,7 @@ void packed_load(const uint8_t *row, uint32_t x, uint8_t *to, uint32_t n) {
     for (; n; n--, x++) *to++ = (uint8_t)packed_get(row, x);
 }
 
-void packed_store(uint8_t *row, uint32_t x, const uint8_t *from, uint32_t n) {
+FAST_CODE void packed_store(uint8_t *row, uint32_t x, const uint8_t *from, uint32_t n) {
     const uint32_t bpp = g_fb_bpp, per_byte = 8u / bpp;
     for (; n && x % per_byte; n--, x++) packed_put(row, x, *from++);
     uint8_t *p = row + x / per_byte;

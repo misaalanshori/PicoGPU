@@ -11,7 +11,12 @@ typedef uint32_t __attribute__((may_alias))             word_t;
 typedef uint32_t __attribute__((may_alias, aligned(1))) uword_t;
 
 // Without this GCC turns the loops into calls to the functions they implement
+// In RAM on the chip, because everything uses them: see tools/memory_map.py
+#ifdef __arm__
+#define FAST_MEM __attribute__((used, optimize("O2", "no-tree-loop-distribute-patterns"), section(".time_critical.mem")))
+#else
 #define FAST_MEM __attribute__((used, optimize("O2", "no-tree-loop-distribute-patterns")))
+#endif
 
 FAST_MEM void *memset(void *dst, int value, size_t n) {
     uint8_t *d = dst;
