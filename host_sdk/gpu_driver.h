@@ -94,6 +94,7 @@ typedef uint8_t *(*gpu_batch_send_t)(uint8_t *buf, uint32_t len);
 // size: at most GPU_BATCH_MAX. send: NULL uses the gpu_hal_* functions.
 void gpu_batch_begin(uint8_t *buf, uint32_t size, gpu_batch_send_t send);
 void gpu_batch_flush(void);
+uint32_t gpu_batch_used(void);  // bytes that wait to be sent
 void gpu_batch_end(void);
 
 // =============================================================================

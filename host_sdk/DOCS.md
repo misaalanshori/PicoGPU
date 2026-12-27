@@ -463,7 +463,7 @@ gpu_set_pixel_format(GPU_PIXEL_FORMAT_RGB332);
 BUSY tells the host whether it may start a transaction.
 
 - **BUSY rises in hardware as soon as CS falls**, so it is HIGH during and directly after every packet. There is no moment at which a host that checks BUSY can get ahead of the GPU.
-- **BUSY falls** once the GPU can take another maximum-size packet, usually within a few microseconds. After a query it falls when the response is ready; after `SYSTEM_CONFIG` or `SOFT_RESET`, when that has finished.
+- **BUSY falls** once the GPU can take another maximum-size packet, usually within a few microseconds. Of a transfer with many commands (section 8.4) it does not have to finish all of them first (firmware 1.7.1 or newer). After a query it falls when the response is ready; after `SYSTEM_CONFIG` or `SOFT_RESET`, when that has finished.
 - It is also HIGH while the GPU boots and from the falling edge of RESET until the reset is done.
 
 Never start a transaction while BUSY is HIGH. The SDK's `gpu_send_command()` waits (30 s safety limit) before asserting CS, so you do not normally poll BUSY yourself.
@@ -506,6 +506,7 @@ When the host sends `SYSTEM_CONFIG`, BUSY goes HIGH for the full duration of the
 ```c
 void gpu_batch_begin(uint8_t *buf, uint32_t size, gpu_batch_send_t send);
 void gpu_batch_flush(void);
+uint32_t gpu_batch_used(void);   // bytes that wait to be sent
 void gpu_batch_end(void);
 ```
 
@@ -520,6 +521,7 @@ gpu_batch_flush();                       // nothing appears before this
 
 - Queries and `gpu_system_config()` send what has been collected first, so their answers are right.
 - `size` is at most `GPU_BATCH_MAX` (4102) bytes. A command that is longer than the buffer is sent on its own.
+- The GPU starts on a transfer when it has arrived completely, and it accepts the next one while it has less than about 4 KB to do. So for a picture of many commands, flush now and then instead of only when the buffer is full: `if (gpu_batch_used() > 1024) gpu_batch_flush();`. The GPU begins earlier and never runs out of work.
 - If a transfer is damaged on the wire, **the rest of its commands is lost**, not only one. `gpu_get_link_errors()` ([section 18.8](#188-damaged-transfers)) tells whether that happened.
 - `send` can start a DMA transfer and return a second buffer, so the host computes while the bytes go out. With `len = 0` it must wait until everything has been sent. `PicoGPU_LVGL_Driver/src/port/lv_picogpu_esp32.c` does this for the ESP32-S3.
 

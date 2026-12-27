@@ -8,7 +8,9 @@
 // =============================================================================
 // CRC-16/CCITT (poly 0x1021, init 0xFFFF) — matches firmware packets.c
 // =============================================================================
-static uint16_t s_crc_table[256];
+// Table k tells what a byte does to the CRC when k more bytes follow it, so that four
+// bytes can be taken at a time. They need 2 KB of RAM.
+static uint16_t s_crc_table[4][256];
 static bool     s_crc_ready = false;
 
 static void crc16_init_table(void) {
@@ -17,15 +19,52 @@ static void crc16_init_table(void) {
         for (int j = 0; j < 8; j++) {
             crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
         }
-        s_crc_table[i] = crc;
+        s_crc_table[0][i] = crc;
+    }
+    for (int k = 1; k < 4; k++) {
+        for (int i = 0; i < 256; i++) {
+            const uint16_t c = s_crc_table[k - 1][i];
+            s_crc_table[k][i] = (uint16_t)((c << 8) ^ s_crc_table[0][c >> 8]);
+        }
     }
     s_crc_ready = true;
 }
 
-static uint16_t crc16_add(uint16_t crc, const uint8_t *data, uint32_t len) {
+#define CRC_BYTE(crc, byte)  (uint16_t)(((crc) << 8) ^ s_crc_table[0][((crc) >> 8) ^ (byte)])
+#define CRC_WORD(crc, w)     (s_crc_table[3][((crc) >> 8) ^ ((w) & 255u)] ^ s_crc_table[2][((crc) & 255u) ^ ((w) >> 8 & 255u)] ^ \
+                              s_crc_table[1][(w) >> 16 & 255u] ^ s_crc_table[0][(w) >> 24])
+
+// Copies too, unless `to` is NULL: reading the data once is enough
+static uint16_t crc16_copy(uint16_t crc, uint8_t *to, const uint8_t *data, uint32_t len) {
     if (!s_crc_ready) crc16_init_table();
-    while (len--) crc = (uint16_t)((crc << 8) ^ s_crc_table[(crc >> 8) ^ *data++]);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    typedef uint32_t __attribute__((may_alias)) word_t;
+    for (; len > 0 && ((uintptr_t)data & 3u); len--, data++) {
+        if (to) *to++ = *data;
+        crc = CRC_BYTE(crc, *data);
+    }
+    if (to) {
+        for (; len >= 4; len -= 4, data += 4, to += 4) {
+            const uint32_t w = *(const word_t *)(const void *)data;
+            memcpy(to, &w, 4);
+            crc = CRC_WORD(crc, w);
+        }
+    } else {
+        for (; len >= 4; len -= 4, data += 4) {
+            const uint32_t w = *(const word_t *)(const void *)data;
+            crc = CRC_WORD(crc, w);
+        }
+    }
+#endif
+    for (; len > 0; len--, data++) {
+        if (to) *to++ = *data;
+        crc = CRC_BYTE(crc, *data);
+    }
     return crc;
+}
+
+static uint16_t crc16_add(uint16_t crc, const uint8_t *data, uint32_t len) {
+    return crc16_copy(crc, NULL, data, len);
 }
 
 // =============================================================================
@@ -82,6 +121,8 @@ void gpu_batch_flush(void) {
     }
 }
 
+uint32_t gpu_batch_used(void) { return s_batch.buf ? s_batch.used : 0; }
+
 // Everything collected so far is with the GPU
 static void batch_sync(void) {
     if (!s_batch.buf) return;
@@ -121,9 +162,9 @@ static void send_packet(uint8_t opcode, const uint8_t *head, uint32_t head_len,
         p[1] = opcode;
         p[2] = (uint8_t)(head_len + body_len);
         p[3] = (uint8_t)((head_len + body_len) >> 8);
-        if (head_len) memcpy(p + 4, head, head_len);
-        if (body_len) memcpy(p + 4 + head_len, body, body_len);
-        const uint16_t c = crc16_add(0xFFFF, p + 1, total - 3u);
+        uint16_t c = crc16_add(0xFFFF, p + 1, 3);
+        c = crc16_copy(c, p + 4, head, head_len);
+        c = crc16_copy(c, p + 4 + head_len, body, body_len);
         p[total - 2u] = (uint8_t)c;
         p[total - 1u] = (uint8_t)(c >> 8);
         s_batch.used += total;
