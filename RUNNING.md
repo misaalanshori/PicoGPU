@@ -233,16 +233,16 @@ pio device monitor -p COM10 -b 115200
 pio device monitor -p COM7
 ```
 
-The logs are optional. Without a monitor on its port, the GPU waits 6 s after
-power-up before it starts.
+The logs are optional and can be opened at any time.
 
 ### What you should see
 
-GPU log, once it is ready (parts of the log can be missing, it never waits for the PC):
+GPU log: a summary when you open the port, then what happens from there on:
 
 ```
-[GPU]  v1.5.0  GPU_LOGGING=ON
-[GPU] [main] Core 1 launched. GPU state = UNINITIALIZED. Waiting for SYSTEM_CONFIG.
+[GPU] PicoGPU 1.6.0, running for 12 s
+[GPU] profile 0x02: 640x480, 8 bits per pixel; 131072 bytes of VRAM
+[GPU] 0 damaged packets so far
 ```
 
 ESP32 log:

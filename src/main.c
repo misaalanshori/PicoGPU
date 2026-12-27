@@ -18,7 +18,8 @@
 //   stdio_usb_init() is called after hw_init_clocks(): a USB controller whose
 //   clock is switched while a computer talks to it can stop answering for good.
 //   clk_usb comes from pll_sys, as pll_usb is repurposed for HSTX.
-//   Boot waits up to 6 s for a serial monitor and continues once one connects.
+//   Boot does not wait for a serial monitor. One that is opened later gets a
+//   summary first (greet_monitor); GPU_LOG_WAIT_S is for the log of the start.
 //   All GPU_LOG() calls are on Core 0, outside interrupt context.
 
 #include "feature_flags.h"
@@ -31,6 +32,8 @@
 #include "transport/spi_slave.h"
 #include "protocol/packets.h"
 #include "protocol/dispatch.h"
+#include "assets/vram.h"
+#include "graphics/target.h"
 #include "state/gpu_lock.h"
 #include "state/both_cores.h"
 #include "state/hang.h"
@@ -215,6 +218,28 @@ static void hw_init_all(void) {
 }
 
 // =============================================================================
+// Whoever opens a serial monitor, at any time, learns first what is going on
+// =============================================================================
+static void greet_monitor(void) {
+#ifdef GPU_LOGGING_ENABLED
+    static uint32_t s_since;  // when it was opened; 1 = has been greeted
+    if (!stdio_usb_connected()) { s_since = 0; return; }
+    if (s_since == 0) s_since = time_us_32() | 2u;
+    // The first moments get lost on the way
+    if (s_since == 1u || time_us_32() - s_since < 200000u) return;
+    s_since = 1u;
+    GPU_LOG("PicoGPU %d.%d.%d, running for %lu s", GPU_VERSION_MAJOR, GPU_VERSION_MINOR, GPU_VERSION_PATCH, (unsigned long)(time_us_64() / 1000000u));
+    if (g_state.state == GPU_STATE_ACTIVE) {
+        GPU_LOG("profile 0x%02X: %ux%u, %u bits per pixel; %lu bytes of VRAM", g_state.active_profile_id, target_screen_width(),
+                target_screen_height(), target_screen_bpp(), (unsigned long)g_vram_size);
+    } else {
+        GPU_LOG("waiting for the host to choose a profile (SYSTEM_CONFIG)");
+    }
+    GPU_LOG("%lu damaged packets so far", (unsigned long)packets_damaged());
+#endif
+}
+
+// =============================================================================
 // main
 // =============================================================================
 int main(void) {
@@ -231,22 +256,10 @@ int main(void) {
     // hw_init_all(), so that the wait below and all boot logs are visible.
     stdio_usb_init();
 
-#ifdef GPU_LOGGING_ENABLED
-    // Give a serial monitor up to 6 s to connect so the boot log is not lost.
-    // Continues as soon as one does; skipped after a watchdog reset.
-    if (!watchdog_enable_caused_reboot()) {
-        for (int i = 60; i > 0 && !stdio_usb_connected(); i--) {
-            if (i % 10 == 0) printf("[GPU] Booting in %d s...\n", i / 10);
-            sleep_ms(100);
-        }
-        sleep_ms(200);
-    }
-    printf("[GPU] ==============================\n");
-    printf("[GPU]  PicoGPU RP2350 Firmware\n");
-    printf("[GPU]  v%d.%d.%d  GPU_LOGGING=ON\n",
-           GPU_VERSION_MAJOR, GPU_VERSION_MINOR, GPU_VERSION_PATCH);
-    printf("[GPU] ==============================\n");
-    GPU_LOG_FLUSH();
+#if defined(GPU_LOGGING_ENABLED) && GPU_LOG_WAIT_S > 0
+    // To see the log of the start: wait for a serial monitor
+    for (int i = GPU_LOG_WAIT_S * 10; i > 0 && !stdio_usb_connected() && !watchdog_enable_caused_reboot(); i--) sleep_ms(100);
+    sleep_ms(200);
 #endif
 
     hang_init();
@@ -262,6 +275,7 @@ int main(void) {
     spi_slave_ready();
 
     // ── Core 0: Main GPU processing loop ────────────────────────────────────
+    bool idle = false;
     while (1) {
         // RESET pin: abandon everything received so far and return to
         // UNINITIALIZED. BUSY is HIGH from the falling edge until this is done.
@@ -275,6 +289,7 @@ int main(void) {
         }
 
         if (g_hang_happened) hang_report();
+        if (idle) greet_monitor();
 
         // Track peak ring-buffer fill for GET_FRAME_STATS (spec §5.5)
         const uint8_t pct = spi_slave_fill_pct();
@@ -287,7 +302,8 @@ int main(void) {
 #if FEATURE_PAWN_VM
         busy |= vm_service() == VM_BUSY;
 #endif
-        if (!busy && !g_reset_requested) __wfe();
+        idle = !busy;
+        if (idle && !g_reset_requested) __wfe();
     }
 
     return 0;

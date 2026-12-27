@@ -177,6 +177,11 @@
 #define TOTAL_SRAM_BYTES     (520u * 1024u)   // RP2350 (SRAM0-5)
 #define ARENA_MAX_BYTES      (TOTAL_SRAM_BYTES - ARENA_OVERHEAD_BYTES)  // 463 KB available
 
+// Seconds to wait for a serial monitor after power-on, to see the log of the start
+#ifndef GPU_LOG_WAIT_S
+  #define GPU_LOG_WAIT_S 0
+#endif
+
 // Time per command over USB serial, once a second
 #ifndef GPU_LOG_TIMES
   #define GPU_LOG_TIMES 0

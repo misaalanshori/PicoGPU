@@ -407,8 +407,8 @@ gpio_put(RESET_PIN, 0);
 gpu_hal_delay_us(200);
 gpio_put(RESET_PIN, 1);
 
-// Step 2 — Wait until the GPU answers. A build with logging enabled waits up to
-// 6 s at power-up for a serial monitor.
+// Step 2 — Wait until the GPU answers: a fraction of a second after power-on.
+// Firmware before 1.6.0 waited up to 6 s for a serial monitor.
 gpu_wait_ready(10000);
 
 // Step 3 — Optional: query capabilities to auto-detect firmware variant
