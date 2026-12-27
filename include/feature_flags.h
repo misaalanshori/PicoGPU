@@ -26,11 +26,6 @@
   #define FEATURE_FPU_PRIMITIVES 0
 #endif
 
-// --- Arbitrary-angle sprite rotation (FPU path in blit.c) ---
-#ifndef FEATURE_ARBITRARY_ROTATION
-  #define FEATURE_ARBITRARY_ROTATION 0
-#endif
-
 // --- Dithering ---
 // Enables OP_SET_DITHER_MODE / DITHER_BAYER2 / DITHER_BAYER4
 #ifndef FEATURE_DITHERING
@@ -79,11 +74,6 @@
   #define FEATURE_EVENT_BUFFER 0
 #endif
 
-// --- Vector font rendering (Phase 4+) ---
-#ifndef FEATURE_VECTOR_FONTS
-  #define FEATURE_VECTOR_FONTS 0
-#endif
-
 // --- Pawn VM (bytecode interpreter, Phase 4) ---
 // Enables OP_LOAD_PROCEDURE / OP_EXEC_PROCEDURE / OP_VM_RESET
 #ifndef FEATURE_PAWN_VM
@@ -112,11 +102,6 @@
   #define FEATURE_VM_SANDBOX FEATURE_PAWN_VM
 #endif
 
-// --- ST7796 compatibility shim (Tier 3 display, Phase 5+) ---
-#ifndef FEATURE_ST7796_COMPAT
-  #define FEATURE_ST7796_COMPAT 0
-#endif
-
 // =============================================================================
 // Dependency #error checks
 // =============================================================================
@@ -139,10 +124,6 @@
 
 #if FEATURE_FPU_PRIMITIVES && !FEATURE_TARGET_RP2350
   #error "FEATURE_FPU_PRIMITIVES requires FEATURE_TARGET_RP2350 (hardware FPU)"
-#endif
-
-#if FEATURE_ARBITRARY_ROTATION && !FEATURE_FPU_PRIMITIVES
-  #error "FEATURE_ARBITRARY_ROTATION requires FEATURE_FPU_PRIMITIVES"
 #endif
 
 // =============================================================================

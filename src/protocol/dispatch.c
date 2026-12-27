@@ -99,8 +99,7 @@ static uint32_t build_capabilities(void) {
 #if FEATURE_FPU_PRIMITIVES
     caps |= (1u << 2);
 #endif
-    // bits 3, 4, 7: ARBITRARY_ROTATION, VECTOR_FONTS, ST7796_COMPAT
-    // (not implemented; leave 0 so host correctly shows them as absent)
+    // Bits 3, 4 and 7 were planned for features that do not exist
 #if FEATURE_PAWN_VM
     caps |= (1u << 5);   // GPU_CAP_PAWN_VM
 #endif
