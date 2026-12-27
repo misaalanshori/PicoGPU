@@ -33,6 +33,7 @@ pub struct Opts {
     pub calls: Vec<String>,
     pub schedule: Vec<String>,
     pub profile: u8,
+    pub prof: String,
     pub mode: u8,
     /// Analog wires: None = ideal.
     pub wires: Option<si::SpiCfg>,
@@ -42,7 +43,7 @@ fn parse() -> (String, Opts) {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut o = Opts {
         elf: "../.pio/build/rp2350_fast/firmware.elf".into(), dll: "out/demo.dll".into(), out: "out".into(), p: Params::default(),
-        tm: Timing::default(), serial: true, overhead: 100, seed: 1, ms: 1000.0, verbose: false, shots: false, list: vec![], hz: (0, 0), miso_ns: 0, toggle: false, stuck: false, amx: "out/vmtest.amx".into(), calls: vec![], schedule: vec![], profile: 1, mode: 0, wires: None,
+        tm: Timing::default(), serial: true, overhead: 100, seed: 1, ms: 1000.0, verbose: false, shots: false, list: vec![], hz: (0, 0), miso_ns: 0, toggle: false, stuck: false, amx: "out/vmtest.amx".into(), calls: vec![], schedule: vec![], profile: 1, prof: String::new(), mode: 0, wires: None,
     };
     let mut i = 1;
     while i < a.len() {
@@ -60,6 +61,7 @@ fn parse() -> (String, Opts) {
             "--seed" => { o.seed = v().parse().unwrap(); i += 1 }
             "--overhead" => { o.overhead = v().parse().unwrap(); i += 1 }
             "--no-replay" => o.tm.replay = false,
+            "--prof" => { o.prof = v(); i += 1 }
             "--slow" => { o.tm.scale_pct = v().parse().unwrap(); i += 1 }
             "--flash-extra" => { o.p.flash_extra = v().parse().unwrap(); i += 1 }
             "--dreq" => { o.p.dreq_latency = v().parse().unwrap(); o.p.pio_dreq = o.p.dreq_latency; i += 1 }
@@ -261,7 +263,16 @@ fn cmd_demo(o: Opts) {
     let name = d.sym::<extern "C" fn(i32) -> *const i8>("demo_scene_name");
     let nm = |i: usize| unsafe { std::ffi::CStr::from_ptr(name(i as i32)).to_string_lossy().to_string() };
     h.t0 = h.t;
+    if !o.prof.is_empty() { for c in h.sim.cpu.iter_mut() { c.prof = Some(Default::default()) } }
     setup();
+    if !o.prof.is_empty() {
+        // For tools/profile.py: core, address of 16 bytes of code, cycles, and those of them spent waiting for flash
+        let mut text = String::new();
+        for (k, c) in h.sim.cpu.iter_mut().enumerate() {
+            for (pc, (cy, stall)) in c.prof.take().unwrap_or_default() { text += &format!("{} {:08x} {} {}\n", k, pc, cy, stall) }
+        }
+        std::fs::write(&o.prof, text).unwrap();
+    }
     h.sim.soc.hstx.mon.watch = true;
     let list = if o.list.is_empty() { (0..18).collect() } else { o.list.clone() };
     for (k, i) in list.iter().enumerate() {
