@@ -80,8 +80,7 @@ static const run_t k_empty = { INT_MAX, INT_MIN };
 
 static void begin_shape(shape_t s) { s_rows[s].top = 1; s_rows[s].bottom = 0; }
 
-static void add_run(shape_t s, int x0, int x1, int y) {
-    if (y < s_band - 1 || y > s_band_end || x0 > x1) return;
+static void widen_run(shape_t s, int x0, int x1, int y) {
     y -= s_band;
     int *top = &s_rows[s].top, *bottom = &s_rows[s].bottom;
     if (*top > *bottom) { *top = y; *bottom = y - 1; }
@@ -91,6 +90,11 @@ static void add_run(shape_t s, int x0, int x1, int y) {
     run_t *r = &s_run[s][y + 1];
     r->from = imin(r->from, x0);
     r->to   = imax(r->to, x1);
+}
+
+// Most rows of a very large shape are outside of the band, for each of the bands
+static inline void add_run(shape_t s, int x0, int x1, int y) {
+    if (y >= s_band - 1 && y <= s_band_end && x0 <= x1) widen_run(s, x0, x1, y);
 }
 
 static run_t run_of(shape_t s, int y) {
@@ -307,7 +311,9 @@ static void ellipse_shape(shape_t s, int cx, int cy, int rx, int ry) {
         else        { x++; y--; fx += 2*ry2; fy -= 2*rx2; p1 += fx - fy + ry2; }
     }
     int64_t p2 = ry2*(2*x+1)*(2*x+1)/4 + rx2*(y-1)*(y-1) - rx2*ry2;
-    while (y >= 0) {
+    // No row of the band is nearer to the center than this
+    const int nearest = imax(0, imax(s_band - 1 - cy, cy - s_band_end));
+    while (y >= nearest) {
         add_run(s, cx - x, cx + x, cy + y);
         add_run(s, cx - x, cx + x, cy - y);
         if (p2 > 0) { y--; fy -= 2*rx2; p2 += rx2 - fy; }
@@ -503,17 +509,15 @@ static void prim_triangle_filled(const uint8_t *p, uint16_t len) {
 
     begin_shape(OUTER);
     // Upper half: y0 -> y1
-    int from = y0, to = y1 + 1;
-    clip_rows(&from, &to);
+    int from = imax(y0, s_band), to = imin(y1 + 1, s_band_end);
     for (int y = from; y < to; y++) {
         const int lx = (int)((left0 + dx01 * (y - y0)) >> 16), rx = (int)((left0 + dx02 * (y - y0)) >> 16);
         add_run(OUTER, imin(lx, rx), imax(lx, rx), y);
     }
     // Lower half: y1 -> y2. Row y1 belongs to both, so the long edge is one
     // step further here.
-    from = y1;
-    to = y2 + 1;
-    clip_rows(&from, &to);
+    from = imax(y1, s_band);
+    to   = imin(y2 + 1, s_band_end);
     for (int y = from; y < to; y++) {
         const int lx = (int)((left1 + dx12 * (y - y1)) >> 16), rx = (int)((left0 + dx02 * (y - y0 + 1)) >> 16);
         add_run(OUTER, imin(lx, rx), imax(lx, rx), y);
