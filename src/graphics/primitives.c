@@ -610,33 +610,50 @@ typedef struct { int16_t x, y; } flood_pt_t;
 static flood_pt_t *const s_flood_stack = (flood_pt_t *)g_draw_scratch;
 _Static_assert(FLOOD_STACK_MAX * sizeof(flood_pt_t) <= sizeof(g_draw_scratch), "flood fill stack");
 
+// Row y as words, each compared with a word full of the color: 0 where a pixel has it
+typedef uint32_t __attribute__((may_alias, aligned(1))) uword_t;
+typedef struct { const uword_t *words; uint32_t pattern, shift, ones; } row_t;  // 1 << shift pixels per word; ones: the lowest bit of each
+
+static row_t row_of(int y, uint32_t color) {
+    const uint32_t bpp = g_fb_bpp, c = bpp == 16 ? color * 0x10001u : (bpp == 8 ? color & 0xFFu : packed_byte(color)) * 0x01010101u;
+    return (row_t){ (const uword_t *)(const void *)(g_fb_back + (uint32_t)y * g_fb_stride), c, bpp == 16 ? 1u : bpp == 8 ? 2u : bpp == 4 ? 3u : bpp == 2 ? 4u : 5u, bpp == 16 ? 0x00010001u : bpp == 8 ? 0x01010101u : bpp == 4 ? 0x11111111u : bpp == 2 ? 0x55555555u : ~0u };
+}
+
+// Does any pixel of a word have the color? Its bits are all 0 then, and taking away one
+// from each pixel borrows there.
+static inline bool found_in(const row_t *r, int word) {
+    const uint32_t v = r->words[word] ^ r->pattern;
+    return ((v - r->ones) & ~v & (r->ones << (g_fb_bpp - 1u))) != 0u;
+}
+
 // The first pixel of row y, from x on, that has the color (`same` false) or does not
 // have it (`same` true); `end` if there is none before.
 static int run_end(int x, int end, int y, uint32_t color, bool same) {
-    const uint8_t *const row = g_fb_back + (uint32_t)y * g_fb_stride;
-    if (g_fb_bpp == 16) {
-        const uint16_t *const pixel = (const uint16_t *)(const void *)row;
-        while (x < end && (pixel[x] == color) == same) x++;
-        return x;
-    }
-    if (!same) {
-        if (g_fb_bpp > 1) {
-            while (x < end && effect_read_pixel((int16_t)x, (int16_t)y) != color) x++;
-            return x;
-        }
-        color ^= 1u;  // the only other one
-    }
-    // Four bytes at a time where all their pixels have the color
-    const int      word    = 32 / g_fb_bpp;
-    const uint32_t pattern = (g_fb_bpp == 8 ? color : packed_byte(color)) * 0x01010101u;
+    const row_t r = row_of(y, color);
+    const int   word = 1 << r.shift;
     while (x < end) {
-        if (x % word == 0) {
-            const uint32_t *w = (const uint32_t *)(const void *)(row + x * g_fb_bpp / 8);
-            while (x + word <= end && *w == pattern) { w++; x += word; }
+        if ((x & (word - 1)) == 0) {
+            if (same) while (x + word <= end && r.words[x >> r.shift] == r.pattern) x += word;
+            else      while (x + word <= end && !found_in(&r, x >> r.shift)) x += word;
             if (x >= end) break;
         }
-        if (effect_read_pixel((int16_t)x, (int16_t)y) != color) break;
+        if ((effect_read_pixel((int16_t)x, (int16_t)y) == color) != same) break;
         x++;
+    }
+    return x;
+}
+
+// The first pixel of the run of this color that ends with x
+static int run_begin(int x, int first, int y, uint32_t color) {
+    const row_t r = row_of(y, color);
+    const int   word = 1 << r.shift;
+    while (x > first) {
+        if ((x & (word - 1)) == 0) {
+            while (x - word >= first && r.words[(x >> r.shift) - 1] == r.pattern) x -= word;
+            if (x <= first) break;
+        }
+        if (effect_read_pixel((int16_t)(x - 1), (int16_t)y) != color) break;
+        x--;
     }
     return x;
 }
@@ -668,8 +685,7 @@ static void prim_flood_fill(const uint8_t *p, uint16_t len) {
     while (depth > 0) {
         const flood_pt_t at = s_flood_stack[--depth];
         if (effect_read_pixel(at.x, at.y) != seed) continue;
-        int x0 = at.x;
-        while (x0 > left && effect_read_pixel((int16_t)(x0 - 1), at.y) == seed) x0--;
+        const int x0 = run_begin(at.x, left, at.y, seed);
         const int x1 = run_end(at.x, right + 1, at.y, seed, true) - 1;
         effect_overwrite_hspan((int16_t)x0, (int16_t)x1, at.y, color);
         for (int y = at.y - 1; y <= at.y + 1; y += 2) {

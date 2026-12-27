@@ -251,7 +251,7 @@ ESP32 log:
 [DEMO] RESET complete, GPU ready: YES
 [DEMO] [LINK] Fastest error-free: write 80.0 MHz, read 26.7 MHz
 [DEMO] [LINK] Using: write 20.0 MHz, read 8.0 MHz
-[DEMO] Firmware version: 1.5.0
+[DEMO] Firmware version: 1.6.0
 [DEMO] Capabilities: 0x007DF867
 ```
 

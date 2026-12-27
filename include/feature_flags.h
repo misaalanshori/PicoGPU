@@ -167,7 +167,7 @@
 // GPU Version
 // =============================================================================
 #define GPU_VERSION_MAJOR 1
-#define GPU_VERSION_MINOR 5
+#define GPU_VERSION_MINOR 6
 #define GPU_VERSION_PATCH 0
 
 // =============================================================================
