@@ -569,7 +569,9 @@ fn damaged(vm: &mut Vm, h: &mut Host, r: &mut Rng) -> String {
     vm.amx = good.clone();
     let at = good.windows(10).position(|w| w == b"FillScreen").unwrap();
     vm.amx[at..at + 10].copy_from_slice(b"FillScreem");
+    h.delay_us(20_000); // the GPU drops text that does not fit into the USB buffer: let it drain
     vm.check(!vm.load(), "unknown function accepted".into());
+    h.delay_us(5_000);
     let log = String::from_utf8_lossy(&h.sim.soc.usb.log).to_string();
     vm.check(log.contains("unknown function FillScreem"), "unknown function not named on the serial port".into());
     // Random damage that a correct CRC does not reveal: in the header and
