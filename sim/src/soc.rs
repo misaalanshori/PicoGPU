@@ -1065,7 +1065,11 @@ impl Soc {
     fn ahb_read(&mut self, a: u32, t: u64) -> u32 {
         match a >> 20 {
             0x500 => self.dma.read(a & 0xfff),
-            0x501 => if a & 0x10000 == 0 { self.usb.dpram32(a & 0xfff) } else { self.usb.reg_read(a & 0xfff) },
+            0x501 => if a & 0x10000 == 0 { self.usb.dpram32(a & 0xfff) } else {
+                let v = self.usb.reg_read(a & 0xfff);
+                self.usb_irq(); // reading SOF_RD clears the interrupt
+                v
+            },
             0x502..=0x504 => {
                 let k = ((a >> 20) - 0x502) as usize;
                 let v = self.pio[k].read(a & 0xfff);
