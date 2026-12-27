@@ -56,7 +56,7 @@ void handle_set_render_target(const uint8_t *p, uint16_t len) {
         const uint64_t bytes = (uint64_t)t.w * t.h * t.bpp / 8u;
         if (bytes == 0 || t.w > TARGET_MAX_WIDTH || (t.offset & 3u)) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
         if (t.offset > g_vram_size || bytes > g_vram_size - t.offset) { coprocessor_set_error(ERR_VRAM_FULL); return; }
-        if (t.offset + bytes > g_vram_used) g_vram_used = t.offset + (uint32_t)bytes;
+        vram_wrote(t.offset, (uint32_t)bytes);
     }
     use(&t);
     scissor_init();  // they belonged to the other target

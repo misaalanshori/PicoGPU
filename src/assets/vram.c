@@ -1,4 +1,5 @@
 #include "vram.h"
+#include "vram_named.h"
 #include "../graphics/packed.h"
 #include "error_codes.h"
 #include "../state/coprocessor_state.h"
@@ -13,6 +14,7 @@
 uint8_t  *g_vram      = NULL;
 uint32_t  g_vram_size = 0u;
 uint32_t  g_vram_used = 0u;
+static uint32_t s_raw_end;       // end of what has been written outside of named slots
 
 // ---------------------------------------------------------------------------
 // vram_init  — called by profiles.c after arena allocation
@@ -22,6 +24,30 @@ void vram_init(uint8_t *ptr, uint32_t size)
     g_vram      = ptr;
     g_vram_size = size;
     g_vram_used = 0u;
+    s_raw_end   = 0u;
+}
+
+uint32_t vram_raw_end(void) { return s_raw_end; }
+
+void vram_update_used(void)
+{
+    uint32_t used = s_raw_end;
+#if FEATURE_NAMED_VRAM
+    const uint32_t named = vram_named_end();
+    if (named > used) used = named;
+#endif
+    g_vram_used = used;
+}
+
+void vram_wrote(uint32_t offset, uint32_t bytes)
+{
+    const uint32_t end = offset + bytes;
+    if (end <= s_raw_end) return;
+#if FEATURE_NAMED_VRAM
+    if (vram_named_holds(offset, end)) return;
+#endif
+    s_raw_end = end;
+    vram_update_used();
 }
 
 // ---------------------------------------------------------------------------
@@ -30,7 +56,7 @@ void vram_init(uint8_t *ptr, uint32_t size)
 // Payload layout (minimum 9 bytes before pixel data):
 //   [0..3]  byte_offset  (uint32_t LE)
 //   [4..7]  byte_count   (uint32_t LE)
-//   [8]     rle_flag     (uint8_t; 0 = raw, 1 = RLE — deferred to Phase 3)
+//   [8]     rle_flag     (uint8_t; 0 = raw, 1 = RLE)
 //   [9..]   pixel_data   (byte_count bytes)
 // ---------------------------------------------------------------------------
 #define UPLOAD_HEADER_SIZE  9u
@@ -102,12 +128,7 @@ void handle_upload_vram(const uint8_t *payload, uint32_t len)
         }
     }
 
-    // Update high-water mark
-    uint32_t new_hwm = offset + count;
-    if (new_hwm > g_vram_used) {
-        g_vram_used = new_hwm;
-    }
-
+    vram_wrote(offset, count);
     g_state.last_error = ERR_OK;
 }
 
@@ -185,10 +206,7 @@ void handle_capture_region(const uint8_t *payload, uint32_t len)
         if (written < w) memset(dst_row + written * bpp, 0, (w - written) * bpp);
     }
 
-    // Update high-water mark
-    uint32_t high = voff + total_size;
-    if (high > g_vram_used) g_vram_used = high;
-
+    vram_wrote(voff, total_size);
     coprocessor_set_error(ERR_OK);
 }
 #endif // FEATURE_CAPTURE_REGION

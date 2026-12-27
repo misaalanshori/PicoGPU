@@ -3,21 +3,9 @@
 // 512 bytes of static SRAM outside the arena.
 // Cleared on every SYSTEM_CONFIG profile switch and SOFT_RESET.
 //
-// DESIGN NOTE (M2 — KNOWN LIMITATION):
-// Named-VRAM allocation uses g_vram_used as a bump pointer (assigned_offset =
-// g_vram_used; g_vram_used += count). This is the SAME g_vram_used that
-// vram.c advances when UPLOAD_VRAM is sent at a host-chosen raw offset.
-// Mixing both strategies risks overlap:
-//   - Named alloc advances g_vram_used forward.
-//   - UPLOAD_VRAM at a host-picked offset < g_vram_used overwrites existing data.
-//   - UPLOAD_VRAM at offset > g_vram_used does NOT advance g_vram_used to that
-//     position, so named alloc may later hand out the same region.
-// The safe usage contract is: use EITHER named allocation OR raw UPLOAD_VRAM
-// for a given VRAM region, not both interchangeably within the same profile.
-// Additionally, handle_vram_free_named() only marks the table slot free but
-// does NOT reclaim the VRAM bytes (g_vram_used is never decremented). Repeated
-// alloc/free cycles will monotonically consume VRAM until exhaustion. A
-// compacting allocator or a per-allocation free-list would be needed to fix this.
+// Memory: a new name gets the first gap between the names in use that is large
+// enough. Data that the host has put somewhere by itself (vram_wrote() in vram.c)
+// is safe: names are only placed behind it.
 
 #include "vram_named.h"
 #include "vram.h"
@@ -49,6 +37,39 @@ static vram_named_slot_t s_named_slots[NAMED_VRAM_SLOTS];
 // ---------------------------------------------------------------------------
 void vram_named_clear(void) {
     memset(s_named_slots, 0, sizeof(s_named_slots));
+}
+
+// ---------------------------------------------------------------------------
+// Memory of the names in use
+// ---------------------------------------------------------------------------
+uint32_t vram_named_end(void) {
+    uint32_t end = 0;
+    for (uint32_t i = 0; i < NAMED_VRAM_SLOTS; i++) {
+        const vram_named_slot_t *s = &s_named_slots[i];
+        if (s->in_use && s->offset + s->byte_count > end) end = s->offset + s->byte_count;
+    }
+    return end;
+}
+
+bool vram_named_holds(uint32_t from, uint32_t to) {
+    for (uint32_t i = 0; i < NAMED_VRAM_SLOTS; i++) {
+        const vram_named_slot_t *s = &s_named_slots[i];
+        if (s->in_use && from >= s->offset && to <= s->offset + s->byte_count) return true;
+    }
+    return false;
+}
+
+// The first place from `at` on where `count` bytes overlap no name; false if there is none
+static bool find_gap(uint32_t at, uint32_t count, uint32_t *offset) {
+    for (;;) {
+        if (at > g_vram_size || count > g_vram_size - at) return false;
+        uint32_t i = 0;
+        while (i < NAMED_VRAM_SLOTS && !(s_named_slots[i].in_use && at < s_named_slots[i].offset + s_named_slots[i].byte_count &&
+                                         s_named_slots[i].offset < at + count)) i++;
+        if (i == NAMED_VRAM_SLOTS) { *offset = at; return true; }
+        // A gap in front of this name would be too small
+        at = s_named_slots[i].offset + s_named_slots[i].byte_count;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -90,19 +111,18 @@ void handle_vram_alloc_named(const uint8_t *payload, uint16_t len) {
     }
 
     // Allocate VRAM
-    if (g_vram_used + count > g_vram_size) {
+    uint32_t assigned_offset;
+    if (!find_gap(vram_raw_end(), count, &assigned_offset)) {
         coprocessor_set_error(ERR_VRAM_FULL);
         uint8_t fail[4] = {0xFF,0xFF,0xFF,0xFF};
         dispatch_set_response(fail, 4);
         return;
     }
-    uint32_t assigned_offset = g_vram_used;
-    g_vram_used += count;
-
     s_named_slots[free_idx].hash       = hash;
     s_named_slots[free_idx].offset     = assigned_offset;
     s_named_slots[free_idx].byte_count = count;
     s_named_slots[free_idx].in_use     = true;
+    vram_update_used();
 
     uint8_t buf[4]; put_u32le_nv(buf, assigned_offset);
     dispatch_set_response(buf, 4);
@@ -138,9 +158,8 @@ void handle_vram_free_named(const uint8_t *payload, uint16_t len) {
     uint32_t hash = (uint32_t)payload[0]|((uint32_t)payload[1]<<8)|((uint32_t)payload[2]<<16)|((uint32_t)payload[3]<<24);
     for (uint32_t i = 0; i < NAMED_VRAM_SLOTS; i++) {
         if (s_named_slots[i].in_use && s_named_slots[i].hash == hash) {
-            // NOTE (M2): slot entry is freed but VRAM bytes are NOT reclaimed.
-            // g_vram_used is not decremented. See file-level comment above.
             s_named_slots[i].in_use = false;
+            vram_update_used();
             coprocessor_set_error(ERR_OK);
             return;
         }

@@ -106,6 +106,7 @@ void handle_end_display_list(void) {
     g_vram[base + 8u + s_cursor]     = (uint8_t)(body_crc & 0xFFu);
     g_vram[base + 8u + s_cursor + 1u] = (uint8_t)(body_crc >> 8u);
 
+    vram_wrote(base, 10u + s_cursor);
     s_recording = false;
     coprocessor_set_error(ERR_OK);
 }

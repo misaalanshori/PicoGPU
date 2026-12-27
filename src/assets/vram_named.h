@@ -27,4 +27,10 @@ uint32_t vram_named_find(uint32_t name_hash);
 // Clear entire table. Called by profiles.c on SYSTEM_CONFIG and SOFT_RESET.
 void vram_named_clear(void);
 
+// End of the last name in use, 0 if there is none
+uint32_t vram_named_end(void);
+
+// Do the bytes from `from` up to `to` belong to one name?
+bool vram_named_holds(uint32_t from, uint32_t to);
+
 #endif // FEATURE_NAMED_VRAM
