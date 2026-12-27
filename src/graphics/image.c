@@ -79,52 +79,80 @@ static inline uint32_t to332(uint32_t c) { return (c >> 8 & 0xE0u) | (c >> 6 & 0
 // ---------------------------------------------------------------------------
 // Ordered dithering for RGB565 -> RGB332: what the conversion cuts off, 2 bits of
 // red and 3 of green and blue, decides how often a pixel gets the next step.
-static void dither_row(uint32_t dither[4], int y) {  // one word per column
-    static const uint8_t bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
-    for (int x = 0; x < 4; x++) {
-        // Bayer 2x2 is the coarse part of the 4x4 matrix
-        const uint32_t t = g_state.dither_mode == DITHER_BAYER2 ? (bayer[y & 3][x] & 12u) : bayer[y & 3][x];
-        dither[x] = (t >> 1) << 21 | (t >> 2) << 11 | t >> 1;
-    }
+static const uint8_t k_bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+
+// Four bytes at once, each of which stops at 255
+static inline uint32_t add_bytes(uint32_t a, uint32_t b) {
+#ifdef __ARM_FEATURE_SIMD32
+    uint32_t sum;
+    __asm__("uqadd8 %0, %1, %2" : "=r"(sum) : "r"(a), "r"(b));
+    return sum;
+#else
+    uint32_t sum = 0;
+    for (int i = 0; i < 32; i += 8) { const uint32_t v = (a >> i & 255u) + (b >> i & 255u); sum |= (v > 255u ? 255u : v) << i; }
+    return sum;
+#endif
 }
 
-static inline uint32_t dithered332(uint32_t c, uint32_t dither) {
-    uint32_t s = spread(c) + dither;
-    const uint32_t over = s & 0x08010020u;  // a channel that ran past its maximum
-    s |= over - (over >> 3);                // its upper bits to 1
-    return to332(pack(s & SPREAD));
+// A constant that stays in a register, like SPREAD
+static inline uint32_t in_register(uint32_t value) {
+    uint32_t v;
+    __asm__("" : "=r"(v) : "0"(value));
+    return v;
 }
+
+// Two pixels in the lower bytes of the two halves. red: in the upper bytes, green and
+// blue: in the lower ones, each at the top of its byte.
+#define PAIR332(red, green, blue) (((red) >> 8 & r_mask) | ((green) >> 3 & g_mask) | ((blue) >> 6 & b_mask))
+#define FOUR332(a, b) ((((a) | (a) >> 8) & 0xFFFFu) | ((b) | (b) >> 8) << 16)
 
 static void copy_to332(uint8_t *d, const uint16_t *c, int n, int x, int y) {
-    if (g_state.dither_mode != DITHER_NONE) {
-        uint32_t dither[4];
-        dither_row(dither, y);
-        for (int i = 0; i < n; i++) d[i] = (uint8_t)dithered332(c[i], dither[(x + i) & 3]);
+    const uint32_t r_mask = in_register(0x00E000E0u), g_mask = in_register(0x001C001Cu), b_mask = in_register(0x00030003u);
+    if (g_state.dither_mode == DITHER_NONE) {
+        for (; n > 0 && ((uintptr_t)d & 3u); n--) *d++ = (uint8_t)to332(*c++);
+        for (; n >= 4; n -= 4, c += 4, d += 4) {
+            uint32_t a = ((const uword_t *)(const void *)c)[0], b = ((const uword_t *)(const void *)c)[1];
+            a = PAIR332(a, a >> 3, a << 3);
+            b = PAIR332(b, b >> 3, b << 3);
+            *(word_t *)(void *)d = FOUR332(a, b);
+        }
+        while (n-- > 0) *d++ = (uint8_t)to332(*c++);
         return;
     }
-    for (; n > 0 && ((uintptr_t)d & 3u); n--) *d++ = (uint8_t)to332(*c++);
-    for (; n >= 4; n -= 4, c += 4, d += 4) {
-        uint32_t a, b;
-        memcpy(&a, c, 4);
-        memcpy(&b, c + 2, 4);
-        a = (a >> 8 & 0x00E000E0u) | (a >> 6 & 0x001C001Cu) | (a >> 3 & 0x00030003u);
-        b = (b >> 8 & 0x00E000E0u) | (b >> 6 & 0x001C001Cu) | (b >> 3 & 0x00030003u);
-        a |= a >> 8;
-        b |= b >> 8;
-        *(uint32_t __attribute__((may_alias)) *)d = (a & 0xFFFFu) | b << 16;
+    // What is added to red, green and blue of four neighbours, at the top of their bytes
+    uint32_t red[2], green[2], blue[2];
+    #define THRESHOLDS() do { \
+            for (int i = 0; i < 2; i++) red[i] = green[i] = blue[i] = 0; \
+            for (int i = 0; i < 4; i++) { \
+                const uint32_t b4 = k_bayer[y & 3][(x + i) & 3], v = g_state.dither_mode == DITHER_BAYER2 ? b4 & 12u : b4, at = i & 1 ? 16 : 0; \
+                red[i >> 1] |= (v >> 2) << 11 << at; green[i >> 1] |= (v >> 1) << 2 << at; blue[i >> 1] |= (v >> 1) << 3 << at; \
+            } \
+        } while (0)
+    #define DITHER(v, i) ({ const uint32_t v_ = (v), p_ = add_bytes(v_, red[i]), q_ = add_bytes(v_ >> 3, green[i]), b_ = add_bytes(v_ << 3, blue[i]); PAIR332(p_, q_, b_); })
+    const int head = (int)(-(uintptr_t)d & 3u);
+    THRESHOLDS();
+    if (head > 0 && n > 0) {
+        for (int i = 0; i < head && i < n; i++) { const uint32_t v = (uint32_t)c[i] << (i & 1 ? 16 : 0); d[i] = (uint8_t)(DITHER(v, i >> 1) >> (i & 1 ? 16 : 0)); }
+        d += head; c += head; n -= head; x += head;
+        THRESHOLDS();
     }
-    while (n-- > 0) *d++ = (uint8_t)to332(*c++);
+    for (; n >= 4; n -= 4, c += 4, d += 4) {
+        const uint32_t a = DITHER(((const uword_t *)(const void *)c)[0], 0), b = DITHER(((const uword_t *)(const void *)c)[1], 1);
+        *(word_t *)(void *)d = FOUR332(a, b);
+    }
+    for (int i = 0; i < n; i++) { const uint32_t v = (uint32_t)c[i] << (i & 1 ? 16 : 0); d[i] = (uint8_t)(DITHER(v, i >> 1) >> (i & 1 ? 16 : 0)); }
+    #undef DITHER
+    #undef THRESHOLDS
 }
 
 // The same for a screen whose pixels are numbers of a palette
 static uint16_t s_solid_number;  // the number of the solid colour, exactly
 
 static void put_numbers(int x, int y, int n, const uint16_t *c, uint32_t solid, const uint8_t *a, uint32_t opa) {
-    static const uint8_t bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
     uint8_t *const row = g_fb_back + (uint32_t)y * g_fb_stride;
     uint8_t round_up[4];
     for (int i = 0; i < 4; i++) {
-        round_up[i] = g_state.dither_mode == DITHER_NONE ? 8 : g_state.dither_mode == DITHER_BAYER2 ? (uint8_t)((bayer[y & 3][i] & 12) + 2) : bayer[y & 3][i];
+        round_up[i] = g_state.dither_mode == DITHER_NONE ? 8 : g_state.dither_mode == DITHER_BAYER2 ? (uint8_t)((k_bayer[y & 3][i] & 12) + 2) : k_bayer[y & 3][i];
     }
     if (c && !a && opa == 255u) {
         // Without looking at the kind of palette for each pixel
@@ -277,7 +305,6 @@ static void table_rows(const void *job, int from, int to, void *memory) {
 //   8 bits per pixel: number = table[row & 3][column & 3][what was there]
 //   fewer: byte = table[row & 3][byte & 1][what was there]
 static bool mix_by_table(const box_t *b, uint32_t solid, uint32_t w) {
-    static const uint8_t bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
     const int pixels = (b->x1 - b->x0) * (b->y1 - b->y0);
     const uint32_t s = spread(solid);
     uint8_t *const table = (uint8_t *)g_draw_scratch;
@@ -295,7 +322,7 @@ static bool mix_by_table(const box_t *b, uint32_t solid, uint32_t w) {
         for (uint32_t k = 0; k <= mask; k++) {
             const uint32_t mixed = pack(mix(s, spread(g_palette[k]), w));
             for (uint32_t x = 0; x < 4; x++) {
-                const uint32_t t = !dither ? 8u : g_state.dither_mode == DITHER_BAYER2 ? (bayer[y][x] & 12u) + 2u : bayer[y][x];
+                const uint32_t t = !dither ? 8u : g_state.dither_mode == DITHER_BAYER2 ? (k_bayer[y][x] & 12u) + 2u : k_bayer[y][x];
                 result[x][k] = (uint8_t)palette_number(mixed, t);
             }
         }
@@ -361,8 +388,9 @@ typedef struct {
     uint16_t color[ROW_PIXELS];
     uint8_t  alpha[ROW_PIXELS];
     uint16_t column[ROW_PIXELS];
-    uint32_t across[ROW_PIXELS];
-    uint32_t down[MAX_COLUMNS];
+    uint16_t across[ROW_PIXELS];
+    uint16_t down[MAX_COLUMNS];
+    uint16_t run[MAX_COLUMNS];  // pixels of the row that belong to a column of the image
     int      across_row;  // of the image, that `across` holds; -1 = none
 } rows_t;
 _Static_assert(sizeof(rows_t) <= ROW_MEMORY, "for one core");
@@ -473,10 +501,12 @@ static void pick_row(rows_t *rows, const image_t *m, int row, int n) {
 #define COLUMN_RIGHT    512u
 static void smooth_columns(rows_t *rows, int32_t u, int32_t ux, int n) {
     const int first = u >> 16;
+    memset(rows->run, 0, sizeof(rows->run));
     for (int i = 0; i < n; i++, u += ux) {
         int side;
-        const uint32_t w = neighbour(u, &side);
-        rows->column[i] = (uint16_t)((uint32_t)((u >> 16) - first) | (side > 0 ? COLUMN_RIGHT : 0u) | w << 10);
+        const uint32_t w = neighbour(u, &side), at = (uint32_t)((u >> 16) - first);
+        rows->column[i] = (uint16_t)(at | (side > 0 ? COLUMN_RIGHT : 0u) | w << 10);
+        rows->run[at]++;
     }
 }
 
@@ -485,20 +515,31 @@ static void smooth_row(rows_t *rows, const image_t *m, int32_t u, int32_t v, int
     const int first = u >> 16;
     const uint16_t *here = (const uint16_t *)(m->px + (uint32_t)y.at * m->stride) + first;
     const uint16_t *next = (const uint16_t *)(m->px + (uint32_t)y.next * m->stride) + first;
-    const uint16_t *column = rows->column;
+    uint16_t *const across = rows->across;
     if (rows->across_row != y.at) {
         rows->across_row = y.at;
         for (int i = 0; i < n; i++) {
-            const uint32_t c = column[i];
+            const uint32_t c = rows->column[i];
             const uint16_t *const px = here + COLUMN(c);
-            rows->across[i] = mix(spread(px[c & COLUMN_RIGHT ? 1 : -1]), spread(px[0]), COLUMN_WEIGHT(c));
+            across[i] = pack(mix(spread(px[c & COLUMN_RIGHT ? 1 : -1]), spread(px[0]), COLUMN_WEIGHT(c)));
         }
     }
-    const int      columns = (int)COLUMN(column[n - 1]) + 1;
-    const uint32_t w       = weight(y.part);
-    for (int i = 0; i < columns; i++) rows->down[i] = mix(spread(next[i]), spread(here[i]), w);
-    const uint32_t *across = rows->across, *down = rows->down;
-    for (int i = 0; i < n; i++) out[i] = pack((across[i] + down[COLUMN(column[i])]) >> 1 & SPREAD);  // half of each
+    const int columns = (int)COLUMN(rows->column[n - 1]) + 1;
+    memcpy(rows->down, here, (uint32_t)columns * 2u);
+    mix_row16(rows->down, columns, next, 0, weight(y.part));
+
+    // Half of each: what two numbers have in common, and half of where they differ
+    const uint32_t upper = in_register(0xF7DEF7DEu);
+    #define HALF(a, b) (((a) & (b)) + ((((a) ^ (b)) & upper) >> 1))
+    const uint16_t *from = across;
+    for (int c = 0; c < columns; c++) {
+        const uint32_t d = rows->down[c] * 0x10001u;
+        int k = rows->run[c];
+        if (k > 0 && ((uintptr_t)out & 2u)) { *out++ = (uint16_t)HALF(*from, d & 0xFFFFu); from++; k--; }
+        for (; k >= 2; k -= 2, from += 2, out += 2) { const uint32_t a = *(const uword_t *)(const void *)from; *(word_t *)(void *)out = HALF(a, d); }
+        if (k > 0) { *out++ = (uint16_t)HALF(*from, d & 0xFFFFu); from++; }
+    }
+    #undef HALF
 }
 
 typedef struct { const uint8_t *p; const image_t *image; box_t b; uint32_t solid; } columns_t;
