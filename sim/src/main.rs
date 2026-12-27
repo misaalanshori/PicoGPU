@@ -116,6 +116,7 @@ fn boot(o: &Opts) -> Host {
     s.soc.usb.attached = true;
     s.soc.usb.monitor_open = o.serial;
     s.soc.usb.stuck = o.stuck;
+    s.soc.ram[0x80000..0x82000].fill(STACK_FILL); // to see later how deep the stacks got
     // Run until Core 0 reaches the main loop (Core 1 launched), at most 8 s.
     while s.now_fs < 8000 * FS_PER_MS && s.fault().is_none() {
         s.run_ms(20.0);
@@ -177,6 +178,7 @@ fn counters(h: &Host) -> (u64, u64, u64) {
 }
 
 fn dump(h: &Host, n: usize) {
+    println!("    {}", stacks(h));
     for w in h.sim.soc.warnings.iter().take(n) { println!("    warn: {}", w) }
     for e in h.sim.soc.hstx.mon.events.iter().rev().take(n).rev() { println!("    video {:9.3} ms: {}", e.t as f64 / FS_PER_MS as f64, e.what) }
     for (t, g) in h.sim.soc.hstx.underrun_log.iter().take(n) { println!("    underrun at {:.3} ms, gap {:.3} us", *t as f64 / FS_PER_MS as f64, *g as f64 / 1e9) }
@@ -292,10 +294,19 @@ fn cmd_demo(o: Opts) {
     dump(&h, 25);
 }
 
+const STACK_FILL: u8 = 0xA5;
+
+/// Deepest use of both stacks: each has a bank of 4 KB, of which Core 1 owns the upper half.
+pub fn stacks(h: &Host) -> String {
+    let used = |bank: usize| 4096 - h.sim.soc.ram[bank..bank + 4096].iter().position(|b| *b != STACK_FILL).unwrap_or(4096);
+    format!("stacks: core 0 {} bytes, core 1 {}", used(0x81000), used(0x80000))
+}
+
 /// Longest and mean handler time per interrupt, against the video line time.
 fn isr_report(h: &Host) {
     let mhz = h.sim.soc.sys_hz as f64 / 1e6;
     let names = [(0, "TIMER0_0"), (3, "TIMER0_3"), (10, "DMA_IRQ_0"), (11, "DMA_IRQ_1"), (14, "USB"), (17, "PIO1_IRQ_0"), (21, "GPIO"), (46, "USER_0"), (47, "USER_1"), (48, "USER_2"), (49, "USER_3"), (50, "USER_4"), (51, "USER_5")];
+    println!("    {}", stacks(h));
     for c in 0..2 {
         for (i, n) in names {
             let k = h.sim.cpu[c].irq_count[i];

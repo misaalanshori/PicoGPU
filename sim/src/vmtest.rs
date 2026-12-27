@@ -937,6 +937,7 @@ pub fn cmd_shapes(o: Opts) {
     }
     if let Some(f) = h.sim.fault() { errs.push(f.clone()) }
     if extreme {
+        println!("{}", super::stacks(h));
         let mut v: Vec<(u64, String)> = worst.iter().zip(DRAWS).map(|(t, d)| (*t, format!("{:02x}/{:02x}", d.0, d.1))).collect();
         v.sort();
         v.reverse();
