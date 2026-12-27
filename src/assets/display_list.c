@@ -60,8 +60,10 @@ void handle_begin_display_list(const uint8_t *payload, uint16_t len) {
     uint32_t max_bytes   = (uint32_t)payload[5]|((uint32_t)payload[6]<<8)|((uint32_t)payload[7]<<16)|((uint32_t)payload[8]<<24);
 
     if (slot_id >= DL_MAX_SLOTS) { coprocessor_set_error(ERR_INVALID_PARAM); return; }
-    // Validate VRAM region: header (8B) + max_bytes + 2 CRC suffix bytes must fit
-    if (g_vram == NULL || vram_offset + 8u + max_bytes + 2u > g_vram_size) {
+    // Header (8 bytes), max_bytes and the CRC (2 bytes) must fit. Written like this
+    // because a sum could overflow.
+    if (g_vram == NULL || vram_offset > g_vram_size || g_vram_size - vram_offset < 10u ||
+        max_bytes > g_vram_size - vram_offset - 10u) {
         coprocessor_set_error(ERR_INVALID_PARAM); return;
     }
 
@@ -164,7 +166,8 @@ void handle_exec_display_list(const uint8_t *payload, uint16_t len) {
     }
     dl_header_t hdr;
     memcpy(&hdr, g_vram + base, sizeof(dl_header_t));
-    if (hdr.magic != DL_MAGIC || hdr.slot_id != slot_id) {
+    // The header lies in VRAM, where anything may have overwritten it
+    if (hdr.magic != DL_MAGIC || hdr.slot_id != slot_id || hdr.byte_count > s_max_bytes[slot_id]) {
         coprocessor_set_error(ERR_INVALID_PARAM); return;
     }
 
