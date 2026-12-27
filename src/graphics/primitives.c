@@ -81,7 +81,7 @@ static const run_t k_empty = { INT_MAX, INT_MIN };
 
 static void begin_shape(shape_t s) { s_rows[s].top = 1; s_rows[s].bottom = 0; }
 
-static void widen_run(shape_t s, int x0, int x1, int y) {
+FAST_CODE static void widen_run(shape_t s, int x0, int x1, int y) {
     y -= s_band;
     int *top = &s_rows[s].top, *bottom = &s_rows[s].bottom;
     if (*top > *bottom) { *top = y; *bottom = y - 1; }
@@ -103,7 +103,7 @@ static run_t run_of(shape_t s, int y) {
     return y >= s_rows[s].top && y <= s_rows[s].bottom ? s_run[s][y + 1] : k_empty;
 }
 
-static void fill_runs(const void *job, int from, int to, void *memory) {
+FAST_CODE static void fill_runs(const void *job, int from, int to, void *memory) {
     (void)memory;
     for (int y = from; y < to; y++) {
         const run_t r = run_of(OUTER, y);

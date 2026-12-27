@@ -13,7 +13,7 @@
 // For each core, as scripts may run on the other one. 0 = no command
 static volatile uint32_t s_since[2], s_what[2], s_data[2];
 
-uint32_t hang_begin(uint8_t opcode, const uint8_t *payload, uint16_t len) {
+uint32_t __not_in_flash_func(hang_begin)(uint8_t opcode, const uint8_t *payload, uint16_t len) {
     const uint32_t core = get_core_num(), before = s_since[core];
     uint32_t data = 0;
     for (uint32_t i = 0; i < 4 && i < len && payload; i++) data |= (uint32_t)payload[i] << 8 * i;
@@ -24,7 +24,7 @@ uint32_t hang_begin(uint8_t opcode, const uint8_t *payload, uint16_t len) {
 }
 
 // The command around this one starts afresh: it may consist of many
-void hang_end(uint32_t begun) { s_since[get_core_num()] = begun ? time_us_32() | 1u : 0u; }
+void __not_in_flash_func(hang_end)(uint32_t begun) { s_since[get_core_num()] = begun ? time_us_32() | 1u : 0u; }
 
 void __not_in_flash_func(hang_check)(void) {
     for (uint32_t core = 0; core < 2; core++) {

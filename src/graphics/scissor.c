@@ -94,7 +94,7 @@ bool scissor_test(int16_t x, int16_t y) {
 
 box_t g_clip;
 
-void clip_update(void) {
+FAST_CODE void clip_update(void) {
     box_t b = { 0, 0, g_fb_width, g_fb_height };
     if (s_depth > 0) {
         const clip_rect_t *c = &s_stack[s_depth - 1];

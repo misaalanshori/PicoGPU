@@ -27,7 +27,7 @@ static void __not_in_flash_func(take_bands)(void *memory) {
     }
 }
 
-void both_cores(draw_rows_t draw, const void *job, int from, int to, uint32_t pixels, uint32_t memory) {
+void __not_in_flash_func(both_cores)(draw_rows_t draw, const void *job, int from, int to, uint32_t pixels, uint32_t memory) {
     _Static_assert(2u * ROW_MEMORY <= sizeof(g_draw_scratch), "one part for each core");
     if (pixels < WORTH_IT || to - from < 2 || memory > ROW_MEMORY || get_core_num() != 0) {
         draw(job, from, to, g_draw_scratch);
