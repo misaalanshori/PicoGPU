@@ -291,7 +291,7 @@ With sound switched on (`AUDIO_CONFIG`) the signal is HDMI. `hdmi_audio.c` puts 
 
 ### Off-Screen Drawing
 
-`target.c` can point all drawing code at an area of VRAM instead of the screen, also in another pixel format. `image.c` copies such areas and any other image back with scaling, rotation, opacity and alpha. That is what user interface libraries need; [PicoGPU_LVGL_Driver](#project-structure) uses it to draw LVGL's widgets.
+`target.c` can point all drawing code at an area of VRAM instead of the screen, also in another pixel format. `image.c` copies such areas and any other image back with scaling, rotation, opacity and alpha. That is what user interface libraries need; [PicoGPU_LVGL_Driver](https://github.com/misaalanshori/PicoGPU_LVGL_Driver) uses it to draw LVGL's widgets.
 
 ### Memory Layout (typical, 320×240 double-buffer, 8bpp, no VM)
 
@@ -413,6 +413,15 @@ picoGPU/
 ├── platform-raspberrypi/           ← Provides a build script (separate repository)
 └── pawn/                           ← Script compiler sources (separate repository)
 ```
+
+### Related Repositories
+
+| Repository | Description |
+|---|---|
+| [PicoGPU_Demo](https://github.com/misaalanshori/PicoGPU_Demo) | ESP32-S3 demo exercising all GPU commands in 18 scenes plus command benchmarks |
+| [PicoGPU_LVGL_Driver](https://github.com/misaalanshori/PicoGPU_LVGL_Driver) | LVGL 9.5 display and draw driver backed by PicoGPU |
+| [PicoGPU_LVGL_Demo](https://github.com/misaalanshori/PicoGPU_LVGL_Demo) | ESP32-S3 LVGL desktop with apps, HDMI sound, web remote, and GPU Lab |
+| [pico_hdmi](https://github.com/misaalanshori/pico_hdmi) | RP2350 HSTX DVI/HDMI output library fork used for mode tables and packet encoding |
 
 ---
 
